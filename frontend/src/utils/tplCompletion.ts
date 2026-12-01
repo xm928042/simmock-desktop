@@ -1,0 +1,154 @@
+import { i18n } from '../i18n/index.ts'
+
+const tr = (key: string, named?: Record<string, unknown>): string =>
+  i18n.global.t(key, named ?? {}) as string
+
+export interface BankVarMeta {
+  name: string
+  description?: string | null
+  source?: string | null
+}
+
+export interface PlainRange {
+  startLineNumber: number
+  startColumn: number
+  endLineNumber: number
+  endColumn: number
+}
+
+export type SeedKind = 'Function' | 'Field' | 'Variable'
+
+export interface CompletionSeed {
+  label: string
+  kind: SeedKind
+  insertText: string
+  detail?: string
+  documentation?: string
+  filterText?: string
+  sortText?: string
+}
+
+export const GLOBAL_VAR_PREFIX = 'vars.global.'
+export const INTERFACE_VAR_PREFIX = 'vars.interface.'
+export const VARS_NAMESPACES = ['interface', 'global'] as const
+export type VarsNamespace = (typeof VARS_NAMESPACES)[number]
+
+export type VarsMatch =
+  | { level: 'namespace'; typed: string }
+  | { level: 'members'; ns: VarsNamespace; typed: string }
+
+function trailingTokenAt(inner: string): { token: string; start: number } {
+  const m = /([a-zA-Z_][a-zA-Z0-9_.]*)$/.exec(inner)
+  return m ? { token: m[1], start: m.index } : { token: '', start: -1 }
+}
+
+function isIdentFragment(s: string): boolean {
+  return s === '' || /^[a-zA-Z0-9_]*$/.test(s)
+}
+
+export function matchVarsPrefix(inner: string): VarsMatch | null {
+  const { token, start } = trailingTokenAt(inner)
+  if (!/^vars(\.|$)/.test(token)) return null
+  if (start > 0 && inner[start - 1] === '.') return null
+
+  const rest = token.slice(4)
+  for (const ns of VARS_NAMESPACES) {
+    const marker = `.${ns}`
+    if (!rest.startsWith(marker)) continue
+    const tail = rest.slice(marker.length)
+    if (tail === '') {
+      return { level: 'namespace', typed: ns }
+    }
+    if (tail[0] !== '.') {
+      return { level: 'namespace', typed: rest.slice(1) }
+    }
+    const typed = tail.slice(1)
+    if (!isIdentFragment(typed)) return null
+    return { level: 'members', ns, typed }
+  }
+
+  const typed = rest.startsWith('.') ? rest.slice(1) : rest
+  if (!isIdentFragment(typed)) return null
+  return { level: 'namespace', typed }
+}
+
+const NS_DOC: Record<VarsNamespace, { detailKey: string; documentationKey: string }> = {
+  interface: {
+    detailKey: 'tplCompletion.nsInterfaceDetail',
+    documentationKey: 'tplCompletion.nsInterfaceDoc',
+  },
+  global: {
+    detailKey: 'tplCompletion.nsGlobalDetail',
+    documentationKey: 'tplCompletion.nsGlobalDoc',
+  },
+}
+
+export function buildVarsNamespaceSeeds(token: string): CompletionSeed[] {
+  return VARS_NAMESPACES.map((ns) => ({
+    label: ns,
+    kind: 'Field' as const,
+    insertText: token === 'vars' ? `.${ns}` : ns,
+    detail: tr(NS_DOC[ns].detailKey),
+    documentation: tr(NS_DOC[ns].documentationKey),
+    filterText: ns,
+    sortText: ns === 'interface' ? '0_interface' : '1_global',
+  }))
+}
+
+export function buildInterfaceVarSeeds(caps: string[], typed: string): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  for (const name of caps) {
+    if (typed && !name.startsWith(typed)) continue
+    out.push({
+      label: name,
+      kind: 'Variable' as const,
+      insertText: name,
+      detail: tr('tplCompletion.ifaceVarDetail'),
+      filterText: name,
+      sortText: `0_${name}`,
+    })
+  }
+  return out
+}
+
+export function buildGlobalVarSeeds(vars: BankVarMeta[], typed: string): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  for (const v of vars) {
+    if (typed && !v.name.startsWith(typed)) continue
+    const desc = v.description?.trim()
+    out.push({
+      label: v.name,
+      kind: 'Variable',
+      insertText: v.name,
+      detail:
+        desc ||
+        (v.source === 'auto'
+          ? tr('tplCompletion.globalFromWriteback')
+          : tr('tplCompletion.globalPlain')),
+      documentation: desc || undefined,
+      filterText: v.name,
+      sortText: `${v.source === 'auto' ? '1' : '0'}_${v.name}`,
+    })
+  }
+  out.sort((a, b) => {
+    const x = a.sortText ?? ''
+    const y = b.sortText ?? ''
+    return x < y ? -1 : x > y ? 1 : 0
+  })
+  return out
+}
+
+export function memberExprAt(inner: string): string {
+  const m = /([a-zA-Z_$][\w$]*(?:\.[\w$]*)*)$/.exec(inner)
+  return m ? m[1] : ''
+}
+
+export function typedReplaceRange(lineNumber: number, column: number, typed: string): PlainRange {
+  const startColumn = Math.max(1, column - typed.length)
+  return {
+    startLineNumber: lineNumber,
+    startColumn,
+    endLineNumber: lineNumber,
+    endColumn: column,
+  }
+}

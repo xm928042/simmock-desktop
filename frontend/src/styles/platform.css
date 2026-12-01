@@ -1,0 +1,78 @@
+:root[data-platform='macos'] {
+  --sm-topbar-left-inset: 78px;
+}
+
+:root[data-platform='windows'],
+:root[data-platform='linux'] {
+  --sm-topbar-left-inset: 12px;
+}
+
+.sm-scroll {
+  overflow: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sm-border-strong) transparent;
+}
+
+.sm-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sm-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sm-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--sm-border-strong);
+  border-radius: 3px;
+}
+
+.sm-mono-num {
+  font-family: var(--sm-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sm-method-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 1px 6px;
+  border-radius: var(--sm-radius-sm);
+  font-family: var(--sm-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--sm-method-other-fg);
+  background-color: var(--sm-method-other-bg);
+}
+
+.sm-method-chip[data-method='GET'] {
+  color: var(--sm-method-get-fg);
+  background-color: var(--sm-method-get-bg);
+}
+
+.sm-method-chip[data-method='POST'] {
+  color: var(--sm-method-post-fg);
+  background-color: var(--sm-method-post-bg);
+}
+
+.sm-method-chip[data-method='PUT'] {
+  color: var(--sm-method-put-fg);
+  background-color: var(--sm-method-put-bg);
+}
+
+.sm-method-chip[data-method='DELETE'] {
+  color: var(--sm-method-delete-fg);
+  background-color: var(--sm-method-delete-bg);
+}
+
+.sm-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
