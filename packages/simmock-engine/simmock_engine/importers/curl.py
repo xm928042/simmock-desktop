@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from simmock_engine.bilingual import BilingualError
 
-_LINE_CONT_RE = re.compile(r"\\\r?\n")
+_LINE_CONT_RE = re.compile(r"\\[ \t]*\r?\n")
 
 
 @dataclass(frozen=True)

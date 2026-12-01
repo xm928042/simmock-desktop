@@ -312,7 +312,7 @@ onBeforeUnmount(() => {
         </label>
         <label class="ws-field">
           <span>{{ t('modals.defaultPort') }}</span>
-          <el-input-number v-model="newWsPort" :min="1024" :max="65535" size="small" />
+          <el-input-number v-model="newWsPort" :min="1024" :max="65535" size="small" data-testid="create-ws-port" />
         </label>
       </div>
       <template #footer>

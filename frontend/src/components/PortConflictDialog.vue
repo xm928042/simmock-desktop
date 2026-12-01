@@ -61,7 +61,7 @@ function onApply(): void {
     </div>
     <template #footer>
       <el-button @click="emit('cancel')">{{ t('portConflict.cancel') }}</el-button>
-      <el-button type="primary" @click="onApply">{{ t('portConflict.applyAndStart') }}</el-button>
+      <el-button type="primary" data-testid="port-conflict-apply" @click="onApply">{{ t('portConflict.applyAndStart') }}</el-button>
     </template>
   </el-dialog>
 </template>

@@ -38,7 +38,7 @@ async def import_curl_route(workspace_id: int, request: Request, body: dict[str,
         raise HTTPException(status_code=400, detail={"error": exc.key, "message": str(exc), "message_en": exc.en}) from exc
 
     created_slug: str | None = None
-    if body.get("create_api", False):
+    if body.get("create_api", True):
         snap = ctx.store.load(root)
         existing_slugs = {str(a.get("slug") or "") for a in snap.apis}
         slug = api_file_slug(parsed.method, parsed.path, existing_slugs)
@@ -103,7 +103,9 @@ async def import_openapi_route(workspace_id: int, request: Request, body: dict[s
 async def import_simmock_route(workspace_id: int, request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ctx = _ctx(request)
     root = await _ws_root(ctx, workspace_id)
-    payload = body.get("data") if isinstance(body.get("data"), dict) else body
+    payload = body.get("data") or body.get("bundle") or body
+    if not isinstance(payload, dict):
+        payload = body
     strategy = str(body.get("conflict_strategy") or "rename")
     try:
         summary = ctx.store.import_from_v2_payload(root, payload, conflict_strategy=strategy)

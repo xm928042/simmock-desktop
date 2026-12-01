@@ -122,3 +122,18 @@ paths:
     assert "/payments/{id}" in exported["paths"]
     reimported = import_openapi(exported)
     assert reimported["apis"][0]["path"] == "/payments/{id}"
+
+
+def test_parse_curl_handles_chrome_url_data_raw_and_trailing_space_after_backslash():
+    cmd = (
+        "curl --url 'https://mcs.zijieapi.com/list' \\   \n"
+        "  -H 'content-type: application/json; charset=UTF-8' \\\n"
+        "  -H 'origin: https://antigravity.google' \\\n"
+        "  --data-raw '[{\"events\":[{\"event\":\"abtest_exposure\"}]}]'"
+    )
+    parsed = parse_curl(cmd)
+    assert parsed.method == "POST"
+    assert parsed.path == "/list"
+    assert parsed.content_type == "application/json"
+    assert parsed.headers["origin"] == "https://antigravity.google"
+    assert json.loads(parsed.body_text or "[]")[0]["events"][0]["event"] == "abtest_exposure"

@@ -192,6 +192,7 @@ async function onToggleRunning(ws: WorkspaceSummary): Promise<void> {
       <button
         type="button"
         class="action-btn"
+        data-testid="curl-import-btn"
         :title="t('topbar.curlImport')"
         :aria-label="t('topbar.curlImport')"
         @click="emit('openCurlImport')"

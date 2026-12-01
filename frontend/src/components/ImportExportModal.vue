@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import { sidecarClient } from '../services/sidecarClient.ts'
 import { useWorkspacesStore } from '../stores/workspaces.ts'
 
@@ -29,16 +30,23 @@ async function onImport(): Promise<void> {
   busy.value = true
   statusMsg.value = ''
   try {
-    const parsed = JSON.parse(payloadText.value)
-    const body =
-      importFormat.value === 'har'
-        ? { har: parsed }
-        : importFormat.value === 'openapi'
-          ? { spec: parsed }
-          : { bundle: parsed }
+    let body: Record<string, unknown>
+    if (importFormat.value === 'openapi') {
+      try {
+        body = { spec: JSON.parse(payloadText.value) }
+      } catch {
+        // Support raw YAML OpenAPI specs cleanly
+        body = { spec: payloadText.value }
+      }
+    } else if (importFormat.value === 'har') {
+      body = { har: JSON.parse(payloadText.value) }
+    } else {
+      body = { data: JSON.parse(payloadText.value) }
+    }
     await sidecarClient.importIntoWorkspace(wid, importFormat.value, body)
     await wsStore.refreshActiveTree()
     emit('update:visible', false)
+    ElMessage.success(t('editor.saved'))
   } catch (e: unknown) {
     statusMsg.value = e instanceof Error ? e.message : String(e)
   } finally {

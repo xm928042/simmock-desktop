@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import { sidecarClient } from '../services/sidecarClient.ts'
 import { useWorkspacesStore } from '../stores/workspaces.ts'
 
@@ -21,14 +22,25 @@ const errorMsg = ref('')
 
 async function onImport(): Promise<void> {
   const wid = wsStore.activeWorkspaceId
-  if (wid == null || !commandText.value.trim()) return
+  if (wid == null) {
+    ElMessage.warning(t('tree.noWorkspaceSelected'))
+    return
+  }
+  if (!commandText.value.trim()) return
   loading.value = true
   errorMsg.value = ''
   try {
-    await sidecarClient.importIntoWorkspace(wid, 'curl', { command: commandText.value.trim() })
+    const res = await sidecarClient.importIntoWorkspace(wid, 'curl', {
+      command: commandText.value.trim(),
+      create_api: true,
+    })
     await wsStore.refreshActiveTree()
+    if (typeof res.created_slug === 'string' && res.created_slug) {
+      wsStore.selectApi(res.created_slug)
+    }
     commandText.value = ''
     emit('update:visible', false)
+    ElMessage.success(t('editor.saved'))
   } catch (e: unknown) {
     errorMsg.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -50,12 +62,13 @@ async function onImport(): Promise<void> {
         type="textarea"
         :rows="6"
         :placeholder="t('modals.curlPlaceholder')"
+        data-testid="curl-import-input"
       />
       <p v-if="errorMsg" class="err-msg">{{ errorMsg }}</p>
     </div>
     <template #footer>
       <el-button @click="emit('update:visible', false)">{{ t('modals.cancel') }}</el-button>
-      <el-button type="primary" :loading="loading" @click="onImport">
+      <el-button type="primary" :loading="loading" data-testid="curl-import-submit" @click="onImport">
         {{ t('modals.importAction') }}
       </el-button>
     </template>

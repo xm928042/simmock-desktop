@@ -136,3 +136,36 @@ def test_create_workspace_allows_omitted_folder_path_and_strips_file_uri(tmp_pat
         )
         assert res2.status_code == 200, res2.text
         assert res2.json()["folder_path"] == str(uri_dir.resolve())
+
+
+def test_import_curl_creates_api_by_default_and_simmock_accepts_bundle_or_data(tmp_path):
+    app = create_control_app(data_dir=tmp_path / "data", control_token="tok-1")
+    hdrs = {"X-Sidecar-Token": "tok-1"}
+    with TestClient(app) as client:
+        ws_id = client.post(
+            "/api/control/workspaces/create",
+            headers=hdrs,
+            json={"name": "CurlDefault", "default_port": 9015},
+        ).json()["id"]
+
+        res = client.post(
+            f"/api/control/workspaces/{ws_id}/import/curl",
+            headers=hdrs,
+            json={
+                "command": "curl --url 'https://mcs.zijieapi.com/list' -H 'content-type: application/json' --data-raw '[{\"a\":1}]'"
+            },
+        )
+        assert res.status_code == 200, res.text
+        slug = res.json()["created_slug"]
+        assert slug and slug.startswith("post-list-")
+
+        tree = client.get(f"/api/control/workspaces/{ws_id}/tree", headers=hdrs).json()
+        assert any(a["slug"] == slug and a["path"] == "/list" for a in tree["apis"])
+
+        exported = client.get(f"/api/control/workspaces/{ws_id}/export/simmock", headers=hdrs).json()
+        imp = client.post(
+            f"/api/control/workspaces/{ws_id}/import/simmock",
+            headers=hdrs,
+            json={"data": exported, "conflict_strategy": "rename"},
+        )
+        assert imp.status_code == 200, imp.text

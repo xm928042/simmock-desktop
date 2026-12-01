@@ -220,10 +220,12 @@ function resolveChromiumExecutable() {
   await page.click('[data-testid="create-api-submit"]')
   await page.waitForSelector('[data-testid^="api-node-get-api-v1-e2e-ping-"]', { timeout: 8000 })
 
-  // 2) Create a second workspace with blank folder_path (tests default folder creation) & switch projects
+  // 2) Create a second workspace with blank folder_path & free port -> switch projects -> start service-2
+  const freeMockPort = await getFreePort()
   await page.click('[data-testid="new-workspace-btn"]')
   await page.waitForSelector('[data-testid="create-ws-name"]', { timeout: 5000 })
   await page.fill('[data-testid="create-ws-name"]', 'Second Project')
+  await page.fill('[data-testid="create-ws-port"] input', String(freeMockPort))
   await page.click('[data-testid="create-ws-submit"]')
   await page.waitForFunction(
     () => document.querySelectorAll('[data-testid^="service-pill-"]').length >= 2,
@@ -233,9 +235,19 @@ function resolveChromiumExecutable() {
   await page.click('[data-testid="service-pill-1"] button.pill-main')
   await page.waitForSelector('[data-testid^="api-node-get-api-v1-e2e-ping-"]', { timeout: 8000 })
 
-  // 3) Start mock service from TopServiceBar toggle button
-  await page.click('[data-testid="service-toggle-1"]')
-  await page.waitForSelector('[data-testid="service-pill-1"] .status-dot.is-running', { timeout: 8000 })
+  // 3) Import real multi-line Chrome cURL command via CurlImportModal
+  await page.click('[data-testid="curl-import-btn"]')
+  await page.waitForSelector('[data-testid="curl-import-input"]', { timeout: 5000 })
+  await page.fill(
+    '[data-testid="curl-import-input"]',
+    "curl --url 'https://mcs.zijieapi.com/list' \\\n  -H 'content-type: application/json; charset=UTF-8' \\\n  --data-raw '[{\"events\":[{\"event\":\"abtest_exposure\"}]}]'",
+  )
+  await page.click('[data-testid="curl-import-submit"]')
+  await page.waitForSelector('[data-testid^="api-node-post-list-"]', { timeout: 8000 })
+
+  // 4) Start mock service-2 (bound to guaranteed freeMockPort) from TopServiceBar toggle button
+  await page.click('[data-testid="service-toggle-2"]')
+  await page.waitForSelector('[data-testid="service-pill-2"] .status-dot.is-running', { timeout: 8000 })
 
   await page.click('[data-testid="command-palette-trigger"]')
   await page.waitForSelector('[data-testid="command-palette-modal"]')
