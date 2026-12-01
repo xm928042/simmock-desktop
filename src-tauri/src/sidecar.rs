@@ -91,6 +91,18 @@ impl SidecarManager {
         self.data_dir().join("logs")
     }
 
+    #[cfg(debug_assertions)]
+    pub fn attach_dev_external(&self, port: u16, token: String, data_dir: PathBuf) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.port = port;
+            guard.token = token;
+            guard.status = "running".to_string();
+            guard.last_error = None;
+            guard.child = None;
+            guard.data_dir = data_dir;
+        }
+    }
+
     pub async fn start(&self, data_dir: &Path, binary_path: Option<PathBuf>) -> Result<(), String> {
         let port = allocate_free_local_port()?;
         let token = generate_sidecar_token();
@@ -211,5 +223,21 @@ mod tests {
         assert_eq!(compute_restart_backoff_ms(0), 500);
         assert_eq!(compute_restart_backoff_ms(1), 1000);
         assert_eq!(compute_restart_backoff_ms(10), 16_000);
+    }
+
+    #[test]
+    fn attach_dev_external_exposes_running_snapshot() {
+        let mgr = SidecarManager::default();
+        mgr.attach_dev_external(
+            19201,
+            "dev-token-123".to_string(),
+            PathBuf::from("/tmp/simmock-dev"),
+        );
+        let snap = mgr.snapshot();
+        assert_eq!(snap.port, 19201);
+        assert_eq!(snap.token, "dev-token-123");
+        assert_eq!(snap.status, "running");
+        assert_eq!(snap.last_error, None);
+        assert_eq!(mgr.data_dir(), PathBuf::from("/tmp/simmock-dev"));
     }
 }

@@ -13,6 +13,22 @@
 
 ## Local Development
 
+### Quick Debug Launch (Live Auto-Reload, No Restart / Recompile)
+
+When modifying Vue/TypeScript/CSS (`frontend/`) or Python (`sidecar/app/`, `packages/simmock-engine/`), changes take effect immediately on save — frontend updates via **Vite HMR** and Python backend/engine reloads automatically via **Uvicorn (`watchfiles`)**. Only Rust edits under `src-tauri/` need `--rebuild-rust`.
+
+```bash
+# Desktop debug window (Vite HMR at 127.0.0.1:5173 + Python auto-reload + pre-built debug shell)
+./scripts/dev-desktop.sh
+# Only pass --rebuild-rust if you changed Rust code under src-tauri/
+./scripts/dev-desktop.sh --rebuild-rust
+
+# Browser-only debug mode (Vite HMR at http://127.0.0.1:5173 + Python auto-reload)
+./scripts/dev-web.sh
+```
+
+### Manual / Full Release Commands
+
 ```bash
 # 1. Start Python Sidecar (requires packages/simmock-engine + sidecar deps)
 cd sidecar

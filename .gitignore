@@ -22,3 +22,6 @@ src-tauri/target/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local dev data
+.dev-data/

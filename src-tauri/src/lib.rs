@@ -77,6 +77,25 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("simmock-desktop"));
+
+            #[cfg(debug_assertions)]
+            if let (Ok(port_str), Ok(token)) = (
+                std::env::var("SIMMOCK_DEV_SIDECAR_PORT"),
+                std::env::var("SIMMOCK_DEV_SIDECAR_TOKEN"),
+            ) {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    if port > 0 && !token.trim().is_empty() {
+                        let dev_data_dir = std::env::var("SIMMOCK_DATA_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or(data_dir);
+                        sidecar.attach_dev_external(port, token, dev_data_dir);
+                        return Ok(());
+                    }
+                }
+            }
+
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));

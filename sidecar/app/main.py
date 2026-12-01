@@ -152,6 +152,17 @@ async def _serve(control_port: int, data_dir: pathlib.Path, token: str) -> None:
     await server.serve()
 
 
+def create_dev_app() -> FastAPI:
+    """Factory for `uvicorn app.main:create_dev_app --factory --reload` local dev mode."""
+    data_dir_raw = os.environ.get("SIMMOCK_DATA_DIR", "").strip()
+    token = os.environ.get("SIMMOCK_SIDECAR_TOKEN", "").strip()
+    if not data_dir_raw:
+        raise RuntimeError("Missing SIMMOCK_DATA_DIR for dev reload app")
+    if not token:
+        raise RuntimeError("Missing SIMMOCK_SIDECAR_TOKEN for dev reload app")
+    return create_control_app(data_dir=pathlib.Path(data_dir_raw), control_token=token)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="SimMock Desktop Sidecar")
     parser.add_argument("--control-port", type=int, required=True)
