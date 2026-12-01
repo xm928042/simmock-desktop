@@ -1,0 +1,253 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import TopServiceBar from './components/TopServiceBar.vue'
+import NavRail from './components/NavRail.vue'
+import SplitResizer from './components/SplitResizer.vue'
+import PortConflictDialog from './components/PortConflictDialog.vue'
+import { useLayoutStore } from './stores/layout.ts'
+import { useThemeStore } from './stores/theme.ts'
+import { useWorkspacesStore } from './stores/workspaces.ts'
+import { formatShortcut } from './utils/shortcut.ts'
+
+const { t } = useI18n()
+const layout = useLayoutStore()
+const theme = useThemeStore()
+const wsStore = useWorkspacesStore()
+
+const shellRef = ref<HTMLElement | null>(null)
+const mainRef = ref<HTMLElement | null>(null)
+const statusNotice = ref('')
+const commandPaletteOpen = ref(false)
+
+let roShell: ResizeObserver | null = null
+let roMain: ResizeObserver | null = null
+
+const shortcutHint = computed(() => formatShortcut('K', theme.platform))
+
+function onKeyDown(ev: KeyboardEvent): void {
+  const isMod = ev.metaKey || ev.ctrlKey
+  if (isMod && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault()
+    commandPaletteOpen.value = !commandPaletteOpen.value
+  } else if (isMod && ev.key === '\\') {
+    ev.preventDefault()
+    layout.toggleSidebar()
+  }
+}
+
+onMounted(async () => {
+  await theme.init()
+  await wsStore.loadWorkspaces(true)
+
+  if (typeof ResizeObserver !== 'undefined') {
+    if (shellRef.value) {
+      layout.setShellWidth(shellRef.value.clientWidth, shellRef.value.clientHeight)
+      roShell = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          layout.setShellWidth(entry.contentRect.width, entry.contentRect.height)
+        }
+      })
+      roShell.observe(shellRef.value)
+    }
+    if (mainRef.value) {
+      layout.setMainWidth(mainRef.value.clientWidth)
+      roMain = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          layout.setMainWidth(entry.contentRect.width)
+        }
+      })
+      roMain.observe(mainRef.value)
+    }
+  }
+
+  window.addEventListener('keydown', onKeyDown)
+})
+
+onBeforeUnmount(() => {
+  roShell?.disconnect()
+  roMain?.disconnect()
+  window.removeEventListener('keydown', onKeyDown)
+})
+</script>
+
+<template>
+  <div ref="shellRef" class="ide-shell" data-testid="ide-shell">
+    <TopServiceBar
+      @open-command-palette="commandPaletteOpen = true"
+      @open-curl-import="() => {}"
+      @open-import-export="() => {}"
+      @open-env-manager="() => {}"
+      @open-parse-errors="() => {}"
+      @open-create-workspace="() => {}"
+      @open-folder-workspace="() => {}"
+    />
+
+    <div class="ide-body">
+      <NavRail />
+
+      <aside
+        v-if="layout.activeNav === 'apis' && !layout.sidebarCollapsed"
+        class="ide-sidebar"
+        data-testid="ide-sidebar"
+        :style="{ width: `${layout.sidebarWidth}px` }"
+      >
+        <div class="placeholder-panel">
+          <span>{{ wsStore.activeWorkspace?.name ?? t('app.title') }}</span>
+        </div>
+      </aside>
+
+      <SplitResizer
+        v-if="layout.activeNav === 'apis' && !layout.sidebarCollapsed"
+        orientation="vertical"
+        label="Resize workspace sidebar"
+        @resize-delta="(d) => layout.setSidebarWidth(layout.sidebarWidth + d)"
+      />
+
+      <div class="ide-center">
+        <main ref="mainRef" class="ide-main" data-testid="ide-main">
+          <div class="placeholder-main">
+            <p class="empty-hint">
+              {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
+            </p>
+          </div>
+        </main>
+
+        <SplitResizer
+          v-if="layout.drawerOpen"
+          orientation="horizontal"
+          label="Resize traffic drawer"
+          @resize-delta="(d) => layout.setDrawerHeight(layout.drawerHeight - d)"
+        />
+
+        <section
+          v-if="layout.drawerOpen"
+          class="ide-drawer"
+          data-testid="traffic-drawer"
+          :style="{ height: `${layout.drawerHeight}px` }"
+        >
+          <div class="drawer-header">{{ t('traffic.title') }}</div>
+        </section>
+
+        <footer
+          v-else
+          class="drawer-collapsed-bar"
+          data-testid="traffic-collapsed-bar"
+          @click="layout.toggleDrawer()"
+        >
+          <span>{{ t('traffic.title') }}</span>
+        </footer>
+      </div>
+    </div>
+
+    <div class="sr-only" role="status" aria-atomic="true">{{ statusNotice }}</div>
+
+    <PortConflictDialog
+      :conflict="wsStore.portConflict"
+      @resolve="(p) => wsStore.resolvePortConflict(p, false)"
+      @cancel="wsStore.dismissPortConflict()"
+    />
+  </div>
+</template>
+
+<style scoped>
+.ide-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--sm-bg-canvas);
+  color: var(--sm-text-primary);
+  container-type: inline-size;
+  container-name: ide-shell;
+  overflow: hidden;
+}
+
+.ide-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.ide-sidebar {
+  height: 100%;
+  flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--sm-bg-surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ide-center {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ide-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--sm-bg-surface);
+  container-type: inline-size;
+  container-name: ide-main;
+  overflow: hidden;
+}
+
+.ide-drawer {
+  flex-shrink: 0;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--sm-bg-canvas);
+  border-top: 1px solid var(--sm-border);
+  z-index: var(--sm-z-drawer);
+  display: flex;
+  flex-direction: column;
+}
+
+.drawer-collapsed-bar {
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--sm-space-3);
+  border-top: 1px solid var(--sm-border);
+  background-color: var(--sm-bg-canvas);
+  color: var(--sm-text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.placeholder-panel,
+.placeholder-main {
+  padding: var(--sm-space-4);
+}
+
+.empty-hint {
+  color: var(--sm-text-muted);
+}
+
+.drawer-header {
+  padding: var(--sm-space-2) var(--sm-space-3);
+  font-weight: 600;
+  font-size: 12px;
+  border-bottom: 1px solid var(--sm-border);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+</style>
