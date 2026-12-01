@@ -10,6 +10,7 @@ import CommandPaletteModal from './components/CommandPaletteModal.vue'
 import CurlImportModal from './components/CurlImportModal.vue'
 import ImportExportModal from './components/ImportExportModal.vue'
 import ParseErrorDrawer from './components/ParseErrorDrawer.vue'
+import UnifiedRequestBar from './components/UnifiedRequestBar.vue'
 import { pickFolder } from './services/desktopBridge.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useThemeStore } from './stores/theme.ts'
@@ -146,7 +147,8 @@ onBeforeUnmount(() => {
 
       <div class="ide-center">
         <main ref="mainRef" class="ide-main" data-testid="ide-main">
-          <div class="placeholder-main">
+          <UnifiedRequestBar v-if="layout.activeNav === 'apis' && wsStore.selectedApi" />
+          <div v-else-if="layout.activeNav === 'apis'" class="placeholder-main">
             <p class="empty-hint">
               {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
             </p>
