@@ -14,16 +14,21 @@ import UnifiedRequestBar from './components/UnifiedRequestBar.vue'
 import DebugTab from './components/DebugTab.vue'
 import QuickDebugView from './components/QuickDebugView.vue'
 import EnvironmentManagerModal from './components/EnvironmentManagerModal.vue'
+import LiveTrafficDrawer from './components/LiveTrafficDrawer.vue'
+import LogsView from './components/LogsView.vue'
+import SettingsView from './components/SettingsView.vue'
 import { pickFolder } from './services/desktopBridge.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useThemeStore } from './stores/theme.ts'
 import { useWorkspacesStore } from './stores/workspaces.ts'
+import { useTrafficStore } from './stores/traffic.ts'
 import { formatShortcut } from './utils/shortcut.ts'
 
 const { t } = useI18n()
 const layout = useLayoutStore()
 const theme = useThemeStore()
 const wsStore = useWorkspacesStore()
+const traffic = useTrafficStore()
 
 const shellRef = ref<HTMLElement | null>(null)
 const mainRef = ref<HTMLElement | null>(null)
@@ -85,6 +90,14 @@ function onKeyDown(ev: KeyboardEvent): void {
 onMounted(async () => {
   await theme.init()
   await wsStore.loadWorkspaces(true)
+  traffic.onWorkspaceReloaded((workspaceId) => {
+    if (workspaceId === wsStore.activeWorkspaceId) {
+      void wsStore.refreshActiveTree()
+    } else {
+      void wsStore.loadWorkspaces(false)
+    }
+  })
+  traffic.connect()
 
   if (typeof ResizeObserver !== 'undefined') {
     if (shellRef.value) {
@@ -111,6 +124,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  traffic.disconnect()
   roShell?.disconnect()
   roMain?.disconnect()
   window.removeEventListener('keydown', onKeyDown)
@@ -156,6 +170,8 @@ onBeforeUnmount(() => {
             </template>
           </UnifiedRequestBar>
           <QuickDebugView v-else-if="layout.activeNav === 'debug'" />
+          <LogsView v-else-if="layout.activeNav === 'logs'" />
+          <SettingsView v-else-if="layout.activeNav === 'settings'" />
           <div v-else-if="layout.activeNav === 'apis'" class="placeholder-main">
             <p class="empty-hint">
               {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
@@ -176,7 +192,7 @@ onBeforeUnmount(() => {
           data-testid="traffic-drawer"
           :style="{ height: `${layout.drawerHeight}px` }"
         >
-          <div class="drawer-header">{{ t('traffic.title') }}</div>
+          <LiveTrafficDrawer />
         </section>
 
         <footer
