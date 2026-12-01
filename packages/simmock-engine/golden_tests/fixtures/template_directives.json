@@ -1,0 +1,40 @@
+[
+  {
+    "id": "set_if_repeat_raw",
+    "format": "json",
+    "template": "{\"$set\": {\"uid\": \"${path.id}\", \"vip\": \"${request.query.plan == 'pro'}\"}, \"user\": \"${uid}\", \"tier\": {\"$if\": \"vip\", \"$then\": \"PRO\", \"$else\": \"FREE\"}, \"literal\": {\"$raw\": {\"keep\": \"${noop}\"}}, \"rows\": [\"${repeat(2)}\", {\"idx\": \"${index}\", \"id\": \"${index + 1}\"}]}",
+    "ctx": {
+      "method": "GET",
+      "path": "/users/77",
+      "path_params": {"id": "77"},
+      "query": {"plan": "pro"}
+    },
+    "expected": {
+      "user": "77",
+      "tier": "PRO",
+      "literal": {"keep": "${noop}"},
+      "rows": [{"idx": 0, "id": 1}, {"idx": 1, "id": 2}]
+    }
+  },
+  {
+    "id": "switch_and_vars_namespace",
+    "format": "json",
+    "template": "{\"$set\": {\"role\": \"${vars.global.role}\"}, \"access\": {\"$switch\": [{\"$if\": \"role == 'admin'\", \"$then\": \"all\"}, {\"$if\": \"role == 'user'\", \"$then\": \"read\"}, {\"$else\": \"none\"}]}, \"iface\": \"${vars.interface.tag}\"}",
+    "ctx": {
+      "vars": {"global": {"role": "user"}, "interface": {"tag": "v2"}}
+    },
+    "expected": {
+      "access": "read",
+      "iface": "v2"
+    }
+  },
+  {
+    "id": "text_escaped_literal",
+    "format": "text",
+    "template": "id=${path.id},lit=$${not_eval}",
+    "ctx": {
+      "path_params": {"id": "9"}
+    },
+    "expected_text": "id=9,lit=${not_eval}"
+  }
+]
