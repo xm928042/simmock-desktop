@@ -5,8 +5,37 @@ pub mod tray;
 
 use keyring::KeyringVault;
 use sidecar::SidecarManager;
+use std::path::PathBuf;
 use tauri::{Manager, WindowEvent};
 use tray::TrayState;
+
+pub fn sidecar_binary_filename() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "simmock-sidecar.exe"
+    } else {
+        "simmock-sidecar"
+    }
+}
+
+pub fn resolve_sidecar_binary(
+    exe_dir: Option<PathBuf>,
+    resource_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let fname = sidecar_binary_filename();
+    if let Some(dir) = exe_dir {
+        let adjacent = dir.join(fname);
+        if adjacent.exists() {
+            return Some(adjacent);
+        }
+    }
+    if let Some(res) = resource_dir {
+        let nested = res.join("binaries").join(fname);
+        if nested.exists() {
+            return Some(nested);
+        }
+    }
+    None
+}
 
 pub fn run() {
     let sidecar_mgr = SidecarManager::default();
@@ -48,12 +77,10 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("simmock-desktop"));
-            let resource_bin = handle
-                .path()
-                .resource_dir()
+            let exe_dir = std::env::current_exe()
                 .ok()
-                .map(|dir| dir.join("binaries").join("simmock-sidecar"))
-                .filter(|p| p.exists());
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            let resource_bin = resolve_sidecar_binary(exe_dir, handle.path().resource_dir().ok());
 
             tauri::async_runtime::spawn(async move {
                 let _ = sidecar.start(&data_dir, resource_bin).await;
@@ -76,4 +103,22 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SimMock Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_exe_adjacent_sidecar_binary_first() {
+        let tmp = std::env::temp_dir().join(format!("simmock-res-{}", std::process::id()));
+        let exe_dir = tmp.join("MacOS");
+        let _ = std::fs::create_dir_all(&exe_dir);
+        let bin = exe_dir.join(sidecar_binary_filename());
+        std::fs::write(&bin, b"stub").expect("write stub");
+
+        let found = resolve_sidecar_binary(Some(exe_dir.clone()), Some(tmp.join("Resources")));
+        assert_eq!(found, Some(bin));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

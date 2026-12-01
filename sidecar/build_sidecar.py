@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -26,9 +27,13 @@ HIDDEN_IMPORTS = [
     "uvicorn.lifespan.on",
     "watchfiles",
     "sqlite3",
+    "aiosqlite",
+    "jwt",
+    "jsonpath_ng",
     "faker",
     "httpx",
     "yaml",
+    "simmock_engine",
 ]
 
 
@@ -54,7 +59,7 @@ def sidecar_binary_name(triple: str) -> str:
     return f"simmock-sidecar-{triple}{ext}"
 
 
-def build_pyinstaller_cmd(triple: str) -> list[str]:
+def build_pyinstaller_cmd(triple: str, spec_dir: pathlib.Path | None = None) -> list[str]:
     cmd = [
         sys.executable,
         "-m",
@@ -69,6 +74,8 @@ def build_pyinstaller_cmd(triple: str) -> list[str]:
         "--paths",
         str(ENGINE_SRC),
     ]
+    if spec_dir is not None:
+        cmd.extend(["--specpath", str(spec_dir)])
     for mod in HIDDEN_IMPORTS:
         cmd.extend(["--hidden-import", mod])
     cmd.append(str(SIDECAR_DIR / "app" / "main.py"))
@@ -82,29 +89,31 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     triple = args.target or detect_rust_target_triple()
+    out_name = sidecar_binary_name(triple)
+    dest_path = BINARIES_DIR / out_name
     entry = SIDECAR_DIR / "app" / "main.py"
     if not entry.is_file():
         raise FileNotFoundError(f"Sidecar entrypoint missing: {entry}")
     if not (ENGINE_SRC / "simmock_engine").is_dir():
         raise FileNotFoundError(f"Engine source directory missing: {ENGINE_SRC / 'simmock_engine'}")
 
-    cmd = build_pyinstaller_cmd(triple)
-    out_name = sidecar_binary_name(triple)
-    dest_path = BINARIES_DIR / out_name
-
     if args.dry_run:
+        cmd = build_pyinstaller_cmd(triple)
         print(f"TARGET={triple}")
         print(f"DEST={dest_path}")
         print("CMD=" + " ".join(cmd))
         return 0
 
-    subprocess.run(cmd, cwd=SIDECAR_DIR, check=True)
-    built = SIDECAR_DIR / "dist" / out_name
-    if not built.is_file():
-        raise FileNotFoundError(f"Expected PyInstaller artifact not found: {built}")
+    with tempfile.TemporaryDirectory(prefix="simmock-pyi-") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        cmd = build_pyinstaller_cmd(triple, spec_dir=tmp)
+        subprocess.run(cmd, cwd=SIDECAR_DIR, check=True)
+        built = SIDECAR_DIR / "dist" / out_name
+        if not built.is_file():
+            raise FileNotFoundError(f"Expected PyInstaller artifact not found: {built}")
 
-    BINARIES_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(built, dest_path)
+        BINARIES_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built, dest_path)
     print(f"BUILT_SIDECAR={dest_path}")
     return 0
 
