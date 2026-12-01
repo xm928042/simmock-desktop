@@ -16,6 +16,9 @@ import uvicorn
 from fastapi import Body, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.control import apis as apis_router
+from app.control import port_io as port_io_router
+from app.control import workspaces as workspaces_router
 from app.control.secrets_mem import MemorySecretStore
 from app.control.security import SseTicketStore, install_security_middleware
 from app.control.state import SidecarContext, SidecarSettings
@@ -92,6 +95,10 @@ def create_control_app(
     @app.post("/api/control/sse-ticket")
     async def issue_sse_ticket() -> dict[str, str]:
         return {"ticket": ctx.tickets.issue()}
+
+    app.include_router(workspaces_router.router)
+    app.include_router(apis_router.router)
+    app.include_router(port_io_router.router)
 
     return app
 
