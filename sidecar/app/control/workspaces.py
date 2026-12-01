@@ -18,8 +18,14 @@ def _ctx(request: Request) -> SidecarContext:
     return request.app.state.ctx
 
 
-def _validate_port(port: int) -> int:
-    if isinstance(port, bool) or not isinstance(port, int) or port < 1 or port > 65535:
+def _validate_port(raw_port: Any) -> int:
+    if raw_port is None or isinstance(raw_port, bool):
+        raise HTTPException(status_code=400, detail={"error": "invalid_port", "message": f"端口必须在 1~65535 之间：{raw_port}"})
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={"error": "invalid_port", "message": f"端口必须是整数：{raw_port}"}) from exc
+    if port < 1 or port > 65535:
         raise HTTPException(status_code=400, detail={"error": "invalid_port", "message": f"端口必须在 1~65535 之间：{port}"})
     return port
 
@@ -71,7 +77,8 @@ async def create_workspace(request: Request, body: dict[str, Any] = Body(...)) -
     raw_folder = str(body.get("folder_path") or "").strip()
     if not name or not raw_folder:
         raise HTTPException(status_code=400, detail={"error": "invalid_input", "message": "name 与 folder_path 不能为空"})
-    default_port = _validate_port(int(body.get("default_port") or 9001))
+    raw_default_port = body.get("default_port") if "default_port" in body else 9001
+    default_port = _validate_port(raw_default_port)
     root = pathlib.Path(raw_folder).resolve()
     ctx.store.save_project(
         root,
@@ -133,7 +140,7 @@ async def update_workspace_port(workspace_id: int, request: Request, body: dict[
     ws = await ctx.db.get_workspace(workspace_id)
     if ws is None:
         raise HTTPException(status_code=404, detail={"error": "workspace_not_found"})
-    port = _validate_port(int(body.get("port")))
+    port = _validate_port(body.get("port"))
     lan_enabled = body.get("lan_enabled")
     if lan_enabled is not None:
         lan_enabled = bool(lan_enabled)

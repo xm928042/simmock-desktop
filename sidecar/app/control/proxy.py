@@ -11,6 +11,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Request
 from simmock_engine.outbound import DesktopOutboundPolicy, OutboundBlocked
 
+from app.control.apis import _validate_slug
 from app.control.state import SidecarContext
 from app.workspace.naming import stub_file_slug
 
@@ -138,6 +139,7 @@ async def save_stub_from_response(
     request: Request,
     body: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
+    _validate_slug(slug, "api_slug")
     ctx = _ctx(request)
     ws = await ctx.db.get_workspace(workspace_id)
     if ws is None:
@@ -150,7 +152,11 @@ async def save_stub_from_response(
 
     idx = len(target.get("examples") or []) + 1
     stub_name = str(body.get("name") or f"Captured {idx}")
-    s_slug = str(body.get("slug") or stub_file_slug(stub_name, idx))
+    raw_slug = body.get("slug")
+    if raw_slug is not None:
+        s_slug = _validate_slug(str(raw_slug), "stub_slug")
+    else:
+        s_slug = stub_file_slug(stub_name, idx)
     tpl_raw = str(body.get("response_body") if body.get("response_body") is not None else "")
     stub_meta = {
         "slug": s_slug,

@@ -164,6 +164,8 @@ class WorkspaceStore:
         method = str(api_dict.get("method") or "GET").upper()
         path = str(api_dict.get("path") or "/")
         slug = str(api_dict.get("slug") or api_file_slug(method, path))
+        if "/" in slug or "\\" in slug or ".." in slug:
+            raise ValueError(f"Unsafe API slug: {slug}")
 
         api_dir = root / safe_dir_relpath(dir_path)
         api_file = api_dir / f"{slug}.api.json"
@@ -187,6 +189,8 @@ class WorkspaceStore:
         stubs_dir.mkdir(parents=True, exist_ok=True)
         meta = dict(stub_meta or {"name": "default", "is_default": True})
         s_slug = str(meta.get("slug") or stub_file_slug(str(meta.get("name") or "default"), 1))
+        if "/" in s_slug or "\\" in s_slug or ".." in s_slug:
+            raise ValueError(f"Unsafe stub slug: {s_slug}")
         fmt = str(meta.get("response_format") or "json").lower()
         tpl_ext = _FMT_EXT.get(fmt, ".template.txt")
         tpl_filename = f"{s_slug}{tpl_ext}"
