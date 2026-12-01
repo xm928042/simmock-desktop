@@ -1,0 +1,49 @@
+:root {
+  --el-font-family: var(--sm-font-sans);
+  --el-color-primary: var(--sm-primary);
+  --el-color-primary-light-3: var(--sm-primary-hover);
+  --el-color-primary-dark-2: var(--sm-primary-active);
+  --el-color-success: var(--sm-success);
+  --el-color-warning: var(--sm-warning);
+  --el-color-danger: var(--sm-danger);
+
+  --el-bg-color: var(--sm-bg-surface);
+  --el-bg-color-page: var(--sm-bg-canvas);
+  --el-bg-color-overlay: var(--sm-bg-elevated);
+
+  --el-text-color-primary: var(--sm-text-primary);
+  --el-text-color-regular: var(--sm-text-regular);
+  --el-text-color-secondary: var(--sm-text-secondary);
+  --el-text-color-placeholder: var(--sm-text-muted);
+
+  --el-border-color: var(--sm-border);
+  --el-border-color-light: var(--sm-border-subtle);
+  --el-border-color-lighter: var(--sm-border-subtle);
+  --el-fill-color-light: var(--sm-bg-subtle);
+  --el-fill-color-blank: var(--sm-bg-surface);
+
+  --el-border-radius-base: var(--sm-radius-md);
+  --el-border-radius-small: var(--sm-radius-sm);
+  --el-component-size: 30px;
+}
+
+.el-overlay {
+  z-index: var(--sm-z-modal) !important;
+}
+
+.el-popper {
+  z-index: var(--sm-z-popover) !important;
+  box-shadow: var(--sm-shadow-popover) !important;
+}
+
+.el-dialog {
+  border: 1px solid var(--sm-border);
+  border-radius: var(--sm-radius-modal);
+  box-shadow: var(--sm-shadow-modal);
+}
+
+.monaco-editor .suggest-widget,
+.monaco-editor .monaco-hover,
+body > .monaco-editor .overflowingContentWidgets {
+  z-index: var(--sm-z-monaco-widget) !important;
+}

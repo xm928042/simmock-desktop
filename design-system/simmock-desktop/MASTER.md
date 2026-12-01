@@ -68,8 +68,8 @@
 | `--sm-warning` | `#805500` | `#d9a441` | 透传提示、未保存草稿、3xx/4xx 提示 |
 | `--sm-warning-soft` | `#f6efdd` | `rgba(217, 164, 65, 0.15)` | 告警标签浅底 |
 | `--sm-warning-dot` | `#d97706` | `#f59e0b` | 告警状态圆点 |
-| `--sm-danger` | `#b3352f` | `#e06a6a` | 端口冲突、损坏 JSON、5xx、危险操作 |
-| `--sm-danger-soft` | `#f7e5e3` | `rgba(224, 106, 106, 0.15)` | 错误徽标与危险态浅底 |
+| `--sm-danger` | `#b3352f` | `#ff8585` | 端口冲突、损坏 JSON、5xx、危险操作（实算 ≥ 4.5:1） |
+| `--sm-danger-soft` | `#f7e5e3` | `rgba(255, 133, 133, 0.14)` | 错误徽标与危险态浅底 |
 | `--sm-danger-dot` | `#dc2626` | `#ef4444` | 错误/故障状态圆点 |
 | `--sm-code-bg` | `#fafbfc` | `#16181d` | Monaco 编辑器与代码/JSON 预览底 |
 | `--sm-code-border` | `#e2e8f0` | `#2e3036` | 代码容器边框 |
