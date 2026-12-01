@@ -179,7 +179,19 @@ function resolveChromiumExecutable() {
         }
       }, theme)
 
+      const fontReport = await page.evaluate(async () => {
+        await document.fonts.ready
+        const families = Array.from(document.fonts).map((f) => `${f.family}:${f.status}`)
+        return {
+          hasInter: Array.from(document.fonts).some((f) => f.family.includes('Inter') && f.status === 'loaded'),
+          hasMono: Array.from(document.fonts).some((f) => f.family.includes('JetBrains Mono')),
+          count: families.length,
+        }
+      })
+
       assert.equal(audit.dataTheme, theme, `Theme mismatch on ${res.name}`)
+      assert.ok(fontReport.hasInter, `Inter font failed to load on ${res.name}/${theme}`)
+      assert.ok(fontReport.hasMono, `JetBrains Mono font missing on ${res.name}/${theme}`)
       assert.ok(
         audit.scrollWidth <= audit.innerWidth,
         `Horizontal overflow on ${res.name}/${theme}: ${audit.scrollWidth} > ${audit.innerWidth}`,
@@ -211,6 +223,11 @@ function resolveChromiumExecutable() {
   await page.waitForSelector('[data-testid="settings-view"]')
   await page.click('[data-testid="nav-btn-debug"]')
   await page.waitForSelector('[data-testid="quick-debug-view"]')
+
+  const beforeTheme = await page.evaluate(() => document.documentElement.dataset.theme)
+  await page.click('[data-testid="theme-toggle-btn"]')
+  const afterTheme = await page.evaluate(() => document.documentElement.dataset.theme)
+  assert.notEqual(afterTheme, beforeTheme, 'Theme toggle button did not flip theme')
 
   assert.deepEqual(consoleErrors, [], `Console errors observed: ${consoleErrors.join('; ')}`)
   assert.deepEqual(pageErrors, [], `Page errors observed: ${pageErrors.join('; ')}`)
