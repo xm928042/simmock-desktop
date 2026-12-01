@@ -71,9 +71,10 @@ def _match_contains(api_path: str, sub_path: str) -> dict[str, str] | None:
 
 
 def _match_regex(api_path: str, sub_path: str) -> dict[str, str] | None:
-    try:
-        pattern = re.compile(api_path)
-    except re.error:
+    from simmock_engine.matcher.regex_safety import compile_safe_regex
+
+    pattern = compile_safe_regex(api_path)
+    if pattern is None:
         return None
     m = pattern.fullmatch(sub_path)
     if not m:

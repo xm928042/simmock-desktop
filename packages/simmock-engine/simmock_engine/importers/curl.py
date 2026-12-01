@@ -61,6 +61,26 @@ def parse_curl(command: str) -> ParsedCurlRequest:
             "Input is not a valid curl command (must start with curl)",
         )
 
+    expanded: list[str] = [tokens[0]]
+    _EQ_FLAGS = (
+        "--request=",
+        "--header=",
+        "--data=",
+        "--data-raw=",
+        "--data-binary=",
+        "--data-ascii=",
+        "--url=",
+        "--user-agent=",
+        "--cookie=",
+    )
+    for tok in tokens[1:]:
+        if tok.startswith(_EQ_FLAGS):
+            flag, val = tok.split("=", 1)
+            expanded.extend((flag, val))
+        else:
+            expanded.append(tok)
+    tokens = expanded
+
     explicit_method: str | None = None
     force_get = False
     headers: dict[str, str] = {}

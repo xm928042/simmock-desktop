@@ -122,9 +122,20 @@ def import_har(
             skipped_static += 1
             continue
 
-        body_text = str(content.get("text") or "")
+        raw_text = str(content.get("text") or "")
+        if str(content.get("encoding") or "").lower() == "base64" and raw_text:
+            import base64
+            import binascii
+
+            try:
+                body_text = base64.b64decode(raw_text, validate=False).decode("utf-8", errors="replace")
+            except (binascii.Error, ValueError):
+                body_text = raw_text
+        else:
+            body_text = raw_text
         resp_headers = _headers_dict(resp.get("headers"))
-        status_code = int(resp.get("status") or 200)
+        raw_status = int(resp.get("status") or 0)
+        status_code = raw_status if 100 <= raw_status <= 599 else 200
         key = (method, path)
         if key not in grouped:
             grouped[key] = {

@@ -74,17 +74,22 @@ def _serialize_example_val(val: Any) -> str:
     return json.dumps(val, ensure_ascii=False, indent=2)
 
 
-def _schema_to_stub(schema: Any) -> Any:
-    if not isinstance(schema, dict):
+_MAX_SCHEMA_DEPTH = 12
+
+
+def _schema_to_stub(schema: Any, depth: int = 0) -> Any:
+    if depth >= _MAX_SCHEMA_DEPTH or not isinstance(schema, dict):
         return None
     if "example" in schema:
         return schema["example"]
     typ = schema.get("type")
     if typ == "object" or "properties" in schema:
         props = schema.get("properties") or {}
-        return {k: _schema_to_stub(v) for k, v in props.items()}
+        if not isinstance(props, dict):
+            return {}
+        return {k: _schema_to_stub(v, depth + 1) for k, v in props.items()}
     if typ == "array":
-        item = _schema_to_stub(schema.get("items") or {})
+        item = _schema_to_stub(schema.get("items") or {}, depth + 1)
         return [item] if item is not None else []
     if typ == "integer":
         return 0

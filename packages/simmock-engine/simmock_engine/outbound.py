@@ -204,15 +204,23 @@ class DesktopOutboundPolicy:
                     code="self_loop_blocked",
                 )
 
-        if not self.allow_private and any(_is_private_ip(ip) for ip in ips):
-            allow_entries = [e for raw in self.allowlist if (e := _parse_entry(raw)) is not None]
-            if not any(_entry_matches(entry, host, port, ips) for entry in allow_entries):
+        if not self.allow_private:
+            if not ips:
                 raise OutboundBlocked(
-                    "errors.outbound.private",
-                    f"私有或环回地址未在允许名单中：{host}",
-                    f"Private or loopback target blocked by outbound policy: {host}",
-                    code="private_blocked",
+                    "errors.outbound.dnsError",
+                    f"无法解析目标主机名：{host}",
+                    f"DNS resolution failed for target host: {host}",
+                    code="dns_error",
                 )
+            if any(_is_private_ip(ip) for ip in ips):
+                allow_entries = [e for raw in self.allowlist if (e := _parse_entry(raw)) is not None]
+                if not any(_entry_matches(entry, host, port, ips) for entry in allow_entries):
+                    raise OutboundBlocked(
+                        "errors.outbound.private",
+                        f"私有或环回地址未在允许名单中：{host}",
+                        f"Private or loopback target blocked by outbound policy: {host}",
+                        code="private_blocked",
+                    )
 
 
 class StrictServerOutboundPolicy(DesktopOutboundPolicy):

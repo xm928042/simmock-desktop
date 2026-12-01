@@ -52,6 +52,49 @@ _ALLOWED_MATCH_TYPES = frozenset({"exact", "template", "contains", "regex"})
 _ALLOWED_FORMATS = frozenset({"json", "xml", "html", "text"})
 
 
+def _as_dict(value: Any, field_name: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise BilingualError(
+            "errors.protocol.invalidDictField",
+            f"字段 {field_name} 必须是对象",
+            f"Field {field_name} must be an object",
+        )
+    return dict(value)
+
+
+def _as_list(value: Any, field_name: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise BilingualError(
+            "errors.protocol.invalidListField",
+            f"字段 {field_name} 必须是数组",
+            f"Field {field_name} must be an array",
+        )
+    return list(value)
+
+
+def _as_int(value: Any, field_name: str, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise BilingualError(
+            "errors.protocol.invalidIntField",
+            f"字段 {field_name} 必须是整数",
+            f"Field {field_name} must be an integer",
+        )
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise BilingualError(
+            "errors.protocol.invalidIntField",
+            f"字段 {field_name} 必须是整数",
+            f"Field {field_name} must be an integer",
+        ) from exc
+
+
 def _norm_dir_path(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
@@ -66,6 +109,13 @@ def serialize_example_v2(ex: dict[str, Any]) -> dict[str, Any]:
             "errors.protocol.invalidExample",
             "响应模板条目必须是对象",
             "Example entry must be an object",
+        )
+    status_code = _as_int(ex.get("status_code"), "status_code", default=200)
+    if status_code < 100 or status_code > 599:
+        raise BilingualError(
+            "errors.protocol.invalidStatusCode",
+            f"status_code 必须在 100~599 之间：{status_code}",
+            f"status_code must be between 100 and 599: {status_code}",
         )
     fmt = str(ex.get("response_format") or "json").lower()
     if fmt not in _ALLOWED_FORMATS:
@@ -82,23 +132,23 @@ def serialize_example_v2(ex: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "name": str(ex.get("name") or "default"),
-        "match_headers": dict(ex.get("match_headers") or {}),
-        "match_query": dict(ex.get("match_query") or {}),
-        "match_body": dict(ex.get("match_body") or {}),
+        "match_headers": _as_dict(ex.get("match_headers"), "match_headers"),
+        "match_query": _as_dict(ex.get("match_query"), "match_query"),
+        "match_body": _as_dict(ex.get("match_body"), "match_body"),
         "match_mode": mode,
-        "match_path_params": dict(ex.get("match_path_params") or {}),
-        "pre_steps": list(ex.get("pre_steps") or []),
-        "status_code": int(ex.get("status_code") if ex.get("status_code") is not None else 200),
-        "response_headers": dict(ex.get("response_headers") or {}),
+        "match_path_params": _as_dict(ex.get("match_path_params"), "match_path_params"),
+        "pre_steps": _as_list(ex.get("pre_steps"), "example.pre_steps"),
+        "status_code": status_code,
+        "response_headers": _as_dict(ex.get("response_headers"), "response_headers"),
         "response_body": str(ex.get("response_body") if ex.get("response_body") is not None else ""),
         "response_format": fmt,
-        "response_delay": int(ex.get("response_delay") or 0),
+        "response_delay": _as_int(ex.get("response_delay"), "response_delay", default=0),
         "delay_strategy": delay_strategy,
-        "delay_min": int(ex.get("delay_min") or 0),
-        "delay_max": int(ex.get("delay_max") or 0),
+        "delay_min": _as_int(ex.get("delay_min"), "delay_min", default=0),
+        "delay_max": _as_int(ex.get("delay_max"), "delay_max", default=0),
         "asset_delivery": asset_delivery,
         "is_recorded": bool(ex.get("is_recorded", False)),
-        "sort_order": int(ex.get("sort_order") or 0),
+        "sort_order": _as_int(ex.get("sort_order"), "example.sort_order", default=0),
         "is_default": bool(ex.get("is_default", False)),
     }
 
@@ -142,18 +192,27 @@ def serialize_api_v2(api: dict[str, Any]) -> dict[str, Any]:
             "API examples must be an array",
         )
 
+    examples = [serialize_example_v2(ex) for ex in raw_examples]
+    seen_default = False
+    for ex in examples:
+        if ex["is_default"]:
+            if seen_default:
+                ex["is_default"] = False
+            else:
+                seen_default = True
+
     return {
         "directory_path": _norm_dir_path(api.get("directory_path", "")),
         "method": method,
         "path": path.strip(),
         "match_type": match_type,
-        "priority": int(api.get("priority") or 0),
+        "priority": _as_int(api.get("priority"), "priority", default=0),
         "name": str(api.get("name") or f"{method} {path.strip()}"),
         "description": str(api.get("description") or ""),
-        "sort_order": int(api.get("sort_order") or 0),
-        "pre_steps": list(api.get("pre_steps") or []),
-        "post_steps": list(api.get("post_steps") or []),
-        "examples": [serialize_example_v2(ex) for ex in raw_examples],
+        "sort_order": _as_int(api.get("sort_order"), "sort_order", default=0),
+        "pre_steps": _as_list(api.get("pre_steps"), "pre_steps"),
+        "post_steps": _as_list(api.get("post_steps"), "post_steps"),
+        "examples": examples,
     }
 
 
@@ -183,7 +242,7 @@ def export_to_server_v2(
             "code": str(project_meta.get("code") or "default"),
             "name": str(project_meta.get("name") or "Untitled Project"),
             "description": str(project_meta.get("description") or ""),
-            "global_headers": dict(project_meta.get("global_headers") or {}),
+            "global_headers": _as_dict(project_meta.get("global_headers"), "project.global_headers"),
         },
         "directories": clean_dirs,
         "apis": serialized_apis,

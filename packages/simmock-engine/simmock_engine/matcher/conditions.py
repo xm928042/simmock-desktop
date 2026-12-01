@@ -173,12 +173,14 @@ def check_condition(
     if operator == "notContains":
         return expected_str not in actual_str
     if operator == "matches":
+        from simmock_engine.matcher.regex_safety import compile_safe_regex
+
         window = actual_str[:65536]
         flags = re.IGNORECASE if case_insensitive else 0
-        try:
-            return bool(re.search(expected_str, window, flags=flags))
-        except re.error:
+        pat = compile_safe_regex(expected_str, flags=flags)
+        if pat is None:
             return False
+        return bool(pat.search(window))
     return actual_str == expected_str
 
 
