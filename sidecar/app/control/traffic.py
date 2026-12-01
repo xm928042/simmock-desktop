@@ -36,6 +36,8 @@ async def stream_traffic(request: Request, ticket: str | None = None) -> Streami
                     event = await asyncio.wait_for(sub.__anext__(), timeout=15.0)
                     ev_type = str(event.get("type") or "traffic")
                     yield f"event: {ev_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                except StopAsyncIteration:
+                    break
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
                 if await request.is_disconnected():

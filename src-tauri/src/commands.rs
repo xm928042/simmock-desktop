@@ -4,7 +4,7 @@ use crate::tray::{TrayServiceSummary, TrayState};
 use serde::{Deserialize, Serialize};
 use tauri::window::Color;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,10 +102,17 @@ pub fn list_secret_keys(vault: State<'_, KeyringVault>, scope: String) -> Vec<St
     vault.list_secret_keys(&scope)
 }
 
+fn dialog_path_to_string(p: FilePath) -> String {
+    let fallback = p.to_string();
+    p.into_path()
+        .map(|pb| pb.to_string_lossy().into_owned())
+        .unwrap_or(fallback)
+}
+
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     let picked = app.dialog().file().blocking_pick_folder();
-    Ok(picked.map(|p| p.to_string()))
+    Ok(picked.map(dialog_path_to_string))
 }
 
 #[tauri::command]
@@ -121,7 +128,7 @@ pub async fn pick_file(
         }
     }
     let picked = builder.blocking_pick_file();
-    Ok(picked.map(|p| p.to_string()))
+    Ok(picked.map(dialog_path_to_string))
 }
 
 #[tauri::command]
@@ -134,7 +141,7 @@ pub async fn save_file(
         builder = builder.set_file_name(name);
     }
     let picked = builder.blocking_save_file();
-    Ok(picked.map(|p| p.to_string()))
+    Ok(picked.map(dialog_path_to_string))
 }
 
 #[tauri::command]

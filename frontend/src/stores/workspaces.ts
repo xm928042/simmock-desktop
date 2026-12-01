@@ -116,7 +116,7 @@ export const useWorkspacesStore = defineStore('workspaces', () => {
 
   async function createWorkspace(payload: {
     name: string
-    folder_path: string
+    folder_path?: string
     default_port?: number
   }): Promise<WorkspaceSummary> {
     const created = await client.createWorkspace(payload)

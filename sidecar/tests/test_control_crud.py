@@ -111,3 +111,28 @@ def test_import_export_curl_har_openapi_and_simmock_v2_routes(tmp_path):
         exp_oa = client.get(f"/api/control/workspaces/{ws_id}/export/openapi", headers=hdrs)
         assert exp_oa.status_code == 200
         assert exp_oa.json()["openapi"].startswith("3.")
+
+
+def test_create_workspace_allows_omitted_folder_path_and_strips_file_uri(tmp_path):
+    app = create_control_app(data_dir=tmp_path / "data", control_token="tok-1")
+    hdrs = {"X-Sidecar-Token": "tok-1"}
+    with TestClient(app) as client:
+        res1 = client.post(
+            "/api/control/workspaces/create",
+            headers=hdrs,
+            json={"name": "Auto Workspace", "default_port": 9012},
+        )
+        assert res1.status_code == 200, res1.text
+        folder1 = res1.json()["folder_path"]
+        assert "workspaces" in folder1
+        assert (tmp_path / "data" / "workspaces").exists()
+
+        uri_dir = tmp_path / "custom dir"
+        uri_dir.mkdir(parents=True)
+        res2 = client.post(
+            "/api/control/workspaces/open",
+            headers=hdrs,
+            json={"folder_path": uri_dir.as_uri()},
+        )
+        assert res2.status_code == 200, res2.text
+        assert res2.json()["folder_path"] == str(uri_dir.resolve())

@@ -38,6 +38,7 @@ export default {
     createApi: '新建接口',
     deleteApi: '删除接口',
     parseWarning: '文件解析告警',
+    noWorkspaceSelected: '请先选择或创建一个工作区',
   },
   editor: {
     tabMock: 'Mock 模板',
@@ -220,7 +221,9 @@ export default {
     parseErrorsTitle: '工作区文件解析异常',
     createWorkspaceTitle: '新建工作区',
     workspaceName: '工作区名称',
-    workspaceFolder: '目录路径',
+    workspaceNameRequired: '请输入工作区名称',
+    workspaceFolder: '目录路径（留空自动生成）',
+    workspaceFolderOptional: '留空自动在应用数据目录创建',
     browse: '选择目录',
     defaultPort: '默认端口',
     create: '创建',

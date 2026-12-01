@@ -183,6 +183,86 @@ function parseErrorPayload(status: number, bodyText: string): Error {
   return new SidecarApiError(status, message, detail)
 }
 
+export function normalizeParseErrors(raw: unknown): ParseErrorItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((item) => {
+    const rec = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>
+    return {
+      file: String(rec.file ?? rec.file_path ?? ''),
+      message: String(rec.message ?? rec.error ?? ''),
+    }
+  })
+}
+
+export function normalizeWorkspaceSummary(raw: WorkspaceSummary): WorkspaceSummary {
+  return {
+    ...raw,
+    parse_errors: normalizeParseErrors((raw as unknown as Record<string, unknown>).parse_errors),
+  }
+}
+
+export function normalizeStub(raw: Record<string, unknown>): StubMeta {
+  const headersRaw = raw.response_headers ?? raw.headers ?? {}
+  const headers =
+    headersRaw && typeof headersRaw === 'object' && !Array.isArray(headersRaw)
+      ? Object.fromEntries(
+          Object.entries(headersRaw as Record<string, unknown>).map(([k, v]) => [k, String(v)]),
+        )
+      : {}
+  const delayRaw = raw.response_delay ?? raw.delay_ms ?? 0
+  const rulesRaw = raw.match_rules
+  let matchRules: Array<Record<string, unknown>> | undefined
+  if (Array.isArray(rulesRaw)) {
+    matchRules = rulesRaw as Array<Record<string, unknown>>
+  } else {
+    const synthesized: Array<Record<string, unknown>> = []
+    for (const [scope, field] of [
+      ['headers', 'match_headers'],
+      ['query', 'match_query'],
+      ['body', 'match_body'],
+      ['path', 'match_path_params'],
+    ] as const) {
+      const m = raw[field]
+      if (m && typeof m === 'object' && Object.keys(m as Record<string, unknown>).length > 0) {
+        synthesized.push({ scope, ...(m as Record<string, unknown>) })
+      }
+    }
+    matchRules = synthesized
+  }
+  return {
+    ...(raw as StubMeta),
+    slug: String(raw.slug ?? 'default'),
+    name: String(raw.name ?? raw.slug ?? 'Default'),
+    is_default: Boolean(raw.is_default),
+    status_code: typeof raw.status_code === 'number' ? raw.status_code : Number(raw.status_code ?? 200),
+    response_format: String(raw.response_format ?? 'json'),
+    headers,
+    delay_ms: typeof delayRaw === 'number' ? delayRaw : Number(delayRaw ?? 0),
+    response_body: raw.response_body != null ? String(raw.response_body) : '',
+    match_rules: matchRules,
+  }
+}
+
+export function normalizeApiDefinition(raw: Record<string, unknown>): ApiDefinition {
+  const rawList = Array.isArray(raw.stubs)
+    ? raw.stubs
+    : Array.isArray(raw.examples)
+      ? raw.examples
+      : []
+  const stubs = rawList
+    .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+    .map(normalizeStub)
+  return {
+    ...(raw as unknown as ApiDefinition),
+    slug: String(raw.slug ?? ''),
+    name: String(raw.name ?? raw.path ?? ''),
+    method: String(raw.method ?? 'GET').toUpperCase(),
+    path: String(raw.path ?? '/'),
+    directory_path: String(raw.directory_path ?? ''),
+    stubs,
+  }
+}
+
 export class SidecarClient {
   private readonly getConn: () => Promise<SidecarConnection>
   private readonly fetchFn: typeof fetch
@@ -225,50 +305,59 @@ export class SidecarClient {
     return this.request('/health', { method: 'GET' }, false)
   }
 
-  listWorkspaces(): Promise<{ items: WorkspaceSummary[] }> {
-    return this.request('/api/control/workspaces', { method: 'GET' })
+  async listWorkspaces(): Promise<{ items: WorkspaceSummary[] }> {
+    const res = await this.request<{ items: WorkspaceSummary[] }>('/api/control/workspaces', { method: 'GET' })
+    return { items: (res.items ?? []).map(normalizeWorkspaceSummary) }
   }
 
-  initDemoWorkspace(): Promise<{ items: WorkspaceSummary[]; created: boolean }> {
-    return this.request('/api/control/workspaces/init-demo', { method: 'POST' })
+  async initDemoWorkspace(): Promise<{ items: WorkspaceSummary[]; created: boolean }> {
+    const res = await this.request<{ items: WorkspaceSummary[]; created: boolean }>(
+      '/api/control/workspaces/init-demo',
+      { method: 'POST' },
+    )
+    return { items: (res.items ?? []).map(normalizeWorkspaceSummary), created: Boolean(res.created) }
   }
 
-  createWorkspace(payload: {
+  async createWorkspace(payload: {
     name: string
-    folder_path: string
+    folder_path?: string
     code?: string
     default_port?: number
     base_path?: string
     lan_enabled?: boolean
   }): Promise<WorkspaceSummary> {
-    return this.request('/api/control/workspaces/create', {
+    const ws = await this.request<WorkspaceSummary>('/api/control/workspaces/create', {
       method: 'POST',
       body: JSON.stringify(payload),
     })
+    return normalizeWorkspaceSummary(ws)
   }
 
-  openWorkspace(folder_path: string): Promise<WorkspaceSummary> {
-    return this.request('/api/control/workspaces/open', {
+  async openWorkspace(folder_path: string): Promise<WorkspaceSummary> {
+    const ws = await this.request<WorkspaceSummary>('/api/control/workspaces/open', {
       method: 'POST',
       body: JSON.stringify({ folder_path }),
     })
+    return normalizeWorkspaceSummary(ws)
   }
 
-  updateWorkspaceProject(workspaceId: number, project: Partial<ProjectConfig>): Promise<WorkspaceSummary> {
-    return this.request(`/api/control/workspaces/${workspaceId}/project`, {
+  async updateWorkspaceProject(workspaceId: number, project: Partial<ProjectConfig>): Promise<WorkspaceSummary> {
+    const ws = await this.request<WorkspaceSummary>(`/api/control/workspaces/${workspaceId}/project`, {
       method: 'PUT',
       body: JSON.stringify(project),
     })
+    return normalizeWorkspaceSummary(ws)
   }
 
-  updateWorkspacePort(
+  async updateWorkspacePort(
     workspaceId: number,
     payload: { port: number; lan_enabled?: boolean; persist_to_project?: boolean },
   ): Promise<WorkspaceSummary> {
-    return this.request(`/api/control/workspaces/${workspaceId}/port`, {
+    const ws = await this.request<WorkspaceSummary>(`/api/control/workspaces/${workspaceId}/port`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     })
+    return normalizeWorkspaceSummary(ws)
   }
 
   startWorkspace(workspaceId: number): Promise<{ workspace_id: number; port: number; lan_enabled: boolean; running: boolean }> {
@@ -279,22 +368,47 @@ export class SidecarClient {
     return this.request(`/api/control/workspaces/${workspaceId}/stop`, { method: 'POST' })
   }
 
-  getWorkspaceTree(workspaceId: number): Promise<WorkspaceTreeResponse> {
-    return this.request(`/api/control/workspaces/${workspaceId}/tree`, { method: 'GET' })
+  async getWorkspaceTree(workspaceId: number): Promise<WorkspaceTreeResponse> {
+    const raw = await this.request<Record<string, unknown>>(`/api/control/workspaces/${workspaceId}/tree`, {
+      method: 'GET',
+    })
+    const dirsRaw = Array.isArray(raw.directories) ? raw.directories : []
+    const directories = dirsRaw.map((d) =>
+      typeof d === 'string'
+        ? { path: d, name: d || '/' }
+        : {
+            path: String((d as Record<string, unknown>).path ?? ''),
+            name: String((d as Record<string, unknown>).name ?? (d as Record<string, unknown>).path ?? ''),
+          },
+    )
+    const apisRaw = Array.isArray(raw.apis) ? raw.apis : []
+    return {
+      project: (raw.project ?? {}) as ProjectConfig,
+      directories,
+      apis: apisRaw
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map(normalizeApiDefinition),
+      parse_errors: normalizeParseErrors(raw.parse_errors),
+    }
   }
 
-  createApi(workspaceId: number, payload: Record<string, unknown>): Promise<ApiDefinition> {
-    return this.request(`/api/control/workspaces/${workspaceId}/apis`, {
+  async createApi(workspaceId: number, payload: Record<string, unknown>): Promise<ApiDefinition> {
+    const raw = await this.request<Record<string, unknown>>(`/api/control/workspaces/${workspaceId}/apis`, {
       method: 'POST',
       body: JSON.stringify(payload),
     })
+    return normalizeApiDefinition(raw)
   }
 
-  updateApi(workspaceId: number, slug: string, payload: Record<string, unknown>): Promise<ApiDefinition> {
-    return this.request(`/api/control/workspaces/${workspaceId}/apis/${encodeURIComponent(slug)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    })
+  async updateApi(workspaceId: number, slug: string, payload: Record<string, unknown>): Promise<ApiDefinition> {
+    const raw = await this.request<Record<string, unknown>>(
+      `/api/control/workspaces/${workspaceId}/apis/${encodeURIComponent(slug)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    )
+    return normalizeApiDefinition(raw)
   }
 
   deleteApi(workspaceId: number, slug: string): Promise<{ deleted: boolean; slug: string }> {
@@ -303,19 +417,27 @@ export class SidecarClient {
     })
   }
 
-  updateStub(
+  async updateStub(
     workspaceId: number,
     apiSlug: string,
     stubSlug: string,
     payload: Record<string, unknown>,
   ): Promise<StubMeta> {
-    return this.request(
+    const wirePayload: Record<string, unknown> = { ...payload }
+    if ('headers' in payload && !('response_headers' in payload)) {
+      wirePayload.response_headers = payload.headers
+    }
+    if ('delay_ms' in payload && !('response_delay' in payload)) {
+      wirePayload.response_delay = payload.delay_ms
+    }
+    const raw = await this.request<Record<string, unknown>>(
       `/api/control/workspaces/${workspaceId}/apis/${encodeURIComponent(apiSlug)}/stubs/${encodeURIComponent(stubSlug)}`,
       {
         method: 'PUT',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(wirePayload),
       },
     )
+    return normalizeStub(raw)
   }
 
   deleteStub(workspaceId: number, apiSlug: string, stubSlug: string): Promise<{ deleted: boolean; stub_slug: string }> {

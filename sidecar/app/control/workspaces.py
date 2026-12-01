@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pathlib
+import re
+import time
+import urllib.parse
 from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -70,16 +73,35 @@ async def init_demo_workspace(request: Request) -> dict[str, Any]:
     return {"items": [_enrich_ws(ws, ctx)], "created": True}
 
 
+def _normalize_folder_path(raw: str) -> pathlib.Path:
+    trimmed = raw.strip()
+    if trimmed.startswith("file://"):
+        parsed = urllib.parse.urlparse(trimmed)
+        trimmed = urllib.parse.unquote(parsed.path)
+    return pathlib.Path(trimmed).expanduser().resolve()
+
+
+def _default_workspace_dir(ctx: SidecarContext, name: str) -> pathlib.Path:
+    base = ctx.data_dir / "workspaces"
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or f"ws-{int(time.time())}"
+    candidate = base / slug
+    idx = 2
+    while candidate.exists() and any(candidate.iterdir()):
+        candidate = base / f"{slug}-{idx}"
+        idx += 1
+    return candidate.resolve()
+
+
 @router.post("/create")
 async def create_workspace(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     ctx = _ctx(request)
     name = str(body.get("name") or "").strip()
     raw_folder = str(body.get("folder_path") or "").strip()
-    if not name or not raw_folder:
-        raise HTTPException(status_code=400, detail={"error": "invalid_input", "message": "name 与 folder_path 不能为空"})
+    if not name:
+        raise HTTPException(status_code=400, detail={"error": "invalid_input", "message": "工作区名称 name 不能为空"})
     raw_default_port = body.get("default_port") if "default_port" in body else 9001
     default_port = _validate_port(raw_default_port)
-    root = pathlib.Path(raw_folder).resolve()
+    root = _normalize_folder_path(raw_folder) if raw_folder else _default_workspace_dir(ctx, name)
     ctx.store.save_project(
         root,
         {
@@ -103,7 +125,7 @@ async def open_workspace(request: Request, body: dict[str, Any] = Body(...)) -> 
     raw_folder = str(body.get("folder_path") or "").strip()
     if not raw_folder:
         raise HTTPException(status_code=400, detail={"error": "invalid_input", "message": "folder_path 不能为空"})
-    root = pathlib.Path(raw_folder).resolve()
+    root = _normalize_folder_path(raw_folder)
     if not root.exists() or not root.is_dir():
         raise HTTPException(status_code=404, detail={"error": "folder_not_found", "message": "目标目录不存在"})
     if not (root / "simmock.project.json").exists():

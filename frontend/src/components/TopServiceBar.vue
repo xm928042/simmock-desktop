@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -44,30 +45,39 @@ const serviceSplit = computed(() =>
 
 const cmdShortcut = computed(() => formatShortcut('K', theme.platform))
 
-function onSelectService(ws: WorkspaceSummary): void {
-  void wsStore.selectWorkspace(ws.id)
+async function onSelectService(ws: WorkspaceSummary): Promise<void> {
   overflowOpen.value = false
+  try {
+    await wsStore.selectWorkspace(ws.id)
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
 }
 
 async function onToggleRunning(ws: WorkspaceSummary): Promise<void> {
-  if (ws.running) {
-    await wsStore.stopService(ws.id)
-  } else {
-    await wsStore.startService(ws.id)
+  try {
+    if (ws.running) {
+      await wsStore.stopService(ws.id)
+    } else {
+      await wsStore.startService(ws.id)
+    }
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
   }
 }
 </script>
 
 <template>
   <header class="top-service-bar" data-testid="top-service-bar">
-    <div class="bar-left" data-tauri-drag-region>
-      <span class="brand-mark" title="SimMock">SimMock</span>
+    <div class="bar-left">
+      <span class="brand-mark" title="SimMock" data-tauri-drag-region>SimMock</span>
       <div class="service-pills" role="tablist" aria-label="Services">
         <div
           v-for="ws in serviceSplit.visible"
           :key="ws.id"
           class="service-pill"
           :class="{ 'is-active': ws.id === wsStore.activeWorkspaceId }"
+          :data-testid="`service-pill-${ws.id}`"
         >
           <button
             type="button"
@@ -88,6 +98,7 @@ async function onToggleRunning(ws: WorkspaceSummary): Promise<void> {
           <button
             type="button"
             class="pill-toggle"
+            :data-testid="`service-toggle-${ws.id}`"
             :aria-label="ws.running ? t('topbar.stop') : t('topbar.start')"
             :aria-pressed="ws.running"
             :title="ws.running ? t('topbar.stop') : t('topbar.start')"
@@ -160,6 +171,7 @@ async function onToggleRunning(ws: WorkspaceSummary): Promise<void> {
       <button
         type="button"
         class="action-btn"
+        data-testid="new-workspace-btn"
         :title="t('topbar.newService')"
         :aria-label="t('topbar.newService')"
         @click="emit('openCreateWorkspace')"

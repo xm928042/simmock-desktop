@@ -1,5 +1,6 @@
 use rand::RngCore;
 use serde::Serialize;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,14 @@ impl SidecarManager {
             .map_err(|e| format!("mkdir logs failed: {e}"))?;
 
         if let Some(bin) = binary_path {
+            let log_path = data_dir.join("logs").join("sidecar.log");
+            let stderr_cfg = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+
             let mut child = Command::new(&bin)
                 .arg("--control-port")
                 .arg(port.to_string())
@@ -108,7 +117,7 @@ impl SidecarManager {
                 .env("SIMMOCK_SIDECAR_TOKEN", &token)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(stderr_cfg)
                 .spawn()
                 .map_err(|e| format!("spawn sidecar failed: {e}"))?;
 

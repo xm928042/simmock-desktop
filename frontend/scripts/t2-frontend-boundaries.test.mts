@@ -172,3 +172,9 @@ test('T2-8: zh-CN and en-US i18n dictionaries maintain 100% recursive key parity
   assert.deepEqual(zhKeys, enKeys)
   assert.ok(zhKeys.length >= 90)
 })
+
+test('T2-9: data-tauri-drag-region never wraps clickable service buttons in TopServiceBar.vue', () => {
+  const topbar = fs.readFileSync(path.join(rootDir, 'src', 'components', 'TopServiceBar.vue'), 'utf8')
+  assert.equal(/<div[^>]*class="bar-left"[^>]*data-tauri-drag-region/.test(topbar), false)
+  assert.ok(/data-tauri-drag-region/.test(topbar))
+})

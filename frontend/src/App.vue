@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import TopServiceBar from './components/TopServiceBar.vue'
 import NavRail from './components/NavRail.vue'
 import SplitResizer from './components/SplitResizer.vue'
@@ -17,7 +18,7 @@ import EnvironmentManagerModal from './components/EnvironmentManagerModal.vue'
 import LiveTrafficDrawer from './components/LiveTrafficDrawer.vue'
 import LogsView from './components/LogsView.vue'
 import SettingsView from './components/SettingsView.vue'
-import { pickFolder } from './services/desktopBridge.ts'
+import { pickFolder, waitForSidecarReady } from './services/desktopBridge.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useThemeStore } from './stores/theme.ts'
 import { useWorkspacesStore } from './stores/workspaces.ts'
@@ -42,6 +43,9 @@ const createWsOpen = ref(false)
 const newWsName = ref('')
 const newWsFolder = ref('')
 const newWsPort = ref(9005)
+const creatingWs = ref(false)
+const bootState = ref<'booting' | 'ready' | 'error'>('booting')
+const bootError = ref('')
 
 function onPaletteAction(actionId: string): void {
   if (actionId === 'toggle-theme') theme.toggleTheme()
@@ -52,23 +56,79 @@ function onPaletteAction(actionId: string): void {
   else if (actionId === 'open-env-manager') envManagerOpen.value = true
 }
 
+async function onBrowseNewWsFolder(): Promise<void> {
+  try {
+    const folder = await pickFolder()
+    if (folder) newWsFolder.value = folder
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
+
 async function onOpenFolderWorkspace(): Promise<void> {
-  const folder = await pickFolder()
-  if (folder) {
+  try {
+    const folder = await pickFolder()
+    if (!folder) return
     await wsStore.openWorkspace(folder)
+    ElMessage.success(t('editor.saved'))
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
+
+async function onInitDemoWorkspace(): Promise<void> {
+  try {
+    await wsStore.loadWorkspaces(true)
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
   }
 }
 
 async function onCreateWorkspace(): Promise<void> {
-  if (!newWsName.value.trim() || !newWsFolder.value.trim()) return
-  await wsStore.createWorkspace({
-    name: newWsName.value.trim(),
-    folder_path: newWsFolder.value.trim(),
-    default_port: newWsPort.value,
-  })
-  createWsOpen.value = false
-  newWsName.value = ''
-  newWsFolder.value = ''
+  if (!newWsName.value.trim()) {
+    ElMessage.warning(t('modals.workspaceNameRequired'))
+    return
+  }
+  creatingWs.value = true
+  try {
+    await wsStore.createWorkspace({
+      name: newWsName.value.trim(),
+      folder_path: newWsFolder.value.trim() || undefined,
+      default_port: newWsPort.value,
+    })
+    createWsOpen.value = false
+    newWsName.value = ''
+    newWsFolder.value = ''
+    ElMessage.success(t('editor.saved'))
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    creatingWs.value = false
+  }
+}
+
+async function bootstrapDesktop(): Promise<void> {
+  bootState.value = 'booting'
+  bootError.value = ''
+  try {
+    await waitForSidecarReady()
+    await wsStore.loadWorkspaces(true)
+    if (wsStore.error) {
+      throw new Error(wsStore.error)
+    }
+    bootState.value = 'ready'
+    traffic.onWorkspaceReloaded((workspaceId) => {
+      if (workspaceId === wsStore.activeWorkspaceId) {
+        void wsStore.refreshActiveTree()
+      } else {
+        void wsStore.loadWorkspaces(false)
+      }
+    })
+    traffic.connect()
+  } catch (e: unknown) {
+    bootState.value = 'error'
+    bootError.value = e instanceof Error ? e.message : String(e)
+  }
 }
 
 let roShell: ResizeObserver | null = null
@@ -89,15 +149,7 @@ function onKeyDown(ev: KeyboardEvent): void {
 
 onMounted(async () => {
   await theme.init()
-  await wsStore.loadWorkspaces(true)
-  traffic.onWorkspaceReloaded((workspaceId) => {
-    if (workspaceId === wsStore.activeWorkspaceId) {
-      void wsStore.refreshActiveTree()
-    } else {
-      void wsStore.loadWorkspaces(false)
-    }
-  })
-  traffic.connect()
+  void bootstrapDesktop()
 
   if (typeof ResizeObserver !== 'undefined') {
     if (shellRef.value) {
@@ -164,7 +216,16 @@ onBeforeUnmount(() => {
 
       <div class="ide-center">
         <main ref="mainRef" class="ide-main" data-testid="ide-main">
-          <UnifiedRequestBar v-if="layout.activeNav === 'apis' && wsStore.selectedApi">
+          <div v-if="bootState === 'booting'" class="placeholder-main" data-testid="booting-state">
+            <p class="empty-hint">{{ t('app.startingSidecar') }}</p>
+          </div>
+          <div v-else-if="bootState === 'error'" class="placeholder-main" data-testid="boot-error-state">
+            <p class="boot-error-msg">{{ t('app.sidecarError') }}: {{ bootError }}</p>
+            <el-button type="primary" size="small" @click="bootstrapDesktop">
+              {{ t('app.retry') }}
+            </el-button>
+          </div>
+          <UnifiedRequestBar v-else-if="layout.activeNav === 'apis' && wsStore.selectedApi">
             <template #debug>
               <DebugTab />
             </template>
@@ -176,6 +237,17 @@ onBeforeUnmount(() => {
             <p class="empty-hint">
               {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
             </p>
+            <div v-if="wsStore.workspaces.length === 0" class="empty-actions">
+              <el-button type="primary" size="small" @click="onInitDemoWorkspace">
+                {{ t('topbar.initDemo') }}
+              </el-button>
+              <el-button size="small" @click="createWsOpen = true">
+                {{ t('topbar.newService') }}
+              </el-button>
+              <el-button size="small" @click="onOpenFolderWorkspace">
+                {{ t('topbar.openFolder') }}
+              </el-button>
+            </div>
           </div>
         </main>
 
@@ -220,15 +292,23 @@ onBeforeUnmount(() => {
     <ParseErrorDrawer v-model:visible="parseErrorsOpen" :errors="wsStore.activeParseErrors" />
     <EnvironmentManagerModal v-model:visible="envManagerOpen" />
 
-    <el-dialog v-model="createWsOpen" :title="t('modals.createWorkspaceTitle')" width="460px">
+    <el-dialog v-model="createWsOpen" :title="t('modals.createWorkspaceTitle')" width="480px">
       <div class="ws-form">
         <label class="ws-field">
           <span>{{ t('modals.workspaceName') }}</span>
-          <el-input v-model="newWsName" size="small" />
+          <el-input v-model="newWsName" size="small" data-testid="create-ws-name" />
         </label>
         <label class="ws-field">
           <span>{{ t('modals.workspaceFolder') }}</span>
-          <el-input v-model="newWsFolder" size="small" />
+          <div class="ws-folder-row">
+            <el-input
+              v-model="newWsFolder"
+              size="small"
+              :placeholder="t('modals.workspaceFolderOptional')"
+              data-testid="create-ws-folder"
+            />
+            <el-button size="small" @click="onBrowseNewWsFolder">{{ t('modals.browse') }}</el-button>
+          </div>
         </label>
         <label class="ws-field">
           <span>{{ t('modals.defaultPort') }}</span>
@@ -237,7 +317,9 @@ onBeforeUnmount(() => {
       </div>
       <template #footer>
         <el-button @click="createWsOpen = false">{{ t('modals.cancel') }}</el-button>
-        <el-button type="primary" @click="onCreateWorkspace">{{ t('modals.create') }}</el-button>
+        <el-button type="primary" :loading="creatingWs" data-testid="create-ws-submit" @click="onCreateWorkspace">
+          {{ t('modals.create') }}
+        </el-button>
       </template>
     </el-dialog>
   </div>
@@ -355,5 +437,21 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: var(--sm-space-1);
   font-size: 12px;
+}
+
+.ws-folder-row {
+  display: flex;
+  gap: var(--sm-space-2);
+}
+
+.boot-error-msg {
+  margin: 0 0 var(--sm-space-3);
+  color: var(--sm-danger);
+}
+
+.empty-actions {
+  display: flex;
+  gap: var(--sm-space-2);
+  margin-top: var(--sm-space-3);
 }
 </style>

@@ -38,6 +38,7 @@ export default {
     createApi: 'New API',
     deleteApi: 'Delete API',
     parseWarning: 'Parse Warnings',
+    noWorkspaceSelected: 'Please select or create a workspace first',
   },
   editor: {
     tabMock: 'Mock Template',
@@ -220,7 +221,9 @@ export default {
     parseErrorsTitle: 'Workspace Parse Errors',
     createWorkspaceTitle: 'New Workspace',
     workspaceName: 'Workspace Name',
-    workspaceFolder: 'Folder Path',
+    workspaceNameRequired: 'Please enter a workspace name',
+    workspaceFolder: 'Folder Path (optional)',
+    workspaceFolderOptional: 'Leave blank to use default app data folder',
     browse: 'Browse',
     defaultPort: 'Default Port',
     create: 'Create',

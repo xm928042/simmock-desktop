@@ -205,8 +205,38 @@ function resolveChromiumExecutable() {
     }
   }
 
-  // Interactive check at 1280x720
+  // Interactive & real sidecar functional workflow check at 1280x720
   await page.setViewportSize({ width: 1280, height: 720 })
+  await page.goto('http://127.0.0.1:5173', { waitUntil: 'networkidle' })
+  await page.waitForSelector('[data-testid="mock-template-tab"]')
+  const initialStubs = await page.$$eval('.stub-pill', (els) => els.length)
+  assert.ok(initialStubs >= 1, 'Selected demo API should render its stub pills in MockTemplateTab')
+
+  // 1) Create a new API endpoint via WorkspaceTree dialog
+  await page.click('[data-testid="create-api-btn"]')
+  await page.waitForSelector('[data-testid="create-api-path"]', { timeout: 5000 })
+  await page.fill('[data-testid="create-api-path"]', '/api/v1/e2e-ping')
+  await page.fill('[data-testid="create-api-name"]', 'E2E Ping')
+  await page.click('[data-testid="create-api-submit"]')
+  await page.waitForSelector('[data-testid^="api-node-get-api-v1-e2e-ping-"]', { timeout: 8000 })
+
+  // 2) Create a second workspace with blank folder_path (tests default folder creation) & switch projects
+  await page.click('[data-testid="new-workspace-btn"]')
+  await page.waitForSelector('[data-testid="create-ws-name"]', { timeout: 5000 })
+  await page.fill('[data-testid="create-ws-name"]', 'Second Project')
+  await page.click('[data-testid="create-ws-submit"]')
+  await page.waitForFunction(
+    () => document.querySelectorAll('[data-testid^="service-pill-"]').length >= 2,
+    { timeout: 8000 },
+  )
+  // Switch back to first service pill by clicking it
+  await page.click('[data-testid="service-pill-1"] button.pill-main')
+  await page.waitForSelector('[data-testid^="api-node-get-api-v1-e2e-ping-"]', { timeout: 8000 })
+
+  // 3) Start mock service from TopServiceBar toggle button
+  await page.click('[data-testid="service-toggle-1"]')
+  await page.waitForSelector('[data-testid="service-pill-1"] .status-dot.is-running', { timeout: 8000 })
+
   await page.click('[data-testid="command-palette-trigger"]')
   await page.waitForSelector('[data-testid="command-palette-modal"]')
   await page.keyboard.press('Escape')

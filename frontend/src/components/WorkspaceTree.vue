@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import { AlertTriangle, Folder, Plus, Search, Trash2 } from 'lucide-vue-next'
 import { useWorkspacesStore } from '../stores/workspaces.ts'
 import { sidecarClient } from '../services/sidecarClient.ts'
@@ -44,7 +45,11 @@ const groupedApis = computed(() => {
 
 async function onCreateApi(): Promise<void> {
   const wid = wsStore.activeWorkspaceId
-  if (wid == null || !newPath.value.trim()) return
+  if (wid == null) {
+    ElMessage.warning(t('tree.noWorkspaceSelected'))
+    return
+  }
+  if (!newPath.value.trim()) return
   creating.value = true
   try {
     const created = await sidecarClient.createApi(wid, {
@@ -57,6 +62,9 @@ async function onCreateApi(): Promise<void> {
     wsStore.selectApi(created.slug)
     createOpen.value = false
     newName.value = ''
+    ElMessage.success(t('editor.saved'))
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
   } finally {
     creating.value = false
   }
@@ -65,8 +73,12 @@ async function onCreateApi(): Promise<void> {
 async function onDeleteApi(slug: string): Promise<void> {
   const wid = wsStore.activeWorkspaceId
   if (wid == null) return
-  await sidecarClient.deleteApi(wid, slug)
-  await wsStore.refreshActiveTree()
+  try {
+    await sidecarClient.deleteApi(wid, slug)
+    await wsStore.refreshActiveTree()
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
 }
 </script>
 
@@ -162,16 +174,16 @@ async function onDeleteApi(slug: string): Promise<void> {
         </label>
         <label class="form-field">
           <span>{{ t('editor.path') }}</span>
-          <el-input v-model="newPath" size="small" placeholder="/users" />
+          <el-input v-model="newPath" size="small" placeholder="/users" data-testid="create-api-path" />
         </label>
         <label class="form-field">
           <span>{{ t('editor.apiName') }}</span>
-          <el-input v-model="newName" size="small" placeholder="List Users" />
+          <el-input v-model="newName" size="small" placeholder="List Users" data-testid="create-api-name" />
         </label>
       </div>
       <template #footer>
         <el-button @click="createOpen = false">{{ t('modals.cancel') }}</el-button>
-        <el-button type="primary" :loading="creating" @click="onCreateApi">
+        <el-button type="primary" :loading="creating" data-testid="create-api-submit" @click="onCreateApi">
           {{ t('modals.create') }}
         </el-button>
       </template>

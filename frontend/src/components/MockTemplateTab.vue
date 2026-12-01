@@ -2,8 +2,9 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { WandSparkles } from 'lucide-vue-next'
+import { Plus, WandSparkles } from 'lucide-vue-next'
 import MonacoTemplateEditor from './MonacoTemplateEditor.vue'
+import { sidecarClient } from '../services/sidecarClient.ts'
 import { useEditorDraftStore } from '../stores/editorDraft.ts'
 import { useWorkspacesStore } from '../stores/workspaces.ts'
 import { formatCodeText } from '../utils/codeFormat.ts'
@@ -40,13 +41,50 @@ function onInsertSnippet(snippet: string): void {
   const current = draft.value.responseBody
   draftStore.updateBody(current ? `${current}\n${snippet}` : snippet)
 }
+
+async function onAddStub(): Promise<void> {
+  const wid = wsStore.activeWorkspaceId
+  const api = wsStore.selectedApi
+  if (wid == null || !api) return
+  const idx = (api.stubs?.length ?? 0) + 1
+  const nextSlug = `${String(idx).padStart(2, '0')}-stub-${idx}`
+  try {
+    await sidecarClient.updateStub(wid, api.slug, nextSlug, {
+      name: `Stub ${idx}`,
+      status_code: 200,
+      response_format: 'json',
+      response_headers: { 'Content-Type': 'application/json' },
+      response_body: JSON.stringify({ code: 0, stub: idx }, null, 2),
+      is_default: false,
+    })
+    await wsStore.refreshActiveTree()
+    if (wsStore.selectedApi) {
+      draftStore.loadFromApi(wsStore.selectedApi, nextSlug)
+    }
+    ElMessage.success(t('editor.saved'))
+  } catch (e: unknown) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
 </script>
 
 <template>
   <div v-if="draft" class="mock-tab" data-testid="mock-template-tab">
     <div class="mock-split">
       <div class="mock-config sm-scroll">
-        <div class="section-label">{{ t('editor.stubs') }}</div>
+        <div class="section-head-row">
+          <span class="section-label">{{ t('editor.stubs') }}</span>
+          <button
+            type="button"
+            class="mini-add-btn"
+            :title="t('editor.addStub')"
+            :aria-label="t('editor.addStub')"
+            @click="onAddStub"
+          >
+            <Plus :size="12" :stroke-width="1.75" aria-hidden="true" />
+            <span>{{ t('editor.addStub') }}</span>
+          </button>
+        </div>
         <div class="stub-pills">
           <button
             v-for="stub in stubs"
@@ -200,6 +238,30 @@ function onInsertSnippet(snippet: string): void {
   gap: var(--sm-space-2);
   min-width: 0;
   min-height: 0;
+}
+
+.section-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sm-space-2);
+}
+
+.mini-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: var(--sm-radius-sm);
+  border: 1px solid var(--sm-border);
+  background-color: var(--sm-bg-surface);
+  color: var(--sm-text-secondary);
+  font-size: 11px;
+}
+
+.mini-add-btn:hover {
+  border-color: var(--sm-primary);
+  color: var(--sm-primary);
 }
 
 .section-label {

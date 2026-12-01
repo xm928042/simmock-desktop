@@ -31,7 +31,11 @@ export function clearMemoryConnectionOverride(): void {
 
 export function isTauriRuntime(): boolean {
   const g = globalThis as Record<string, unknown>
-  return typeof g.window !== 'undefined' && typeof (g as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== 'undefined'
+  return (
+    typeof g.window !== 'undefined' &&
+    (Boolean((g as { isTauri?: unknown }).isTauri) ||
+      typeof (g as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== 'undefined')
+  )
 }
 
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -81,6 +85,37 @@ export async function getSidecarConnection(): Promise<SidecarConnection> {
     status: 'disconnected',
     last_error: 'Sidecar connection not configured',
   }
+}
+
+export async function waitForSidecarReady(options: {
+  timeoutMs?: number
+  pollMs?: number
+  getConn?: () => Promise<SidecarConnection>
+} = {}): Promise<SidecarConnection> {
+  const timeoutMs = options.timeoutMs ?? 25_000
+  const pollMs = options.pollMs ?? 150
+  const getConn = options.getConn ?? getSidecarConnection
+  const deadline = Date.now() + timeoutMs
+  let lastSnapshot: SidecarConnection | null = null
+
+  while (Date.now() <= deadline) {
+    const conn = await getConn()
+    lastSnapshot = conn
+    if (conn.status === 'error' || conn.status === 'stopped') {
+      throw new Error(conn.last_error || `Sidecar status: ${conn.status}`)
+    }
+    const readyStatus = conn.status === 'running' || conn.status === 'dev_external'
+    if (readyStatus && conn.port > 0 && (conn.token.length > 0 || !isTauriRuntime())) {
+      return conn
+    }
+    if (Date.now() >= deadline) break
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+  }
+
+  throw new Error(
+    lastSnapshot?.last_error ||
+      `Timed out waiting for sidecar ready (status=${lastSnapshot?.status ?? 'unknown'}, port=${lastSnapshot?.port ?? 0})`,
+  )
 }
 
 export async function getPlatformInfo(): Promise<PlatformInfo> {
