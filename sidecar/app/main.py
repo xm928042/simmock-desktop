@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.control import apis as apis_router
 from app.control import port_io as port_io_router
+from app.control import proxy as proxy_router
 from app.control import workspaces as workspaces_router
 from app.control.secrets_mem import MemorySecretStore
 from app.control.security import SseTicketStore, install_security_middleware
@@ -99,6 +100,7 @@ def create_control_app(
     app.include_router(workspaces_router.router)
     app.include_router(apis_router.router)
     app.include_router(port_io_router.router)
+    app.include_router(proxy_router.router)
 
     return app
 
