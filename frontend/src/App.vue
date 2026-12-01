@@ -5,6 +5,12 @@ import TopServiceBar from './components/TopServiceBar.vue'
 import NavRail from './components/NavRail.vue'
 import SplitResizer from './components/SplitResizer.vue'
 import PortConflictDialog from './components/PortConflictDialog.vue'
+import WorkspaceTree from './components/WorkspaceTree.vue'
+import CommandPaletteModal from './components/CommandPaletteModal.vue'
+import CurlImportModal from './components/CurlImportModal.vue'
+import ImportExportModal from './components/ImportExportModal.vue'
+import ParseErrorDrawer from './components/ParseErrorDrawer.vue'
+import { pickFolder } from './services/desktopBridge.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useThemeStore } from './stores/theme.ts'
 import { useWorkspacesStore } from './stores/workspaces.ts'
@@ -19,6 +25,42 @@ const shellRef = ref<HTMLElement | null>(null)
 const mainRef = ref<HTMLElement | null>(null)
 const statusNotice = ref('')
 const commandPaletteOpen = ref(false)
+const curlImportOpen = ref(false)
+const importExportOpen = ref(false)
+const parseErrorsOpen = ref(false)
+const envManagerOpen = ref(false)
+const createWsOpen = ref(false)
+const newWsName = ref('')
+const newWsFolder = ref('')
+const newWsPort = ref(9005)
+
+function onPaletteAction(actionId: string): void {
+  if (actionId === 'toggle-theme') theme.toggleTheme()
+  else if (actionId === 'toggle-sidebar') layout.toggleSidebar()
+  else if (actionId === 'toggle-traffic') layout.toggleDrawer()
+  else if (actionId === 'open-curl-import') curlImportOpen.value = true
+  else if (actionId === 'open-import-export') importExportOpen.value = true
+  else if (actionId === 'open-env-manager') envManagerOpen.value = true
+}
+
+async function onOpenFolderWorkspace(): Promise<void> {
+  const folder = await pickFolder()
+  if (folder) {
+    await wsStore.openWorkspace(folder)
+  }
+}
+
+async function onCreateWorkspace(): Promise<void> {
+  if (!newWsName.value.trim() || !newWsFolder.value.trim()) return
+  await wsStore.createWorkspace({
+    name: newWsName.value.trim(),
+    folder_path: newWsFolder.value.trim(),
+    default_port: newWsPort.value,
+  })
+  createWsOpen.value = false
+  newWsName.value = ''
+  newWsFolder.value = ''
+}
 
 let roShell: ResizeObserver | null = null
 let roMain: ResizeObserver | null = null
@@ -75,12 +117,12 @@ onBeforeUnmount(() => {
   <div ref="shellRef" class="ide-shell" data-testid="ide-shell">
     <TopServiceBar
       @open-command-palette="commandPaletteOpen = true"
-      @open-curl-import="() => {}"
-      @open-import-export="() => {}"
-      @open-env-manager="() => {}"
-      @open-parse-errors="() => {}"
-      @open-create-workspace="() => {}"
-      @open-folder-workspace="() => {}"
+      @open-curl-import="curlImportOpen = true"
+      @open-import-export="importExportOpen = true"
+      @open-env-manager="envManagerOpen = true"
+      @open-parse-errors="parseErrorsOpen = true"
+      @open-create-workspace="createWsOpen = true"
+      @open-folder-workspace="onOpenFolderWorkspace"
     />
 
     <div class="ide-body">
@@ -92,9 +134,7 @@ onBeforeUnmount(() => {
         data-testid="ide-sidebar"
         :style="{ width: `${layout.sidebarWidth}px` }"
       >
-        <div class="placeholder-panel">
-          <span>{{ wsStore.activeWorkspace?.name ?? t('app.title') }}</span>
-        </div>
+        <WorkspaceTree @open-parse-errors="parseErrorsOpen = true" />
       </aside>
 
       <SplitResizer
@@ -147,6 +187,32 @@ onBeforeUnmount(() => {
       @resolve="(p) => wsStore.resolvePortConflict(p, false)"
       @cancel="wsStore.dismissPortConflict()"
     />
+
+    <CommandPaletteModal v-model:visible="commandPaletteOpen" @run-action="onPaletteAction" />
+    <CurlImportModal v-model:visible="curlImportOpen" />
+    <ImportExportModal v-model:visible="importExportOpen" />
+    <ParseErrorDrawer v-model:visible="parseErrorsOpen" :errors="wsStore.activeParseErrors" />
+
+    <el-dialog v-model="createWsOpen" :title="t('modals.createWorkspaceTitle')" width="460px">
+      <div class="ws-form">
+        <label class="ws-field">
+          <span>{{ t('modals.workspaceName') }}</span>
+          <el-input v-model="newWsName" size="small" />
+        </label>
+        <label class="ws-field">
+          <span>{{ t('modals.workspaceFolder') }}</span>
+          <el-input v-model="newWsFolder" size="small" />
+        </label>
+        <label class="ws-field">
+          <span>{{ t('modals.defaultPort') }}</span>
+          <el-input-number v-model="newWsPort" :min="1024" :max="65535" size="small" />
+        </label>
+      </div>
+      <template #footer>
+        <el-button @click="createWsOpen = false">{{ t('modals.cancel') }}</el-button>
+        <el-button type="primary" @click="onCreateWorkspace">{{ t('modals.create') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -249,5 +315,18 @@ onBeforeUnmount(() => {
   height: 1px;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+}
+
+.ws-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sm-space-3);
+}
+
+.ws-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sm-space-1);
+  font-size: 12px;
 }
 </style>
