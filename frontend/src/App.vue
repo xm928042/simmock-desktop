@@ -11,6 +11,9 @@ import CurlImportModal from './components/CurlImportModal.vue'
 import ImportExportModal from './components/ImportExportModal.vue'
 import ParseErrorDrawer from './components/ParseErrorDrawer.vue'
 import UnifiedRequestBar from './components/UnifiedRequestBar.vue'
+import DebugTab from './components/DebugTab.vue'
+import QuickDebugView from './components/QuickDebugView.vue'
+import EnvironmentManagerModal from './components/EnvironmentManagerModal.vue'
 import { pickFolder } from './services/desktopBridge.ts'
 import { useLayoutStore } from './stores/layout.ts'
 import { useThemeStore } from './stores/theme.ts'
@@ -147,7 +150,12 @@ onBeforeUnmount(() => {
 
       <div class="ide-center">
         <main ref="mainRef" class="ide-main" data-testid="ide-main">
-          <UnifiedRequestBar v-if="layout.activeNav === 'apis' && wsStore.selectedApi" />
+          <UnifiedRequestBar v-if="layout.activeNav === 'apis' && wsStore.selectedApi">
+            <template #debug>
+              <DebugTab />
+            </template>
+          </UnifiedRequestBar>
+          <QuickDebugView v-else-if="layout.activeNav === 'debug'" />
           <div v-else-if="layout.activeNav === 'apis'" class="placeholder-main">
             <p class="empty-hint">
               {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
@@ -194,6 +202,7 @@ onBeforeUnmount(() => {
     <CurlImportModal v-model:visible="curlImportOpen" />
     <ImportExportModal v-model:visible="importExportOpen" />
     <ParseErrorDrawer v-model:visible="parseErrorsOpen" :errors="wsStore.activeParseErrors" />
+    <EnvironmentManagerModal v-model:visible="envManagerOpen" />
 
     <el-dialog v-model="createWsOpen" :title="t('modals.createWorkspaceTitle')" width="460px">
       <div class="ws-form">
