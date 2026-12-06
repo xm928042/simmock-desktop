@@ -1,0 +1,4506 @@
+//! Native desktop host runtime orchestrating multi-workspace single-port five-protocol mock
+//! servers, watcher-driven hot reload, in-process multi-protocol debugging, Data Bank connectors,
+//! three-phase scenarios, import/export, and dual-track three-way sync.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use simmock_matcher::{
+    schema_diff, templatize, SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
+};
+use simmock_protocol::{
+    canonical_sha256, compute_project_sync_plan, export_api_to_curl, export_native_json,
+    export_openapi_json, export_openapi_yaml, export_postman_collection, export_proto, import_auto,
+    import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
+    import_proto, validate_project_json_secrets, validate_project_secrets, ApiSpec, AssertionSpec,
+    BankVariableScope, EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat,
+    ImportOptions, ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+};
+use simmock_runner::{
+    detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
+    BankConnectorManager, BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry,
+    GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary, GrpcClient,
+    GrpcClientRequest, GrpcClientResponse, HttpTimingBreakdown, MockServerConfig, MockServerHandle,
+    MockTrafficEvent, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
+    ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig, SecretProvider, SseClient,
+    SseClientRequest, SseReceivedEvent, SseStreamResult, StepResponseView, WsClient,
+    WsClientRequest, WsSessionResult, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
+};
+use simmock_template::{
+    DesktopLocalPolicy, GuardedHttpClient, OutboundCaller, OutboundContext, OutboundPolicy,
+    TemplateEngine,
+};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
+use tokio::task::JoinHandle;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::{sanitize_ascii, scrub_sensitive_text, DesktopHostError};
+use crate::keyring::KeyringVault;
+use crate::runtime_db::{
+    RuntimeDb, WorkspaceRecord, DEFAULT_LOG_MAX_ROWS, DEFAULT_LOG_RETENTION_DAYS,
+};
+use crate::watcher::{
+    WorkspaceChangedEvent, WorkspaceWatcher, DEFAULT_DEBOUNCE_MS,
+    DEFAULT_SELF_WRITE_SUPPRESSION_MS,
+};
+use crate::workspace_store::{
+    self, WorkspaceLayoutKind, WorkspaceLoadResult, WorkspaceParseError,
+};
+
+const TRAFFIC_CHANNEL_CAPACITY: usize = 512;
+const BROADCAST_CAPACITY: usize = 256;
+const TRAFFIC_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+const EXACT_SENSITIVE_HEADERS: [&str; 8] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-simmock-token",
+    "x-auth-token",
+    "x-access-token",
+];
+
+const SENSITIVE_HEADER_SUBSTRINGS: [&str; 8] = [
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "api-key",
+    "api_key",
+    "apikey",
+];
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_get_method() -> String {
+    "GET".to_string()
+}
+
+const fn default_grpc_unary() -> GrpcCallType {
+    GrpcCallType::Unary
+}
+
+/// Summary view of a registered workspace combined with live open/mock state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSummary {
+    /// Persisted workspace metadata from [`RuntimeDb`].
+    pub record: WorkspaceRecord,
+    /// Whether this workspace is currently loaded and watched in memory.
+    pub is_open: bool,
+    /// Whether a local multi-protocol mock server is running for this workspace.
+    pub mock_running: bool,
+    /// Bound local TCP port if the mock server is currently running.
+    pub mock_port: Option<u16>,
+    /// Number of fault-isolated single-file parse errors detected during the last load.
+    pub parse_error_count: usize,
+}
+
+/// Complete live snapshot of an open workspace.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    /// Persisted workspace metadata record.
+    pub record: WorkspaceRecord,
+    /// Loaded project contract envelope.
+    pub project: SimMockProjectEnvelope,
+    /// Fault-isolated single-file parse or hygiene diagnostics.
+    pub parse_errors: Vec<WorkspaceParseError>,
+    /// Loaded `.proto` sources keyed by workspace-relative path.
+    pub proto_sources: BTreeMap<String, String>,
+    /// Detected on-disk layout (`split_directory` or `monolithic_file`).
+    pub layout: WorkspaceLayoutKind,
+    /// Live status of the workspace's mock server, if running.
+    pub mock_status: Option<MockServerStatus>,
+}
+
+/// Live status summary of a workspace's single-port five-protocol mock server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MockServerStatus {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Project slug code.
+    pub project_code: String,
+    /// Project display name.
+    pub name: String,
+    /// Bound local TCP port.
+    pub port: u16,
+    /// Whether the mock listener is actively serving traffic.
+    pub running: bool,
+    /// Currently selected active environment slug, if any.
+    pub active_env_slug: Option<String>,
+    /// Monotonic count of handled traffic events since server start.
+    pub request_count: u64,
+    /// RFC-3339 UTC timestamp when this mock server instance started.
+    pub started_at_utc: String,
+}
+
+/// Live secret-scrubbed traffic event notification broadcast to host subscribers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceTrafficNotification {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Secret-scrubbed traffic telemetry event.
+    pub event: MockTrafficEvent,
+    /// Updated request count for the workspace's running mock server.
+    pub request_count: u64,
+}
+
+/// Notification broadcast whenever external filesystem edits trigger an automatic workspace reload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceReloadNotification {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Canonical workspace root path.
+    pub root_path: String,
+    /// Sorted unique workspace-relative paths reported by the watcher.
+    pub changed_relative_paths: Vec<String>,
+    /// Fault-isolated parse diagnostics from the reload.
+    pub parse_errors: Vec<WorkspaceParseError>,
+    /// Whether an active [`MockServerHandle`] was hot-reloaded.
+    pub mock_reloaded: bool,
+    /// RFC-3339 UTC timestamp when reload completed.
+    pub reloaded_at_utc: String,
+    /// Non-fatal bilingual error if manifest loading or `.proto` hot-reload failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_error: Option<DesktopHostError>,
+}
+
+/// Outbound HTTP debug request executed in-process via [`RunnerHttpClient`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebugHttpRequest {
+    /// Optional workspace ID used to resolve environment variables and local mock port.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Optional environment slug overriding the workspace's active environment.
+    #[serde(default)]
+    pub env_slug: Option<String>,
+    /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.).
+    pub method: String,
+    /// Target URL (`http://` or `https://`), supporting `${vars.*}` templates.
+    pub url: String,
+    /// Optional request headers, supporting `${vars.*}` templates.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// Optional UTF-8 request body string, supporting `${vars.*}` templates.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Optional base64-encoded binary request body (used when `body` is omitted).
+    #[serde(default)]
+    pub body_base64: Option<String>,
+    /// Optional request timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Whether to follow HTTP 3xx redirects (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub follow_redirects: bool,
+    /// Optional maximum redirect hops (defaults to `DEFAULT_MAX_REDIRECTS`).
+    #[serde(default)]
+    pub max_redirects: Option<usize>,
+    /// Optional maximum response payload bytes (defaults to `DEFAULT_MAX_RESPONSE_BYTES`).
+    #[serde(default)]
+    pub max_response_bytes: Option<usize>,
+    /// Optional declarative response assertions evaluated after receiving the response.
+    #[serde(default)]
+    pub assertions: Vec<AssertionSpec>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    #[serde(default)]
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+impl Default for DebugHttpRequest {
+    fn default() -> Self {
+        Self {
+            workspace_id: None,
+            env_slug: None,
+            method: default_get_method(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            body_base64: None,
+            timeout_ms: None,
+            follow_redirects: true,
+            max_redirects: None,
+            max_response_bytes: None,
+            assertions: Vec::new(),
+            extra_vars: BTreeMap::new(),
+        }
+    }
+}
+
+/// Structured HTTP debug response with phase timings and assertion evaluation results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebugHttpResult {
+    /// HTTP status code.
+    pub status: u16,
+    /// Final resolved URL after any redirects.
+    pub final_url: String,
+    /// Lowercased response headers.
+    pub headers: BTreeMap<String, String>,
+    /// Lossy UTF-8 response body text.
+    pub body_text: String,
+    /// Parsed JSON response body when valid JSON.
+    pub body_json: Option<Value>,
+    /// Raw response body size in bytes.
+    pub body_size_bytes: usize,
+    /// Network phase timing breakdown in milliseconds.
+    pub timings: HttpTimingBreakdown,
+    /// Per-assertion evaluation outcomes (secret-scrubbed).
+    pub assertions: Vec<AssertionOutcome>,
+    /// Whether all requested assertions passed (`true` when `assertions` is empty).
+    pub assertions_passed: bool,
+}
+
+/// Outbound GraphQL debug request executed in-process via [`GraphQlClient`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugGraphQlRequest {
+    /// Optional workspace ID for environment variable and local mock port resolution.
+    pub workspace_id: Option<String>,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Target GraphQL endpoint URL (`http://` or `https://`).
+    pub url: String,
+    /// GraphQL query or mutation document.
+    pub query: String,
+    /// Optional operation name.
+    pub operation_name: Option<String>,
+    /// Optional JSON variables payload.
+    pub variables: Option<Value>,
+    /// Optional custom HTTP headers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional timeout override in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+/// Outbound SSE debug request executed in-process via [`SseClient`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugSseRequest {
+    /// Optional workspace ID for environment variable and local mock port resolution.
+    pub workspace_id: Option<String>,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Target SSE endpoint URL.
+    pub url: String,
+    /// HTTP method used to establish the SSE stream (defaults to `"GET"`).
+    #[serde(default = "default_get_method")]
+    pub method: String,
+    /// Optional custom HTTP headers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional UTF-8 request body.
+    pub body: Option<String>,
+    /// Optional stream timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional cap on total collected SSE events.
+    pub max_events: Option<usize>,
+    /// Optional cap on total bytes read across the stream.
+    pub max_response_bytes: Option<usize>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+impl Default for DebugSseRequest {
+    fn default() -> Self {
+        Self {
+            workspace_id: None,
+            env_slug: None,
+            url: String::new(),
+            method: default_get_method(),
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: None,
+            max_events: None,
+            max_response_bytes: None,
+            extra_vars: BTreeMap::new(),
+        }
+    }
+}
+
+/// Outbound WebSocket debug request executed in-process via [`WsClient`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugWsRequest {
+    /// Optional workspace ID for environment variable and local mock port resolution.
+    pub workspace_id: Option<String>,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Target WebSocket URL (`ws://` or `wss://`).
+    pub url: String,
+    /// Optional custom upgrade headers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional `Sec-WebSocket-Protocol` subprotocols offered during handshake.
+    pub subprotocols: Vec<String>,
+    /// Ordered outbound frames dispatched after handshake succeeds.
+    pub outbound_frames: Vec<WsFrameMessage>,
+    /// Optional number of inbound data frames to wait for before closing cleanly.
+    pub expected_receive_count: Option<usize>,
+    /// Optional handshake + session timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+/// Outbound gRPC debug request executed in-process via [`GrpcClient`] and [`DynamicProtoRegistry`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugGrpcRequest {
+    /// Target gRPC server endpoint (`http://host:port` or `https://host:port`).
+    pub endpoint: String,
+    /// Fully-qualified gRPC service name (for example `"demo.Greeter"`).
+    pub service: String,
+    /// RPC method name within `service`.
+    pub method_name: String,
+    /// gRPC streaming mode (defaults to `unary`).
+    #[serde(default = "default_grpc_unary")]
+    pub call_type: GrpcCallType,
+    /// Custom request metadata headers.
+    pub metadata: BTreeMap<String, String>,
+    /// Ordered JSON request message payloads.
+    pub request_messages: Vec<Value>,
+    /// Optional invocation timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional environment slug override when a workspace is attached.
+    pub env_slug: Option<String>,
+    /// Optional inline `.proto` sources merged with (or used without) workspace `.proto` files.
+    pub inline_proto_sources: BTreeMap<String, String>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+impl Default for DebugGrpcRequest {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            service: String::new(),
+            method_name: String::new(),
+            call_type: GrpcCallType::Unary,
+            metadata: BTreeMap::new(),
+            request_messages: Vec::new(),
+            timeout_ms: None,
+            env_slug: None,
+            inline_proto_sources: BTreeMap::new(),
+            extra_vars: BTreeMap::new(),
+        }
+    }
+}
+
+/// Introspected RPC method metadata from compiled workspace `.proto` descriptors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtoMethodSummary {
+    /// Short RPC method name (for example `"SayHello"`).
+    pub name: String,
+    /// Fully-qualified gRPC path (`"/pkg.Service/Method"`).
+    pub full_name: String,
+    /// Fully-qualified input Protobuf message name.
+    pub input_type: String,
+    /// Fully-qualified output Protobuf message name.
+    pub output_type: String,
+    /// Detected gRPC streaming call pattern.
+    pub call_type: GrpcCallType,
+}
+
+/// Introspected Protobuf service metadata returned by [`DesktopHostRuntime::inspect_proto_services`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtoServiceSummary {
+    /// Fully-qualified service name (for example `"demo.Greeter"`).
+    pub full_name: String,
+    /// Short service name (for example `"Greeter"`).
+    pub name: String,
+    /// Sorted RPC methods declared on this service.
+    pub methods: Vec<ProtoMethodSummary>,
+}
+
+/// Scenario execution output paired with `main`-phase Data Bank operation warnings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioExecutionBundle {
+    /// Full three-phase (`setup` / `main` / `teardown`) scenario execution report.
+    pub report: ScenarioExecutionReport,
+    /// Deduplicated sorted `BankOp` keys detected inside `main_steps` or referenced API pre/post steps.
+    pub main_bank_op_warnings: Vec<String>,
+}
+
+/// Supported export formats for [`DesktopHostRuntime::export_project`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormatKind {
+    /// Canonical pretty-printed SimMock native JSON envelope.
+    NativeJson,
+    /// Postman Collection JSON.
+    PostmanCollection,
+    /// OpenAPI specification JSON.
+    OpenApiJson,
+    /// OpenAPI specification YAML.
+    OpenApiYaml,
+    /// Generated `.proto` definition from gRPC APIs.
+    Proto,
+    /// Shell `curl` command(s).
+    Curl,
+}
+
+/// Result of [`DesktopHostRuntime::sync_push_to_server`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncPushOutcome {
+    /// Computed three-way sync plan prior to pushing.
+    pub plan: SyncPlan,
+    /// Whether the push was sent (`false` when conflicts require explicit resolution).
+    pub pushed: bool,
+    /// Updated canonical sync base hashes persisted to [`RuntimeDb`].
+    pub updated_base_hashes: BTreeMap<String, String>,
+    /// Optional parsed JSON body returned by the remote SimMock Server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_response: Option<Value>,
+}
+
+struct OpenWorkspaceState {
+    record: WorkspaceRecord,
+    root_path: PathBuf,
+    load_result: WorkspaceLoadResult,
+}
+
+struct RunningMockEntry {
+    handle: MockServerHandle,
+    traffic_task: JoinHandle<()>,
+}
+
+#[derive(Clone)]
+struct MockStatusMeta {
+    workspace_id: String,
+    project_code: String,
+    name: String,
+    port: u16,
+    active_env_slug: Option<String>,
+    started_at_utc: String,
+    request_count: Arc<AtomicU64>,
+}
+
+impl MockStatusMeta {
+    fn to_status(&self) -> MockServerStatus {
+        MockServerStatus {
+            workspace_id: self.workspace_id.clone(),
+            project_code: self.project_code.clone(),
+            name: self.name.clone(),
+            port: self.port,
+            running: true,
+            active_env_slug: self.active_env_slug.clone(),
+            request_count: self.request_count.load(Ordering::Relaxed),
+            started_at_utc: self.started_at_utc.clone(),
+        }
+    }
+}
+
+struct DesktopHostInner {
+    db: RuntimeDb,
+    vault: KeyringVault,
+    watcher: WorkspaceWatcher,
+    outbound_policy: Arc<DesktopLocalPolicy>,
+    open_workspaces: RwLock<HashMap<String, OpenWorkspaceState>>,
+    running_mocks: Mutex<HashMap<String, RunningMockEntry>>,
+    mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
+    traffic_tx: broadcast::Sender<WorkspaceTrafficNotification>,
+    reload_tx: broadcast::Sender<WorkspaceReloadNotification>,
+    watcher_shutdown_tx: watch::Sender<bool>,
+    watcher_task: Mutex<Option<JoinHandle<()>>>,
+    is_shutdown: AtomicBool,
+}
+
+/// Native pure-Rust desktop host runtime managing workspaces, five-protocol mock servers,
+/// live watcher hot-reloads, in-process protocol debugging, Data Bank connectors, scenarios,
+/// import/export, and dual-track three-way sync.
+#[derive(Clone)]
+pub struct DesktopHostRuntime {
+    inner: Arc<DesktopHostInner>,
+}
+
+impl std::fmt::Debug for DesktopHostRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopHostRuntime")
+            .field("running_mocks", &self.list_mock_statuses().len())
+            .field(
+                "is_shutdown",
+                &self.inner.is_shutdown.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopHostRuntime {
+    /// Creates a new [`DesktopHostRuntime`] with default watcher debounce (`200ms`).
+    pub fn new(db: RuntimeDb, vault: KeyringVault) -> Result<Self, DesktopHostError> {
+        Self::with_watcher_debounce(db, vault, DEFAULT_DEBOUNCE_MS)
+    }
+
+    /// Creates a new [`DesktopHostRuntime`] with a custom filesystem watcher debounce duration.
+    pub fn with_watcher_debounce(
+        db: RuntimeDb,
+        vault: KeyringVault,
+        debounce_ms: u64,
+    ) -> Result<Self, DesktopHostError> {
+        let rt_handle = tokio::runtime::Handle::try_current().map_err(|err| {
+            DesktopHostError::internal(
+                format!("初始化桌面宿主运行时需要有效的 Tokio 运行时：{err}"),
+                format!(
+                    "Initializing desktop host runtime requires an active Tokio runtime: {err}"
+                ),
+            )
+        })?;
+
+        let watcher = WorkspaceWatcher::with_config(
+            Duration::from_millis(debounce_ms.max(10)),
+            Duration::from_millis(DEFAULT_SELF_WRITE_SUPPRESSION_MS),
+        );
+        let (traffic_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (reload_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let (watcher_shutdown_tx, watcher_shutdown_rx) = watch::channel(false);
+
+        let inner = Arc::new(DesktopHostInner {
+            db,
+            vault,
+            watcher,
+            outbound_policy: Arc::new(DesktopLocalPolicy::new()),
+            open_workspaces: RwLock::new(HashMap::new()),
+            running_mocks: Mutex::new(HashMap::new()),
+            mock_status_index: StdRwLock::new(HashMap::new()),
+            traffic_tx,
+            reload_tx,
+            watcher_shutdown_tx,
+            watcher_task: Mutex::new(None),
+            is_shutdown: AtomicBool::new(false),
+        });
+
+        let runtime = Self { inner };
+        let loop_runtime = runtime.clone();
+        let watcher_rx = runtime.inner.watcher.subscribe();
+        let handle = rt_handle.spawn(run_watcher_reload_loop(
+            loop_runtime,
+            watcher_rx,
+            watcher_shutdown_rx,
+        ));
+        if let Ok(mut guard) = runtime.inner.watcher_task.try_lock() {
+            *guard = Some(handle);
+        }
+
+        Ok(runtime)
+    }
+
+    /// Returns a reference to the application-private SQLite WAL [`RuntimeDb`].
+    #[must_use]
+    pub fn db(&self) -> &RuntimeDb {
+        &self.inner.db
+    }
+
+    /// Returns a reference to the dual-layer [`KeyringVault`].
+    #[must_use]
+    pub fn vault(&self) -> &KeyringVault {
+        &self.inner.vault
+    }
+
+    /// Subscribes to live secret-scrubbed [`WorkspaceTrafficNotification`] broadcasts.
+    #[must_use]
+    pub fn subscribe_traffic(&self) -> broadcast::Receiver<WorkspaceTrafficNotification> {
+        self.inner.traffic_tx.subscribe()
+    }
+
+    /// Subscribes to external-edit [`WorkspaceReloadNotification`] broadcasts.
+    #[must_use]
+    pub fn subscribe_workspace_reloads(&self) -> broadcast::Receiver<WorkspaceReloadNotification> {
+        self.inner.reload_tx.subscribe()
+    }
+
+    // =========================================================================
+    // Workspace Management
+    // =========================================================================
+
+    /// Opens an existing workspace directory, updates [`RuntimeDb`] & search index,
+    /// caches it in memory, and starts recursive filesystem watching.
+    pub async fn open_workspace(
+        &self,
+        root_path: &Path,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        if !root_path.exists() {
+            return Err(DesktopHostError::not_found(
+                format!("工作区目录 `{}`", root_path.display()),
+                format!("Workspace directory `{}`", root_path.display()),
+            ));
+        }
+        let canonical_root = fs::canonicalize(root_path).map_err(|err| {
+            DesktopHostError::io(
+                format!("无法规范化工作区路径 `{}`", root_path.display()),
+                format!(
+                    "Failed to canonicalize workspace path `{}`",
+                    root_path.display()
+                ),
+                err,
+            )
+        })?;
+        if !canonical_root.is_dir() {
+            return Err(DesktopHostError::new(
+                "desktop.invalid_workspace_path",
+                format!("工作区路径 `{}` 不是目录", root_path.display()),
+                format!("Workspace path `{}` is not a directory", root_path.display()),
+            ));
+        }
+
+        let load_path = canonical_root.clone();
+        let load_result =
+            tokio::task::spawn_blocking(move || workspace_store::load_workspace(&load_path))
+                .await
+                .map_err(|err| {
+                    DesktopHostError::internal(
+                        format!("加载工作区后台任务异常中断：{err}"),
+                        format!("Workspace load blocking task failed: {err}"),
+                    )
+                })??;
+
+        let canonical_str = canonical_root.to_string_lossy().into_owned();
+        let existing = self.inner.db.get_workspace_by_path(&canonical_str).await?;
+
+        let now = now_utc_rfc3339();
+        let record = match existing {
+            Some(mut prev) => {
+                prev.root_path = canonical_str;
+                prev.project_code = load_result.project.project.code.clone();
+                prev.name = load_result.project.project.name.clone();
+                if prev.active_env_slug.is_none() {
+                    prev.active_env_slug = default_env_slug(&load_result.project);
+                }
+                prev.updated_at = now;
+                prev
+            }
+            None => WorkspaceRecord {
+                id: Uuid::new_v4().to_string(),
+                root_path: canonical_str,
+                project_code: load_result.project.project.code.clone(),
+                name: load_result.project.project.name.clone(),
+                local_port_override: None,
+                active_env_slug: default_env_slug(&load_result.project),
+                last_sync_hashes_json: "{}".to_string(),
+                remote_server_url: None,
+                remote_project_id: None,
+                updated_at: now,
+            },
+        };
+
+        let persisted = self.inner.db.upsert_workspace(&record).await?;
+        self.inner
+            .db
+            .rebuild_search_index(&persisted.id, &load_result.project)
+            .await?;
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            guard.insert(
+                persisted.id.clone(),
+                OpenWorkspaceState {
+                    record: persisted.clone(),
+                    root_path: canonical_root.clone(),
+                    load_result: load_result.clone(),
+                },
+            );
+        }
+
+        self.inner
+            .watcher
+            .watch_workspace(&persisted.id, &canonical_root)?;
+
+        let mock_status = self.mock_status_for(&persisted.id);
+        Ok(WorkspaceSnapshot {
+            record: persisted,
+            project: load_result.project,
+            parse_errors: load_result.parse_errors,
+            proto_sources: load_result.proto_sources,
+            layout: load_result.layout,
+            mock_status,
+        })
+    }
+
+    /// Initializes a new Git-friendly workspace directory and opens it immediately.
+    pub async fn create_workspace(
+        &self,
+        root_path: &Path,
+        code: &str,
+        name: &str,
+        default_port: u16,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        if root_path.join("simmock.project.json").exists() {
+            return Err(DesktopHostError::new(
+                "desktop.workspace_already_exists",
+                format!(
+                    "目录 `{}` 已存在 `simmock.project.json`，请改用打开工作区",
+                    root_path.display()
+                ),
+                format!(
+                    "Directory `{}` already contains `simmock.project.json`; open it instead",
+                    sanitize_ascii(&root_path.display().to_string())
+                ),
+            ));
+        }
+
+        let project = workspace_store::create_default_project(code, name, default_port);
+        let write_root = root_path.to_path_buf();
+        let tracker = self.inner.watcher.tracker();
+        tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace(&write_root, &project, Some(&tracker))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("创建工作区写入任务异常中断：{err}"),
+                format!("Workspace creation write task failed: {err}"),
+            )
+        })??;
+
+        self.open_workspace(root_path).await
+    }
+
+    /// Saves `project` atomically to the workspace directory with self-write suppression,
+    /// refreshes [`RuntimeDb`] metadata & search index, and hot-reloads any running mock server.
+    pub async fn save_workspace_project(
+        &self,
+        workspace_id: &str,
+        project: SimMockProjectEnvelope,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        let (root_path, existing_record) = self.resolve_workspace_root_and_record(workspace_id).await?;
+
+        let write_root = root_path.clone();
+        let tracker = self.inner.watcher.tracker();
+        let project_to_write = project;
+        let load_result = tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace(&write_root, &project_to_write, Some(&tracker))?;
+            workspace_store::load_workspace(&write_root)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存工作区后台任务异常中断：{err}"),
+                format!("Workspace save blocking task failed: {err}"),
+            )
+        })??;
+
+        let mut updated_record = existing_record;
+        updated_record.project_code = load_result.project.project.code.clone();
+        updated_record.name = load_result.project.project.name.clone();
+        updated_record.updated_at = now_utc_rfc3339();
+
+        let persisted = self.inner.db.upsert_workspace(&updated_record).await?;
+        self.inner
+            .db
+            .rebuild_search_index(&persisted.id, &load_result.project)
+            .await?;
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            guard.insert(
+                persisted.id.clone(),
+                OpenWorkspaceState {
+                    record: persisted.clone(),
+                    root_path: root_path.clone(),
+                    load_result: load_result.clone(),
+                },
+            );
+        }
+
+        // Hot-reload active mock server if one is running for this workspace.
+        self.hot_reload_running_mock(
+            &persisted.id,
+            &load_result.project,
+            &load_result.proto_sources,
+        )
+        .await?;
+
+        let mock_status = self.mock_status_for(&persisted.id);
+        Ok(WorkspaceSnapshot {
+            record: persisted,
+            project: load_result.project,
+            parse_errors: load_result.parse_errors,
+            proto_sources: load_result.proto_sources,
+            layout: load_result.layout,
+            mock_status,
+        })
+    }
+
+    /// Stops any active mock server, unregisters the filesystem watcher, and evicts `workspace_id`
+    /// from the open in-memory cache.
+    pub async fn close_workspace(&self, workspace_id: &str) -> Result<(), DesktopHostError> {
+        self.stop_mock_server(workspace_id).await?;
+        let _ = self.inner.watcher.unwatch_workspace(workspace_id);
+        let mut guard = self.inner.open_workspaces.write().await;
+        guard.remove(workspace_id);
+        Ok(())
+    }
+
+    /// Lists all workspaces registered in [`RuntimeDb`] enriched with live open and mock statuses.
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceSummary>, DesktopHostError> {
+        let records = self.inner.db.list_workspaces().await?;
+        let open_guard = self.inner.open_workspaces.read().await;
+        let status_guard = self
+            .inner
+            .mock_status_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let mut summaries = Vec::with_capacity(records.len());
+        for record in records {
+            let open_state = open_guard.get(&record.id);
+            let mock_meta = status_guard.get(&record.id);
+            summaries.push(WorkspaceSummary {
+                is_open: open_state.is_some(),
+                mock_running: mock_meta.is_some(),
+                mock_port: mock_meta.map(|m| m.port),
+                parse_error_count: open_state
+                    .map(|s| s.load_result.parse_errors.len())
+                    .unwrap_or(0),
+                record,
+            });
+        }
+        Ok(summaries)
+    }
+
+    /// Returns the live [`WorkspaceSnapshot`] for an open workspace (or loads it from [`RuntimeDb`] if registered).
+    pub async fn get_workspace_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let mock_status = self.mock_status_for(&state.record.id);
+        Ok(WorkspaceSnapshot {
+            record: state.record,
+            project: state.load_result.project,
+            parse_errors: state.load_result.parse_errors,
+            proto_sources: state.load_result.proto_sources,
+            layout: state.load_result.layout,
+            mock_status,
+        })
+    }
+
+    /// Updates the workspace's active environment slug in [`RuntimeDb`], memory cache,
+    /// and updates any running mock server to serve with the newly selected environment.
+    pub async fn set_workspace_active_env(
+        &self,
+        workspace_id: &str,
+        env_slug: Option<String>,
+    ) -> Result<WorkspaceRecord, DesktopHostError> {
+        let normalized_slug = env_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if let Some(slug) = normalized_slug.as_deref() {
+            let state = self.get_or_load_open_workspace(workspace_id).await?;
+            if !state
+                .load_result
+                .project
+                .environments
+                .iter()
+                .any(|env| env.slug == slug)
+            {
+                return Err(DesktopHostError::not_found(
+                    format!("环境 `{slug}`"),
+                    format!("Environment `{}`", sanitize_ascii(slug)),
+                ));
+            }
+        }
+
+        let updated = self
+            .inner
+            .db
+            .update_workspace_active_env(workspace_id, normalized_slug.as_deref())
+            .await?;
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(workspace_id) {
+                open.record = updated.clone();
+            }
+        }
+
+        // MockServerHandle binds active_env_slug at start time, so restart on the same bound port
+        // when the workspace mock server is active so `${vars.*}` immediately reflects the new env.
+        if let Some(current_port) = self.running_mock_port(workspace_id) {
+            let _ = self
+                .start_mock_server(workspace_id, Some(current_port))
+                .await?;
+        }
+
+        Ok(updated)
+    }
+
+    /// Updates the workspace's local port override in [`RuntimeDb`] and open cache.
+    pub async fn set_workspace_port_override(
+        &self,
+        workspace_id: &str,
+        port_override: Option<u16>,
+    ) -> Result<WorkspaceRecord, DesktopHostError> {
+        let updated = self
+            .inner
+            .db
+            .update_workspace_port_override(workspace_id, port_override)
+            .await?;
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(workspace_id) {
+                open.record = updated.clone();
+            }
+        }
+
+        Ok(updated)
+    }
+
+    /// Restores a saved stub snapshot from `runtime_db.example_versions`, saves the workspace
+    /// atomically, and hot-reloads any running mock server.
+    pub async fn rollback_example_version(
+        &self,
+        workspace_id: &str,
+        version_id: i64,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        let version = self
+            .inner
+            .db
+            .get_example_version(workspace_id, version_id)
+            .await?;
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let mut project = state.load_result.project;
+
+        let target_api = project
+            .apis
+            .iter_mut()
+            .find(|api| api_matches_key(api, &version.api_key))
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("接口路由 `{}`", version.api_key),
+                    format!("API route `{}`", sanitize_ascii(&version.api_key)),
+                )
+            })?;
+
+        if let Some(existing) = target_api
+            .examples
+            .iter_mut()
+            .find(|stub| stub.name == version.example_name || stub.name == version.stub.name)
+        {
+            *existing = version.stub;
+        } else {
+            target_api.examples.push(version.stub);
+        }
+
+        self.save_workspace_project(workspace_id, project).await
+    }
+
+    // =========================================================================
+    // Multi-Workspace Single-Port Five-Protocol Mock Manager
+    // =========================================================================
+
+    /// Starts (or restarts) a single-port five-protocol [`MockServerHandle`] for `workspace_id`.
+    ///
+    /// Port resolution precedence: `port_override` > `record.local_port_override` > `project.default_port`
+    /// (`0` requests an ephemeral OS-assigned port).
+    pub async fn start_mock_server(
+        &self,
+        workspace_id: &str,
+        port_override: Option<u16>,
+    ) -> Result<MockServerStatus, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+
+        // Stop any existing running instance for this workspace before binding.
+        self.stop_mock_server(&state.record.id).await?;
+
+        let target_port = port_override
+            .or(state.record.local_port_override)
+            .unwrap_or(state.load_result.project.project.default_port);
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), target_port);
+
+        let (traffic_tx, traffic_rx) = mpsc::channel::<MockTrafficEvent>(TRAFFIC_CHANNEL_CAPACITY);
+        let mut config = MockServerConfig::new(
+            state.load_result.project.clone(),
+            Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+        )
+        .with_bind_addr(bind_addr)
+        .with_proto_sources(state.load_result.proto_sources.clone())
+        .with_asset_root(state.root_path.clone())
+        .with_traffic_tx(traffic_tx);
+
+        if let Some(env_slug) = state.record.active_env_slug.clone() {
+            config = config.with_active_env(env_slug);
+        }
+
+        let handle = MockServerHandle::start(config).await.map_err(|err| {
+            if err.code == "runner.mock_bind_failed"
+                && target_port != 0
+                && is_port_in_use_error(&err.en, bind_addr)
+            {
+                DesktopHostError::port_in_use(target_port)
+            } else {
+                DesktopHostError::from(err)
+            }
+        })?;
+
+        let bound_port = handle.port();
+        let started_at_utc = now_utc_rfc3339();
+        let request_count = Arc::new(AtomicU64::new(0));
+
+        let traffic_task = tokio::spawn(run_traffic_consumer(
+            state.record.id.clone(),
+            self.inner.db.clone(),
+            self.inner.traffic_tx.clone(),
+            Arc::clone(&request_count),
+            traffic_rx,
+        ));
+
+        let status_meta = MockStatusMeta {
+            workspace_id: state.record.id.clone(),
+            project_code: state.load_result.project.project.code.clone(),
+            name: state.load_result.project.project.name.clone(),
+            port: bound_port,
+            active_env_slug: state.record.active_env_slug.clone(),
+            started_at_utc: started_at_utc.clone(),
+            request_count: Arc::clone(&request_count),
+        };
+        let status = status_meta.to_status();
+
+        let displaced = {
+            let mut mocks = self.inner.running_mocks.lock().await;
+            mocks.insert(
+                state.record.id.clone(),
+                RunningMockEntry {
+                    handle,
+                    traffic_task,
+                },
+            )
+        };
+        {
+            let mut idx = self
+                .inner
+                .mock_status_index
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            idx.insert(state.record.id, status_meta);
+        }
+        if let Some(old_entry) = displaced {
+            stop_mock_entry(old_entry).await;
+        }
+
+        Ok(status)
+    }
+
+    /// Gracefully stops the running mock server and flushes its traffic consumer for `workspace_id`.
+    pub async fn stop_mock_server(&self, workspace_id: &str) -> Result<(), DesktopHostError> {
+        let removed = {
+            let mut mocks = self.inner.running_mocks.lock().await;
+            mocks.remove(workspace_id)
+        };
+        {
+            let mut idx = self
+                .inner
+                .mock_status_index
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            idx.remove(workspace_id);
+        }
+
+        if let Some(entry) = removed {
+            stop_mock_entry(entry).await;
+        }
+        Ok(())
+    }
+
+    /// Lists statuses of all currently running workspace mock servers (sorted by `workspace_id`).
+    #[must_use]
+    pub fn list_mock_statuses(&self) -> Vec<MockServerStatus> {
+        let guard = self
+            .inner
+            .mock_status_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut statuses: Vec<MockServerStatus> =
+            guard.values().map(MockStatusMeta::to_status).collect();
+        statuses.sort_by(|a, b| a.workspace_id.cmp(&b.workspace_id));
+        statuses
+    }
+
+    /// Returns the currently bound local TCP port for `workspace_id`, if its mock server is running.
+    #[must_use]
+    pub fn running_mock_port(&self, workspace_id: &str) -> Option<u16> {
+        let guard = self
+            .inner
+            .mock_status_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(workspace_id).map(|m| m.port)
+    }
+
+    // =========================================================================
+    // In-Process Multi-Protocol Debug, Data Bank, Scenario, Helpers & Sync
+    // =========================================================================
+
+    /// Executes an HTTP debug request in-process with [`DesktopLocalPolicy`], optional workspace
+    /// variable/secret resolution, and declarative response assertions.
+    pub async fn execute_http(
+        &self,
+        req: DebugHttpRequest,
+    ) -> Result<DebugHttpResult, DesktopHostError> {
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let rendered_url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let mut rendered_headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                rendered_headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+
+            let body_bytes = if let Some(body_str) = &req.body {
+                let rendered = render_template_text_if_needed(&mut engine, body_str, &tpl_ctx)?;
+                Some(rendered.into_bytes())
+            } else if let Some(b64) = &req.body_base64 {
+                let decoded = BASE64.decode(b64.trim()).map_err(|err| {
+                    DesktopHostError::invalid_input(
+                        format!("请求体 Base64 解码失败：{err}"),
+                        format!("Failed to decode base64 request body: {err}"),
+                    )
+                })?;
+                Some(decoded)
+            } else {
+                None
+            };
+
+            let runner_req = RunnerHttpRequest {
+                method: req.method,
+                url: rendered_url,
+                headers: rendered_headers,
+                body: body_bytes,
+                timeout_ms: req.timeout_ms,
+                follow_redirects: req.follow_redirects,
+                max_redirects: req.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
+                max_response_bytes: req.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            };
+
+            let client = RunnerHttpClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            let resp = client.execute(runner_req).await.map_err(DesktopHostError::from)?;
+            let body_size_bytes = resp.body.len();
+            let body_json = resp.json();
+            let body_text = resp.body_text();
+
+            let mut assertions = if req.assertions.is_empty() {
+                Vec::new()
+            } else {
+                let view = StepResponseView {
+                    status_code: Some(resp.status),
+                    grpc_status: None,
+                    latency_ms: resp.timings.total_ms,
+                    headers: resp.headers.clone(),
+                    body_text: body_text.clone(),
+                    body_json: body_json.clone(),
+                };
+                evaluate_assertions(&req.assertions, &view, &mut engine, &tpl_ctx)
+                    .map_err(DesktopHostError::from)?
+            };
+            scrub_assertion_outcomes(&mut assertions, &secrets);
+            let assertions_passed = assertions.iter().all(|a| a.passed);
+
+            Ok(DebugHttpResult {
+                status: resp.status,
+                final_url: scrub_explicit_secrets(&resp.final_url, &secrets),
+                headers: resp.headers,
+                body_text,
+                body_json,
+                body_size_bytes,
+                timings: resp.timings,
+                assertions,
+                assertions_passed,
+            })
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Executes a GraphQL query or mutation in-process via [`GraphQlClient`].
+    pub async fn execute_graphql(
+        &self,
+        req: DebugGraphQlRequest,
+    ) -> Result<GraphQlClientResponse, DesktopHostError> {
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let mut headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+            let variables = match &req.variables {
+                Some(val) if json_contains_template_expr(val) => {
+                    Some(engine.render_json(val, &tpl_ctx).map_err(DesktopHostError::from)?)
+                }
+                other => other.clone(),
+            };
+
+            let client = GraphQlClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            client
+                .execute(GraphQlClientRequest {
+                    url,
+                    query: req.query,
+                    operation_name: req.operation_name,
+                    variables,
+                    headers,
+                    timeout_ms: req.timeout_ms,
+                })
+                .await
+                .map_err(DesktopHostError::from)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Runs standard GraphQL `__schema` introspection against `url`.
+    pub async fn introspect_graphql_schema(
+        &self,
+        workspace_id: Option<&str>,
+        env_slug: Option<&str>,
+        url: &str,
+        headers: BTreeMap<String, String>,
+        timeout_ms: Option<u64>,
+    ) -> Result<GraphQlSchemaSummary, DesktopHostError> {
+        let local_port = workspace_id.and_then(|id| self.running_mock_port(id));
+        let empty_vars = BTreeMap::new();
+        let resolved_ctx = self
+            .resolve_debug_vars(workspace_id, env_slug, &empty_vars)
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let rendered_url = render_template_text_if_needed(&mut engine, url, &tpl_ctx)?;
+            let mut rendered_headers = BTreeMap::new();
+            for (k, v) in &headers {
+                rendered_headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+
+            let client = GraphQlClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            client
+                .introspect(&rendered_url, rendered_headers, timeout_ms)
+                .await
+                .map_err(DesktopHostError::from)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Executes a streaming SSE request in-process, invoking `on_event` for each parsed event in real time.
+    pub async fn execute_sse<F>(
+        &self,
+        req: DebugSseRequest,
+        mut on_event: F,
+    ) -> Result<SseStreamResult, DesktopHostError>
+    where
+        F: FnMut(SseReceivedEvent) + Send,
+    {
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let mut headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+            let body = match &req.body {
+                Some(b) => Some(render_template_text_if_needed(&mut engine, b, &tpl_ctx)?.into_bytes()),
+                None => None,
+            };
+
+            let client = SseClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            let sse_req = SseClientRequest {
+                url,
+                method: req.method,
+                headers,
+                body,
+                timeout_ms: req.timeout_ms,
+                max_events: req.max_events,
+                max_response_bytes: req.max_response_bytes,
+            };
+
+            let (tx, mut rx) = mpsc::channel::<SseReceivedEvent>(64);
+            let stream_fut = client.execute_streaming(sse_req, Some(tx));
+            let forward_fut = async {
+                while let Some(event) = rx.recv().await {
+                    on_event(event);
+                }
+            };
+            let (res, ()) = tokio::join!(stream_fut, forward_fut);
+            res.map_err(DesktopHostError::from)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Executes a full-duplex WebSocket debug session in-process, invoking `on_frame` for each
+    /// inbound [`WsFrameMessage`] in real time.
+    pub async fn execute_ws<F>(
+        &self,
+        req: DebugWsRequest,
+        mut on_frame: F,
+    ) -> Result<WsSessionResult, DesktopHostError>
+    where
+        F: FnMut(WsFrameMessage) + Send,
+    {
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let mut headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+            let mut outbound_frames = Vec::with_capacity(req.outbound_frames.len());
+            for frame in &req.outbound_frames {
+                outbound_frames.push(WsFrameMessage {
+                    frame_type: frame.frame_type.clone(),
+                    payload: render_template_text_if_needed(&mut engine, &frame.payload, &tpl_ctx)?,
+                });
+            }
+
+            let client = WsClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            let ws_req = WsClientRequest {
+                url,
+                headers,
+                subprotocols: req.subprotocols,
+                outbound_frames,
+                expected_receive_count: req.expected_receive_count,
+                timeout_ms: req.timeout_ms,
+            };
+
+            let (tx, mut rx) = mpsc::channel::<WsFrameMessage>(64);
+            let ws_fut = client.execute_with_channel(ws_req, Some(tx));
+            let forward_fut = async {
+                while let Some(frame) = rx.recv().await {
+                    on_frame(frame);
+                }
+            };
+            let (res, ()) = tokio::join!(ws_fut, forward_fut);
+            res.map_err(DesktopHostError::from)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Invokes a dynamic gRPC method in-process using workspace and/or inline `.proto` definitions.
+    pub async fn execute_grpc(
+        &self,
+        workspace_id: Option<&str>,
+        req: DebugGrpcRequest,
+    ) -> Result<GrpcClientResponse, DesktopHostError> {
+        let local_port = workspace_id.and_then(|id| self.running_mock_port(id));
+        let mut proto_sources = BTreeMap::new();
+        if let Some(ws_id) = workspace_id {
+            let state = self.get_or_load_open_workspace(ws_id).await?;
+            proto_sources.extend(state.load_result.proto_sources);
+        }
+        proto_sources.extend(req.inline_proto_sources.clone());
+
+        if proto_sources.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "未找到可用于 gRPC 调用的 `.proto` 定义文件",
+                "No `.proto` definitions available for gRPC invocation",
+            ));
+        }
+
+        let resolved_ctx = self
+            .resolve_debug_vars(workspace_id, req.env_slug.as_deref(), &req.extra_vars)
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let result = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let endpoint = render_template_text_if_needed(&mut engine, &req.endpoint, &tpl_ctx)?;
+            let mut metadata = BTreeMap::new();
+            for (k, v) in &req.metadata {
+                metadata.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+            let mut request_messages = Vec::with_capacity(req.request_messages.len());
+            for msg in &req.request_messages {
+                if json_contains_template_expr(msg) {
+                    request_messages
+                        .push(engine.render_json(msg, &tpl_ctx).map_err(DesktopHostError::from)?);
+                } else {
+                    request_messages.push(msg.clone());
+                }
+            }
+
+            let registry = compile_proto_registry_blocking(proto_sources).await?;
+            let client = GrpcClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            client
+                .invoke(
+                    &registry,
+                    GrpcClientRequest {
+                        endpoint,
+                        service: req.service,
+                        method_name: req.method_name,
+                        call_type: req.call_type,
+                        metadata,
+                        request_messages,
+                        timeout_ms: req.timeout_ms,
+                    },
+                )
+                .await
+                .map_err(DesktopHostError::from)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Compiles the workspace's `.proto` files and returns sorted service/method introspection metadata.
+    pub async fn inspect_proto_services(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<ProtoServiceSummary>, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        if state.load_result.proto_sources.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let registry = compile_proto_registry_blocking(state.load_result.proto_sources).await?;
+        let mut services = Vec::new();
+        for svc in registry.pool().services() {
+            let mut methods = Vec::new();
+            for method in svc.methods() {
+                let call_type = match (method.is_client_streaming(), method.is_server_streaming()) {
+                    (false, false) => GrpcCallType::Unary,
+                    (false, true) => GrpcCallType::ServerStreaming,
+                    (true, false) => GrpcCallType::ClientStreaming,
+                    (true, true) => GrpcCallType::BidiStreaming,
+                };
+                methods.push(ProtoMethodSummary {
+                    name: method.name().to_string(),
+                    full_name: format!("/{}/{}", svc.full_name(), method.name()),
+                    input_type: method.input().full_name().to_string(),
+                    output_type: method.output().full_name().to_string(),
+                    call_type,
+                });
+            }
+            methods.sort_by(|a, b| a.name.cmp(&b.name));
+            services.push(ProtoServiceSummary {
+                full_name: svc.full_name().to_string(),
+                name: svc.name().to_string(),
+                methods,
+            });
+        }
+        services.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+        Ok(services)
+    }
+
+    /// Probes connectivity to a configured Data Bank datasource (`SELECT 1` for SQL, `PING` for Redis).
+    pub async fn test_datasource(
+        &self,
+        workspace_id: &str,
+        datasource_key: &str,
+    ) -> Result<DataSourceHealthReport, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let ds = state
+            .load_result
+            .project
+            .bank
+            .datasources
+            .iter()
+            .find(|d| d.key == datasource_key)
+            .cloned()
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("数据源 `{datasource_key}`"),
+                    format!("Datasource `{}`", sanitize_ascii(datasource_key)),
+                )
+            })?;
+
+        let manager = self.build_bank_manager(&state.root_path, self.running_mock_port(workspace_id));
+        let res = manager.test_connection(&ds).await.map_err(DesktopHostError::from);
+        manager.close_all().await;
+        res
+    }
+
+    /// Executes a named Data Bank SQL or Redis operation with workspace env/secret resolution.
+    pub async fn execute_bank_operation(
+        &self,
+        workspace_id: &str,
+        operation_key: &str,
+        vars: BTreeMap<String, Value>,
+    ) -> Result<BankOperationResult, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let op = state
+            .load_result
+            .project
+            .bank
+            .operations
+            .iter()
+            .find(|o| o.key == operation_key)
+            .cloned()
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("数据银行操作 `{operation_key}`"),
+                    format!("Bank operation `{}`", sanitize_ascii(operation_key)),
+                )
+            })?;
+
+        let ds = state
+            .load_result
+            .project
+            .bank
+            .datasources
+            .iter()
+            .find(|d| d.key == op.datasource_key)
+            .cloned()
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("数据源 `{}`", op.datasource_key),
+                    format!("Datasource `{}`", sanitize_ascii(&op.datasource_key)),
+                )
+            })?;
+
+        let resolved_ctx = self
+            .resolve_debug_vars(Some(workspace_id), None, &vars)
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+        let template_ctx = json!({ "vars": resolved_ctx.vars });
+
+        let manager = self.build_bank_manager(&state.root_path, self.running_mock_port(workspace_id));
+        let res = manager
+            .execute_operation(&ds, &op, &template_ctx, &[])
+            .await
+            .map_err(|err| scrub_host_error_secrets(DesktopHostError::from(err), &secrets));
+        manager.close_all().await;
+        res
+    }
+
+    /// Executes a three-phase (`setup` / `main` / `teardown`) scenario in-process and reports
+    /// any `main`-phase Data Bank operation warnings.
+    pub async fn execute_scenario(
+        &self,
+        workspace_id: &str,
+        scenario_id: &str,
+        env_slug: Option<String>,
+        override_vars: BTreeMap<String, Value>,
+    ) -> Result<ScenarioExecutionBundle, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let mut project = state.load_result.project.clone();
+
+        let target_scenario = project
+            .scenarios
+            .iter_mut()
+            .find(|s| s.id == scenario_id)
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("场景 `{scenario_id}`"),
+                    format!("Scenario `{}`", sanitize_ascii(scenario_id)),
+                )
+            })?;
+        for (k, v) in override_vars {
+            target_scenario.variables.insert(k, v);
+        }
+        let target_scenario_snapshot = target_scenario.clone();
+        let main_bank_op_warnings = detect_main_bank_ops(&target_scenario_snapshot, &project);
+
+        let effective_env = env_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| state.record.active_env_slug.clone());
+
+        let mut cfg = ScenarioRunConfig::new(
+            project,
+            Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+            Arc::new(self.inner.vault.clone()),
+        )
+        .with_caller(OutboundCaller::RunnerStep)
+        .with_local_mock_port(self.running_mock_port(workspace_id))
+        .with_proto_sources(state.load_result.proto_sources.clone())
+        .with_sqlite_root(state.root_path.clone());
+
+        if let Some(slug) = effective_env {
+            cfg = cfg.with_env_slug(slug);
+        }
+
+        let executor = ScenarioExecutor::build(cfg)
+            .await
+            .map_err(DesktopHostError::from)?;
+        let report = executor
+            .run_scenario(scenario_id)
+            .await
+            .map_err(DesktopHostError::from)?;
+        executor.bank_manager().close_all().await;
+
+        Ok(ScenarioExecutionBundle {
+            report,
+            main_bank_op_warnings,
+        })
+    }
+
+    /// Evaluates a JSON or text SimMock template preview with [`DesktopLocalPolicy`].
+    pub async fn preview_template(
+        &self,
+        template_source: &str,
+        context_json: Value,
+    ) -> Result<Value, DesktopHostError> {
+        let source = template_source.to_string();
+        let policy = Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>;
+        tokio::task::spawn_blocking(move || {
+            let http_client = RunnerHttpClient::new(Arc::clone(&policy), OutboundCaller::TemplateHttpFn);
+            let guarded = GuardedHttpClient::new(
+                policy,
+                Arc::new(RunnerHttpTransport::new(http_client)),
+                OutboundCaller::TemplateHttpFn,
+            );
+            let mut engine = TemplateEngine::new().with_http_client(guarded);
+
+            let trimmed = source.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed_ast) = serde_json::from_str::<Value>(trimmed) {
+                    return engine
+                        .render_json(&parsed_ast, &context_json)
+                        .map_err(DesktopHostError::from);
+                }
+            }
+            engine
+                .render_string(&source, &context_json)
+                .map_err(DesktopHostError::from)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("模板预览任务异常中断：{err}"),
+                format!("Template preview task failed: {err}"),
+            )
+        })?
+    }
+
+    /// Converts a concrete JSON payload into a dynamic SimMock Faker/template AST.
+    pub fn templatize_payload(
+        &self,
+        input: &Value,
+        options: Option<TemplatizeOptions>,
+    ) -> Result<Value, DesktopHostError> {
+        let opts = options.unwrap_or_default();
+        Ok(templatize(input, &opts))
+    }
+
+    /// Computes a deterministic structural schema diff between `expected` and `actual`.
+    pub fn compute_schema_diff(
+        &self,
+        expected: &Value,
+        actual: &Value,
+        options: Option<SchemaDiffOptions>,
+    ) -> Result<SchemaDiffReport, DesktopHostError> {
+        let opts = options.unwrap_or_default();
+        Ok(schema_diff(expected, actual, &opts))
+    }
+
+    /// Imports external or native project content (auto-detecting format when `format` is `None`).
+    pub fn import_content(
+        &self,
+        content: &str,
+        format: Option<ImportFormat>,
+        options: Option<ImportOptions>,
+    ) -> Result<ImportReport, DesktopHostError> {
+        let opts = options.unwrap_or_default();
+        let res = match format {
+            None => import_auto(content, &opts),
+            Some(ImportFormat::Native) => import_native_json(content),
+            Some(ImportFormat::PostmanCollection) => import_postman_collection(content, &opts),
+            Some(ImportFormat::OpenApi) => import_openapi(content, &opts),
+            Some(ImportFormat::Curl) => import_curl(content, &opts),
+            Some(ImportFormat::Har) => import_har(content, &opts),
+            Some(ImportFormat::Proto) => import_proto(content, &opts),
+        };
+        res.map_err(DesktopHostError::from)
+    }
+
+    /// Exports the workspace project in the requested format (with secret validation enforced).
+    pub async fn export_project(
+        &self,
+        workspace_id: &str,
+        format: ExportFormatKind,
+        api_key: Option<&str>,
+    ) -> Result<String, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let project = &state.load_result.project;
+        validate_project_secrets(project).map_err(DesktopHostError::from)?;
+
+        match format {
+            ExportFormatKind::NativeJson => {
+                export_native_json(project, true).map_err(DesktopHostError::from)
+            }
+            ExportFormatKind::PostmanCollection => {
+                export_postman_collection(project).map_err(DesktopHostError::from)
+            }
+            ExportFormatKind::OpenApiJson => {
+                export_openapi_json(project).map_err(DesktopHostError::from)
+            }
+            ExportFormatKind::OpenApiYaml => {
+                export_openapi_yaml(project).map_err(DesktopHostError::from)
+            }
+            ExportFormatKind::Proto => export_proto(project).map_err(DesktopHostError::from),
+            ExportFormatKind::Curl => {
+                let effective_port = self
+                    .running_mock_port(workspace_id)
+                    .or(state.record.local_port_override)
+                    .unwrap_or(project.project.default_port);
+                let base_url = resolve_export_base_url(
+                    project,
+                    state.record.active_env_slug.as_deref(),
+                    effective_port,
+                );
+
+                if let Some(target_key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+                    let api = project
+                        .apis
+                        .iter()
+                        .find(|api| api_matches_key(api, target_key) || api.name == target_key)
+                        .ok_or_else(|| {
+                            DesktopHostError::not_found(
+                                format!("导出目标接口 `{target_key}`"),
+                                format!("Export target API `{}`", sanitize_ascii(target_key)),
+                            )
+                        })?;
+                    Ok(export_api_to_curl(api, &base_url))
+                } else {
+                    let snippets: Vec<String> = project
+                        .apis
+                        .iter()
+                        .filter(|api| {
+                            matches!(
+                                api.protocol,
+                                ProtocolKind::Http | ProtocolKind::Graphql | ProtocolKind::Sse
+                            )
+                        })
+                        .map(|api| export_api_to_curl(api, &base_url))
+                        .collect();
+                    if snippets.is_empty() {
+                        return Err(DesktopHostError::invalid_input(
+                            "工作区中没有可导出为 cURL 的 HTTP/GraphQL/SSE 接口",
+                            "Workspace has no HTTP/GraphQL/SSE APIs available to export as cURL",
+                        ));
+                    }
+                    Ok(snippets.join("\n\n"))
+                }
+            }
+        }
+    }
+
+    /// Computes a dual-track (`local` vs `server`) three-way [`SyncPlan`] against `remote_project`
+    /// using the last-sync canonical hash baseline persisted in [`RuntimeDb`].
+    pub async fn compute_sync_plan(
+        &self,
+        workspace_id: &str,
+        remote_project: &SimMockProjectEnvelope,
+        include_local_envs: bool,
+    ) -> Result<SyncPlan, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let base_hashes = self.inner.db.get_sync_hashes(&state.record.id).await?;
+        compute_project_sync_plan(
+            &base_hashes,
+            &state.load_result.project,
+            remote_project,
+            include_local_envs,
+        )
+        .map_err(DesktopHostError::from)
+    }
+
+    /// Pulls a remote project snapshot from a SimMock Server (`/api/projects/{project_id}/sync/pull`),
+    /// loading the bearer token exclusively from [`KeyringVault`] and validating secret hygiene.
+    pub async fn sync_pull_from_server(
+        &self,
+        workspace_id: &str,
+        server_url: &str,
+        project_id: &str,
+        token_secret_ref: &str,
+    ) -> Result<SimMockProjectEnvelope, DesktopHostError> {
+        let _state = self.get_or_load_open_workspace(workspace_id).await?;
+        let (base_url, clean_project_id) =
+            self.validate_sync_endpoint(workspace_id, server_url, project_id).await?;
+        let token = self
+            .inner
+            .vault
+            .require_secret(token_secret_ref)
+            .await
+            .map_err(DesktopHostError::from)?;
+        let secret_list = vec![token.clone()];
+
+        let result = async {
+            let endpoint = format!(
+                "{}/api/projects/{clean_project_id}/sync/pull",
+                base_url.as_str().trim_end_matches('/')
+            );
+            let client = build_sync_http_client()?;
+            let resp = client
+                .get(&endpoint)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|err| {
+                    DesktopHostError::io(
+                        "拉取远端 SimMock Server 项目失败",
+                        "Failed to pull remote SimMock Server project",
+                        err,
+                    )
+                })?;
+
+            let status = resp.status();
+            let body_bytes = resp.bytes().await.map_err(|err| {
+                DesktopHostError::io(
+                    "读取远端同步响应体失败",
+                    "Failed to read remote sync response body",
+                    err,
+                )
+            })?;
+
+            if !status.is_success() {
+                let preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(512)]);
+                return Err(DesktopHostError::new(
+                    "desktop.sync_remote_error",
+                    format!("远端同步拉取返回 HTTP {}：{preview}", status.as_u16()),
+                    format!(
+                        "Remote sync pull returned HTTP {}: {}",
+                        status.as_u16(),
+                        sanitize_ascii(&preview)
+                    ),
+                ));
+            }
+
+            let raw_json: Value = serde_json::from_slice(&body_bytes).map_err(|err| {
+                DesktopHostError::new(
+                    "desktop.sync_invalid_payload",
+                    format!("远端同步响应不是有效 JSON：{err}"),
+                    format!("Remote sync response is not valid JSON: {err}"),
+                )
+            })?;
+
+            let remote_project = extract_project_envelope_from_sync_json(raw_json)?;
+            validate_project_secrets(&remote_project).map_err(DesktopHostError::from)?;
+
+            let normalized_base = base_url.as_str().trim_end_matches('/').to_string();
+            let updated = self
+                .inner
+                .db
+                .update_remote_binding(
+                    workspace_id,
+                    Some(&normalized_base),
+                    Some(&clean_project_id),
+                )
+                .await?;
+            {
+                let mut guard = self.inner.open_workspaces.write().await;
+                if let Some(open) = guard.get_mut(workspace_id) {
+                    open.record = updated;
+                }
+            }
+
+            Ok(remote_project)
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secret_list))
+    }
+
+    /// Computes a three-way sync plan against the remote Server and pushes local changes
+    /// (`/api/projects/{project_id}/sync/push`) when conflict-free.
+    pub async fn sync_push_to_server(
+        &self,
+        workspace_id: &str,
+        server_url: &str,
+        project_id: &str,
+        token_secret_ref: &str,
+        include_local_envs: bool,
+    ) -> Result<SyncPushOutcome, DesktopHostError> {
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        validate_project_secrets(&state.load_result.project).map_err(DesktopHostError::from)?;
+
+        let remote_project = self
+            .sync_pull_from_server(workspace_id, server_url, project_id, token_secret_ref)
+            .await?;
+        let plan = self
+            .compute_sync_plan(workspace_id, &remote_project, include_local_envs)
+            .await?;
+
+        if plan.conflict_count > 0 {
+            let current_hashes = self.inner.db.get_sync_hashes(&state.record.id).await?;
+            return Ok(SyncPushOutcome {
+                plan,
+                pushed: false,
+                updated_base_hashes: current_hashes,
+                server_response: None,
+            });
+        }
+
+        let (base_url, clean_project_id) =
+            self.validate_sync_endpoint(workspace_id, server_url, project_id).await?;
+        let token = self
+            .inner
+            .vault
+            .require_secret(token_secret_ref)
+            .await
+            .map_err(DesktopHostError::from)?;
+        let secret_list = vec![token.clone()];
+
+        let mut push_project = state.load_result.project.clone();
+        if !include_local_envs {
+            push_project
+                .environments
+                .retain(|env| env.scope != EnvironmentScope::Local);
+        }
+        validate_project_secrets(&push_project).map_err(DesktopHostError::from)?;
+
+        let result = async {
+            let endpoint = format!(
+                "{}/api/projects/{clean_project_id}/sync/push",
+                base_url.as_str().trim_end_matches('/')
+            );
+            let client = build_sync_http_client()?;
+            let body = json!({
+                "project": push_project,
+                "plan": plan,
+                "include_local_envs": include_local_envs,
+            });
+
+            let resp = client
+                .post(&endpoint)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(reqwest::header::ACCEPT, "application/json")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|err| {
+                    DesktopHostError::io(
+                        "推送项目至远端 SimMock Server 失败",
+                        "Failed to push project to remote SimMock Server",
+                        err,
+                    )
+                })?;
+
+            let status = resp.status();
+            let body_bytes = resp.bytes().await.map_err(|err| {
+                DesktopHostError::io(
+                    "读取远端推送响应体失败",
+                    "Failed to read remote push response body",
+                    err,
+                )
+            })?;
+
+            if !status.is_success() {
+                let preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(512)]);
+                return Err(DesktopHostError::new(
+                    "desktop.sync_remote_error",
+                    format!("远端同步推送返回 HTTP {}：{preview}", status.as_u16()),
+                    format!(
+                        "Remote sync push returned HTTP {}: {}",
+                        status.as_u16(),
+                        sanitize_ascii(&preview)
+                    ),
+                ));
+            }
+
+            let server_response = if body_bytes.is_empty() {
+                None
+            } else {
+                serde_json::from_slice::<Value>(&body_bytes).ok()
+            };
+
+            let updated_base_hashes = compute_project_entity_hashes(&push_project, include_local_envs)?;
+            self.inner
+                .db
+                .set_sync_hashes(&state.record.id, &updated_base_hashes)
+                .await?;
+
+            Ok(SyncPushOutcome {
+                plan,
+                pushed: true,
+                updated_base_hashes,
+                server_response,
+            })
+        }
+        .await;
+
+        result.map_err(|err| scrub_host_error_secrets(err, &secret_list))
+    }
+
+    // =========================================================================
+    // Shutdown & Lifecycle Cleanup
+    // =========================================================================
+
+    /// Stops all filesystem watchers, shuts down every active mock server and traffic task,
+    /// clears open workspace state, and closes the SQLite [`RuntimeDb`] pool.
+    pub async fn shutdown_all(&self) {
+        self.inner.is_shutdown.store(true, Ordering::SeqCst);
+        let _ = self.inner.watcher_shutdown_tx.send(true);
+        self.inner.watcher.stop_all();
+
+        let watcher_handle = {
+            let mut guard = self.inner.watcher_task.lock().await;
+            guard.take()
+        };
+        if let Some(mut handle) = watcher_handle {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
+        }
+
+        let drained_mocks: Vec<RunningMockEntry> = {
+            let mut guard = self.inner.running_mocks.lock().await;
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        {
+            let mut idx = self
+                .inner
+                .mock_status_index
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            idx.clear();
+        }
+        for entry in drained_mocks {
+            stop_mock_entry(entry).await;
+        }
+
+        {
+            let mut open = self.inner.open_workspaces.write().await;
+            open.clear();
+        }
+
+        self.inner.db.close().await;
+    }
+
+    // =========================================================================
+    // Internal Helpers
+    // =========================================================================
+
+    fn mock_status_for(&self, workspace_id: &str) -> Option<MockServerStatus> {
+        let guard = self
+            .inner
+            .mock_status_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(workspace_id).map(MockStatusMeta::to_status)
+    }
+
+    async fn resolve_workspace_root_and_record(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(PathBuf, WorkspaceRecord), DesktopHostError> {
+        {
+            let guard = self.inner.open_workspaces.read().await;
+            if let Some(open) = guard.get(workspace_id) {
+                return Ok((open.root_path.clone(), open.record.clone()));
+            }
+        }
+
+        let record = self
+            .inner
+            .db
+            .get_workspace(workspace_id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("工作区 `{workspace_id}`"),
+                    format!("Workspace `{}`", sanitize_ascii(workspace_id)),
+                )
+            })?;
+        Ok((PathBuf::from(&record.root_path), record))
+    }
+
+    async fn get_or_load_open_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<OpenWorkspaceStateSnapshot, DesktopHostError> {
+        {
+            let guard = self.inner.open_workspaces.read().await;
+            if let Some(open) = guard.get(workspace_id) {
+                return Ok(OpenWorkspaceStateSnapshot {
+                    record: open.record.clone(),
+                    root_path: open.root_path.clone(),
+                    load_result: open.load_result.clone(),
+                });
+            }
+        }
+
+        let record = self
+            .inner
+            .db
+            .get_workspace(workspace_id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("工作区 `{workspace_id}`"),
+                    format!("Workspace `{}`", sanitize_ascii(workspace_id)),
+                )
+            })?;
+
+        let root_path = PathBuf::from(&record.root_path);
+        let snap = self.open_workspace(&root_path).await?;
+        Ok(OpenWorkspaceStateSnapshot {
+            record: snap.record,
+            root_path,
+            load_result: WorkspaceLoadResult {
+                project: snap.project,
+                parse_errors: snap.parse_errors,
+                proto_sources: snap.proto_sources,
+                layout: snap.layout,
+            },
+        })
+    }
+
+    async fn hot_reload_running_mock(
+        &self,
+        workspace_id: &str,
+        project: &SimMockProjectEnvelope,
+        proto_sources: &BTreeMap<String, String>,
+    ) -> Result<bool, DesktopHostError> {
+        let mut mocks = self.inner.running_mocks.lock().await;
+        let Some(entry) = mocks.get_mut(workspace_id) else {
+            return Ok(false);
+        };
+
+        entry
+            .handle
+            .reload_project(project.clone(), proto_sources.clone())
+            .await
+            .map_err(DesktopHostError::from)?;
+
+        let mut idx = self
+            .inner
+            .mock_status_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(meta) = idx.get_mut(workspace_id) {
+            meta.project_code = project.project.code.clone();
+            meta.name = project.project.name.clone();
+        }
+        Ok(true)
+    }
+
+    async fn handle_external_workspace_change(&self, event: WorkspaceChangedEvent) {
+        if self.inner.is_shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let existing = {
+            let guard = self.inner.open_workspaces.read().await;
+            guard
+                .get(&event.workspace_id)
+                .map(|open| (open.root_path.clone(), open.record.clone()))
+        };
+        let Some((root_path, mut record)) = existing else {
+            return;
+        };
+
+        let load_path = root_path.clone();
+        let load_res =
+            tokio::task::spawn_blocking(move || workspace_store::load_workspace(&load_path)).await;
+
+        let load_result = match load_res {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                let _ = self.inner.reload_tx.send(WorkspaceReloadNotification {
+                    workspace_id: event.workspace_id,
+                    root_path: root_path.to_string_lossy().into_owned(),
+                    changed_relative_paths: event.changed_relative_paths,
+                    parse_errors: Vec::new(),
+                    mock_reloaded: false,
+                    reloaded_at_utc: now_utc_rfc3339(),
+                    reload_error: Some(err),
+                });
+                return;
+            }
+            Err(join_err) => {
+                let _ = self.inner.reload_tx.send(WorkspaceReloadNotification {
+                    workspace_id: event.workspace_id,
+                    root_path: root_path.to_string_lossy().into_owned(),
+                    changed_relative_paths: event.changed_relative_paths,
+                    parse_errors: Vec::new(),
+                    mock_reloaded: false,
+                    reloaded_at_utc: now_utc_rfc3339(),
+                    reload_error: Some(DesktopHostError::internal(
+                        format!("工作区热重载任务异常中断：{join_err}"),
+                        format!("Workspace hot-reload task failed: {join_err}"),
+                    )),
+                });
+                return;
+            }
+        };
+
+        record.project_code = load_result.project.project.code.clone();
+        record.name = load_result.project.project.name.clone();
+        record.updated_at = now_utc_rfc3339();
+
+        let persisted = match self.inner.db.upsert_workspace(&record).await {
+            Ok(rec) => rec,
+            Err(_) => record,
+        };
+        let _ = self
+            .inner
+            .db
+            .rebuild_search_index(&persisted.id, &load_result.project)
+            .await;
+
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(&event.workspace_id) {
+                open.record = persisted;
+                open.load_result = load_result.clone();
+            } else {
+                // Workspace was closed while reloading.
+                return;
+            }
+        }
+
+        let (mock_reloaded, reload_error) = match self
+            .hot_reload_running_mock(
+                &event.workspace_id,
+                &load_result.project,
+                &load_result.proto_sources,
+            )
+            .await
+        {
+            Ok(reloaded) => (reloaded, None),
+            Err(err) => (false, Some(err)),
+        };
+
+        let _ = self.inner.reload_tx.send(WorkspaceReloadNotification {
+            workspace_id: event.workspace_id,
+            root_path: root_path.to_string_lossy().into_owned(),
+            changed_relative_paths: event.changed_relative_paths,
+            parse_errors: load_result.parse_errors,
+            mock_reloaded,
+            reloaded_at_utc: now_utc_rfc3339(),
+            reload_error,
+        });
+    }
+
+    fn build_bank_manager(
+        &self,
+        workspace_root: &Path,
+        local_mock_port: Option<u16>,
+    ) -> BankConnectorManager {
+        let cfg = BankConnectorConfig::new(
+            Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+            Arc::new(self.inner.vault.clone()),
+        )
+        .with_caller(OutboundCaller::RunnerStep)
+        .with_local_mock_port(local_mock_port)
+        .with_sqlite_root(Some(workspace_root.to_path_buf()));
+        BankConnectorManager::new(cfg)
+    }
+
+    fn new_template_engine(
+        &self,
+        locale: Option<&str>,
+        local_mock_port: Option<u16>,
+    ) -> TemplateEngine {
+        let mut engine = TemplateEngine::new();
+        if let Some(loc) = locale.filter(|l| !l.trim().is_empty()) {
+            engine = engine.with_locale(loc);
+        }
+        let policy = Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>;
+        let http_client = RunnerHttpClient::new(Arc::clone(&policy), OutboundCaller::TemplateHttpFn)
+            .with_local_mock_port(local_mock_port);
+        let guarded = GuardedHttpClient::new(
+            policy,
+            Arc::new(RunnerHttpTransport::new(http_client)),
+            OutboundCaller::TemplateHttpFn,
+        )
+        .with_local_mock_port(local_mock_port);
+        engine.with_http_client(guarded)
+    }
+
+    async fn resolve_debug_vars(
+        &self,
+        workspace_id: Option<&str>,
+        env_slug_override: Option<&str>,
+        extra_vars: &BTreeMap<String, Value>,
+    ) -> Result<ResolvedDebugVars, DesktopHostError> {
+        let mut vars = BTreeMap::new();
+        let mut secrets = Vec::new();
+        let mut locale = None;
+
+        if let Some(ws_id) = workspace_id {
+            let state = self.get_or_load_open_workspace(ws_id).await?;
+            let project = &state.load_result.project;
+            locale = Some(project.project.faker_locale.clone());
+
+            // 1. Global Data Bank variables (lowest precedence)
+            for bank_var in &project.bank.variables {
+                if bank_var.scope != BankVariableScope::Global {
+                    continue;
+                }
+                let symbol = if bank_var.name.trim().is_empty() {
+                    bank_var.key.as_str()
+                } else {
+                    bank_var.name.as_str()
+                };
+                if bank_var.is_secret {
+                    let candidates = [
+                        format!("bank/{}", bank_var.key),
+                        format!("bank/{symbol}"),
+                        format!("{}/{}", project.project.code, bank_var.key),
+                    ];
+                    for candidate in candidates {
+                        if let Some(val) = self
+                            .inner
+                            .vault
+                            .get_secret(&candidate)
+                            .await
+                            .map_err(DesktopHostError::from)?
+                        {
+                            if !val.is_empty() {
+                                secrets.push(val.clone());
+                            }
+                            vars.insert(symbol.to_string(), Value::String(val));
+                            break;
+                        }
+                    }
+                } else if let Some(val) = &bank_var.value {
+                    vars.insert(symbol.to_string(), Value::String(val.clone()));
+                }
+            }
+
+            // 2. Active environment variables (override global bank variables)
+            let target_slug = env_slug_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(state.record.active_env_slug.as_deref());
+            if let Some(env) = select_environment(project, target_slug) {
+                for env_var in &env.variables {
+                    if env_var.is_secret {
+                        let candidates = [
+                            format!("env/{}/{}", env.slug, env_var.key),
+                            format!("env://{}/{}/{}", project.project.code, env.slug, env_var.key),
+                            format!(
+                                "keychain://simmock/{}/{}",
+                                project.project.code, env_var.key
+                            ),
+                            format!("{}/{}", project.project.code, env_var.key),
+                        ];
+                        for candidate in candidates {
+                            if let Some(val) = self
+                                .inner
+                                .vault
+                                .get_secret(&candidate)
+                                .await
+                                .map_err(DesktopHostError::from)?
+                            {
+                                if !val.is_empty() {
+                                    secrets.push(val.clone());
+                                }
+                                vars.insert(env_var.key.clone(), Value::String(val));
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = &env_var.default_value {
+                        vars.insert(env_var.key.clone(), Value::String(val.clone()));
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit per-call extra_vars (highest precedence)
+        for (k, v) in extra_vars {
+            vars.insert(k.clone(), v.clone());
+        }
+
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+
+        Ok(ResolvedDebugVars {
+            vars,
+            secrets,
+            locale,
+        })
+    }
+
+    async fn validate_sync_endpoint(
+        &self,
+        workspace_id: &str,
+        server_url: &str,
+        project_id: &str,
+    ) -> Result<(Url, String), DesktopHostError> {
+        let trimmed_url = server_url.trim();
+        let parsed = Url::parse(trimmed_url).map_err(|err| {
+            DesktopHostError::invalid_input(
+                format!("远端 SimMock Server 地址无效：{err}"),
+                format!("Invalid remote SimMock Server URL: {err}"),
+            )
+        })?;
+
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DesktopHostError::invalid_input(
+                format!("远端同步仅支持 http/https 协议，收到 `{}`", parsed.scheme()),
+                format!(
+                    "Remote sync only supports http/https schemes, got `{}`",
+                    sanitize_ascii(parsed.scheme())
+                ),
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(DesktopHostError::new(
+                "protocol.secret_plaintext_forbidden",
+                "远端同步地址禁止内联用户名或密码凭据，请使用钥匙串令牌引用",
+                "Remote sync URL must not contain inline credentials; use a keyring token reference",
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(DesktopHostError::invalid_input(
+                "远端同步基础地址不能包含查询参数或片段",
+                "Remote sync base URL must not contain query parameters or fragments",
+            ));
+        }
+        if parsed.host_str().is_none() {
+            return Err(DesktopHostError::invalid_input(
+                "远端同步地址缺少主机名",
+                "Remote sync URL is missing a host",
+            ));
+        }
+
+        let clean_project_id = project_id.trim();
+        if clean_project_id.is_empty()
+            || clean_project_id.contains('/')
+            || clean_project_id.contains('\\')
+            || clean_project_id.contains('?')
+            || clean_project_id.contains('#')
+            || clean_project_id.contains("..")
+            || clean_project_id.chars().any(char::is_control)
+        {
+            return Err(DesktopHostError::invalid_input(
+                "远端同步项目 ID 非法，不能包含路径分隔符、控制字符或 `..`",
+                "Invalid remote sync project_id: path separators, control characters, and `..` are forbidden",
+            ));
+        }
+
+        let outbound_ctx = OutboundContext {
+            caller: Some(OutboundCaller::RunnerStep),
+            local_mock_port: self.running_mock_port(workspace_id),
+            hop_count: 0,
+        };
+        self.inner
+            .outbound_policy
+            .check_url(&parsed, &outbound_ctx)
+            .await
+            .map_err(|blocked| DesktopHostError::from(blocked.error))?;
+
+        Ok((parsed, clean_project_id.to_string()))
+    }
+}
+
+struct OpenWorkspaceStateSnapshot {
+    record: WorkspaceRecord,
+    root_path: PathBuf,
+    load_result: WorkspaceLoadResult,
+}
+
+struct ResolvedDebugVars {
+    vars: BTreeMap<String, Value>,
+    secrets: Vec<String>,
+    locale: Option<String>,
+}
+
+async fn run_watcher_reload_loop(
+    runtime: DesktopHostRuntime,
+    mut watcher_rx: broadcast::Receiver<WorkspaceChangedEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            recv = watcher_rx.recv() => {
+                match recv {
+                    Ok(event) => {
+                        runtime.handle_external_workspace_change(event).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_traffic_consumer(
+    workspace_id: String,
+    db: RuntimeDb,
+    traffic_broadcast: broadcast::Sender<WorkspaceTrafficNotification>,
+    request_count: Arc<AtomicU64>,
+    mut traffic_rx: mpsc::Receiver<MockTrafficEvent>,
+) {
+    while let Some(raw_event) = traffic_rx.recv().await {
+        let count = request_count.fetch_add(1, Ordering::Relaxed) + 1;
+        let scrubbed_event = scrub_traffic_event(&raw_event);
+        let _ = db
+            .insert_request_log(
+                &workspace_id,
+                &scrubbed_event,
+                DEFAULT_LOG_MAX_ROWS,
+                DEFAULT_LOG_RETENTION_DAYS,
+            )
+            .await;
+        let _ = traffic_broadcast.send(WorkspaceTrafficNotification {
+            workspace_id: workspace_id.clone(),
+            event: scrubbed_event,
+            request_count: count,
+        });
+    }
+}
+
+async fn stop_mock_entry(mut entry: RunningMockEntry) {
+    entry.handle.shutdown().await;
+    if tokio::time::timeout(TRAFFIC_TASK_DRAIN_TIMEOUT, &mut entry.traffic_task)
+        .await
+        .is_err()
+    {
+        entry.traffic_task.abort();
+    }
+}
+
+async fn compile_proto_registry_blocking(
+    proto_sources: BTreeMap<String, String>,
+) -> Result<DynamicProtoRegistry, DesktopHostError> {
+    tokio::task::spawn_blocking(move || {
+        let entry_keys: Vec<&str> = proto_sources.keys().map(String::as_str).collect();
+        DynamicProtoRegistry::from_proto_sources(&entry_keys, &proto_sources)
+    })
+    .await
+    .map_err(|err| {
+        DesktopHostError::internal(
+            format!("Proto 描述符编译任务异常中断：{err}"),
+            format!("Proto descriptor compilation task failed: {err}"),
+        )
+    })?
+    .map_err(DesktopHostError::from)
+}
+
+fn build_sync_http_client() -> Result<reqwest::Client, DesktopHostError> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(REMOTE_SYNC_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("初始化远端同步 HTTP 客户端失败：{err}"),
+                format!("Failed to initialize remote sync HTTP client: {err}"),
+            )
+        })
+}
+
+fn extract_project_envelope_from_sync_json(
+    raw: Value,
+) -> Result<SimMockProjectEnvelope, DesktopHostError> {
+    if raw.get("format").and_then(Value::as_str) == Some(PROJECT_FORMAT) {
+        validate_project_json_secrets(&raw).map_err(DesktopHostError::from)?;
+        return serde_json::from_value(raw).map_err(|err| {
+            DesktopHostError::new(
+                "desktop.sync_invalid_payload",
+                format!("解析远端 SimMock 项目契约失败：{err}"),
+                format!("Failed to deserialize remote SimMock project envelope: {err}"),
+            )
+        });
+    }
+
+    if let Some(inner) = raw.get("project").filter(|v| v.is_object()) {
+        if inner.get("format").and_then(Value::as_str) == Some(PROJECT_FORMAT) {
+            validate_project_json_secrets(inner).map_err(DesktopHostError::from)?;
+            return serde_json::from_value(inner.clone()).map_err(|err| {
+                DesktopHostError::new(
+                    "desktop.sync_invalid_payload",
+                    format!("解析远端包裹的项目契约失败：{err}"),
+                    format!("Failed to deserialize wrapped remote project envelope: {err}"),
+                )
+            });
+        }
+    }
+
+    Err(DesktopHostError::new(
+        "desktop.sync_invalid_payload",
+        format!("远端响应缺少合法的 `{PROJECT_FORMAT}` 项目契约结构"),
+        format!("Remote response does not contain a valid `{PROJECT_FORMAT}` project envelope"),
+    ))
+}
+
+fn compute_project_entity_hashes(
+    project: &SimMockProjectEnvelope,
+    include_local_envs: bool,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let mut hashes = BTreeMap::new();
+    for dir in &project.directories {
+        hashes.insert(
+            format!("dir:{dir}"),
+            canonical_sha256(dir).map_err(DesktopHostError::from)?,
+        );
+    }
+    for env in &project.environments {
+        if !include_local_envs && env.scope == EnvironmentScope::Local {
+            continue;
+        }
+        hashes.insert(
+            format!("env:{}", env.slug),
+            canonical_sha256(env).map_err(DesktopHostError::from)?,
+        );
+    }
+    if !(project.bank.datasources.is_empty()
+        && project.bank.variables.is_empty()
+        && project.bank.operations.is_empty())
+    {
+        hashes.insert(
+            "bank:bank".to_string(),
+            canonical_sha256(&project.bank).map_err(DesktopHostError::from)?,
+        );
+    }
+    for api in &project.apis {
+        let key = format!(
+            "api:{}:{}:{}",
+            protocol_wire_name(api.protocol),
+            api.method,
+            api.path
+        );
+        hashes.insert(key, canonical_sha256(api).map_err(DesktopHostError::from)?);
+    }
+    for scenario in &project.scenarios {
+        hashes.insert(
+            format!("scenario:{}", scenario.id),
+            canonical_sha256(scenario).map_err(DesktopHostError::from)?,
+        );
+    }
+    for plan in &project.load_plans {
+        hashes.insert(
+            format!("load_plan:{}", plan.id),
+            canonical_sha256(plan).map_err(DesktopHostError::from)?,
+        );
+    }
+    for asset in &project.assets_manifest {
+        hashes.insert(
+            format!("asset:{}", asset.asset_key),
+            canonical_sha256(asset).map_err(DesktopHostError::from)?,
+        );
+    }
+    Ok(hashes)
+}
+
+fn protocol_wire_name(protocol: ProtocolKind) -> &'static str {
+    match protocol {
+        ProtocolKind::Http => "http",
+        ProtocolKind::Graphql => "graphql",
+        ProtocolKind::Sse => "sse",
+        ProtocolKind::Websocket => "websocket",
+        ProtocolKind::Grpc => "grpc",
+    }
+}
+
+fn default_env_slug(project: &SimMockProjectEnvelope) -> Option<String> {
+    project
+        .environments
+        .iter()
+        .find(|e| e.is_default)
+        .or_else(|| project.environments.first())
+        .map(|e| e.slug.clone())
+}
+
+fn select_environment<'a>(
+    project: &'a SimMockProjectEnvelope,
+    preferred_slug: Option<&str>,
+) -> Option<&'a EnvironmentSpec> {
+    preferred_slug
+        .and_then(|slug| project.environments.iter().find(|e| e.slug == slug))
+        .or_else(|| project.environments.iter().find(|e| e.is_default))
+        .or_else(|| project.environments.first())
+}
+
+fn resolve_export_base_url(
+    project: &SimMockProjectEnvelope,
+    active_env_slug: Option<&str>,
+    effective_port: u16,
+) -> String {
+    if let Some(env) = select_environment(project, active_env_slug) {
+        if let Some(var) = env
+            .variables
+            .iter()
+            .find(|v| !v.is_secret && v.key.eq_ignore_ascii_case("BASE_URL"))
+        {
+            if let Some(val) = var.default_value.as_deref().filter(|s| !s.trim().is_empty()) {
+                return val.trim().to_string();
+            }
+        }
+    }
+    format!("http://127.0.0.1:{effective_port}")
+}
+
+fn api_matches_key(api: &ApiSpec, target_key: &str) -> bool {
+    let trimmed = target_key.trim();
+    let canonical = format!("{}:{}", api.method.to_ascii_uppercase(), api.path);
+    if canonical == trimmed {
+        return true;
+    }
+    let with_proto = format!(
+        "{}:{}:{}",
+        protocol_wire_name(api.protocol),
+        api.method.to_ascii_uppercase(),
+        api.path
+    );
+    if with_proto == trimmed {
+        return true;
+    }
+    if let Some((method, path)) = trimmed.split_once(':') {
+        if api.method.eq_ignore_ascii_case(method) && api.path == path {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_port_in_use_error(err_en: &str, bind_addr: SocketAddr) -> bool {
+    let lower = err_en.to_ascii_lowercase();
+    if lower.contains("already in use")
+        || lower.contains("eaddrinuse")
+        || lower.contains("os error 48")
+        || lower.contains("os error 98")
+        || lower.contains("os error 10048")
+    {
+        return true;
+    }
+    matches!(
+        std::net::TcpListener::bind(bind_addr),
+        Err(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse
+    )
+}
+
+fn render_template_text_if_needed(
+    engine: &mut TemplateEngine,
+    input: &str,
+    ctx: &Value,
+) -> Result<String, DesktopHostError> {
+    if input.contains("${") {
+        engine.render_text(input, ctx).map_err(DesktopHostError::from)
+    } else {
+        Ok(input.to_string())
+    }
+}
+
+fn json_contains_template_expr(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("${"),
+        Value::Array(items) => items.iter().any(json_contains_template_expr),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains("${") || json_contains_template_expr(v)),
+        _ => false,
+    }
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if EXACT_SENSITIVE_HEADERS.contains(&lower.as_str()) {
+        return true;
+    }
+    SENSITIVE_HEADER_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn scrub_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let safe_val = if is_sensitive_header_name(k) {
+                "[REDACTED]".to_string()
+            } else {
+                scrub_sensitive_text(v)
+            };
+            (k.clone(), safe_val)
+        })
+        .collect()
+}
+
+fn scrub_traffic_event(event: &MockTrafficEvent) -> MockTrafficEvent {
+    let mut scrubbed = event.clone();
+    scrubbed.path = scrub_sensitive_text(&event.path);
+    scrubbed.request_headers = scrub_headers(&event.request_headers);
+    scrubbed.response_headers = scrub_headers(&event.response_headers);
+    scrubbed.request_preview = scrub_sensitive_text(&event.request_preview);
+    scrubbed.response_preview = scrub_sensitive_text(&event.response_preview);
+    scrubbed
+}
+
+fn scrub_explicit_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = scrub_sensitive_text(text);
+    for secret in secrets {
+        if !secret.is_empty() && out.contains(secret) {
+            out = out.replace(secret, "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn scrub_json_secrets(val: Value, secrets: &[String]) -> Value {
+    if secrets.is_empty() {
+        return val;
+    }
+    match val {
+        Value::String(s) => Value::String(scrub_explicit_secrets(&s, secrets)),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| scrub_json_secrets(item, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(
+                    scrub_explicit_secrets(&k, secrets),
+                    scrub_json_secrets(v, secrets),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+fn scrub_assertion_outcomes(outcomes: &mut [AssertionOutcome], secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    for outcome in outcomes {
+        outcome.message_zh = scrub_explicit_secrets(&outcome.message_zh, secrets);
+        outcome.message_en = sanitize_ascii(&scrub_explicit_secrets(&outcome.message_en, secrets));
+        if let Some(expected) = outcome.expected.take() {
+            outcome.expected = Some(scrub_json_secrets(expected, secrets));
+        }
+        if let Some(actual) = outcome.actual.take() {
+            outcome.actual = Some(scrub_json_secrets(actual, secrets));
+        }
+    }
+}
+
+fn scrub_host_error_secrets(mut err: DesktopHostError, secrets: &[String]) -> DesktopHostError {
+    if secrets.is_empty() {
+        return err;
+    }
+    err.message_zh = scrub_explicit_secrets(&err.message_zh, secrets);
+    err.message_en = sanitize_ascii(&scrub_explicit_secrets(&err.message_en, secrets));
+    if let Some(details) = err.details.take() {
+        err.details = Some(scrub_explicit_secrets(&details, secrets));
+    }
+    err
+}
+
+fn now_utc_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simmock_matcher::{MatchMode, MatchOperator, MatchType};
+    use simmock_protocol::{
+        AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType, CaptureRuleSpec,
+        DataSourceSpec, DataSourceType, EnvVariableSpec, ExampleStub, GrpcMethodSpec, ScenarioSpec,
+        ScenarioStepKind, ScenarioStepSpec, SseEventSpec, SyncAction, SyncConflictStatus,
+        UpstreamProxySpec, WsFrameSpec, WsFrameType, WsOnMessageRule, WsRulesSpec,
+    };
+    use tempfile::TempDir;
+
+    use crate::runtime_db::RequestLogFilter;
+
+    const GREETER_PROTO: &str = r#"
+syntax = "proto3";
+package demo;
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloReply {
+  string message = 1;
+}
+
+service Greeter {
+  rpc SayHello (HelloRequest) returns (HelloReply);
+}
+"#;
+
+    async fn setup_runtime() -> (TempDir, DesktopHostRuntime) {
+        let dir = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&dir.path().join("app-data").join("runtime.db"))
+            .await
+            .expect("open runtime db");
+        let vault = KeyringVault::encrypted_only(dir.path().join("app-data").join("vault"));
+        let runtime = DesktopHostRuntime::with_watcher_debounce(db, vault, 80)
+            .expect("create host runtime");
+        (dir, runtime)
+    }
+
+    fn default_stub(name: &str, status_code: u16, body: &str) -> ExampleStub {
+        ExampleStub {
+            name: name.to_string(),
+            match_headers: BTreeMap::new(),
+            match_query: BTreeMap::new(),
+            match_body: BTreeMap::new(),
+            match_mode: MatchMode::All,
+            match_path_params: BTreeMap::new(),
+            pre_steps: Vec::new(),
+            status_code,
+            response_headers: BTreeMap::new(),
+            response_body: body.to_string(),
+            response_format: "json".to_string(),
+            response_delay: 0,
+            delay_strategy: "fixed".to_string(),
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: "inline".to_string(),
+            is_recorded: false,
+            sort_order: 0,
+            is_default: true,
+            sse_events: None,
+            ws_rules: None,
+        }
+    }
+
+    fn build_five_protocol_apis() -> Vec<ApiSpec> {
+        let mut http_stub = default_stub(
+            "default-order",
+            200,
+            r#"{"order_id":"ord-100","env":"${vars.ENV_TAG}"}"#,
+        );
+        http_stub
+            .response_headers
+            .insert("content-type".to_string(), "application/json".to_string());
+
+        let http_api = ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: "/orders".to_string(),
+            method: "GET".to_string(),
+            path: "/api/orders".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "List Orders".to_string(),
+            description: "HTTP mock endpoint".to_string(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![http_stub],
+        };
+
+        let mut gql_stub = default_stub(
+            "get-user",
+            200,
+            r#"{"data":{"user":{"id":"u-1","name":"Alice"}}}"#,
+        );
+        gql_stub
+            .response_headers
+            .insert("content-type".to_string(), "application/json".to_string());
+
+        let graphql_api = ApiSpec {
+            protocol: ProtocolKind::Graphql,
+            directory_path: "/graphql".to_string(),
+            method: "POST".to_string(),
+            path: "/graphql".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "GraphQL Endpoint".to_string(),
+            description: "GraphQL mock endpoint".to_string(),
+            sort_order: 1,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![gql_stub],
+        };
+
+        let mut sse_stub = default_stub("stream-events", 200, "");
+        sse_stub.sse_events = Some(vec![
+            SseEventSpec {
+                event: "tick".to_string(),
+                id: Some("1".to_string()),
+                delay_ms: 0,
+                data: r#"{"step":1}"#.to_string(),
+            },
+            SseEventSpec {
+                event: "done".to_string(),
+                id: Some("2".to_string()),
+                delay_ms: 0,
+                data: r#"{"step":2}"#.to_string(),
+            },
+        ]);
+
+        let sse_api = ApiSpec {
+            protocol: ProtocolKind::Sse,
+            directory_path: "/stream".to_string(),
+            method: "GET".to_string(),
+            path: "/events".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "SSE Stream".to_string(),
+            description: "SSE mock endpoint".to_string(),
+            sort_order: 2,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![sse_stub],
+        };
+
+        let mut ws_stub = default_stub("ws-echo", 101, "");
+        ws_stub.ws_rules = Some(WsRulesSpec {
+            on_connect: vec![WsFrameSpec {
+                frame_type: WsFrameType::Text,
+                payload: r#"{"event":"connected"}"#.to_string(),
+            }],
+            on_message: vec![WsOnMessageRule {
+                match_operator: MatchOperator::Contains,
+                match_value: "ping".to_string(),
+                reply_delay_ms: 0,
+                replies: vec![WsFrameSpec {
+                    frame_type: WsFrameType::Text,
+                    payload: r#"{"event":"pong"}"#.to_string(),
+                }],
+            }],
+            interval_push: None,
+        });
+
+        let ws_api = ApiSpec {
+            protocol: ProtocolKind::Websocket,
+            directory_path: "/ws".to_string(),
+            method: "GET".to_string(),
+            path: "/ws/chat".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "WebSocket Chat".to_string(),
+            description: "WS mock endpoint".to_string(),
+            sort_order: 3,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![ws_stub],
+        };
+
+        let grpc_stub = default_stub(
+            "say-hello",
+            200,
+            r#"{"message":"Hello, ${req.body.name}!"}"#,
+        );
+        let grpc_api = ApiSpec {
+            protocol: ProtocolKind::Grpc,
+            directory_path: "/grpc".to_string(),
+            method: "POST".to_string(),
+            path: "/demo.Greeter/SayHello".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Greeter SayHello".to_string(),
+            description: "gRPC mock endpoint".to_string(),
+            sort_order: 4,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: Some(GrpcMethodSpec {
+                proto_asset_key: "proto-greeter".to_string(),
+                service: "demo.Greeter".to_string(),
+                method_name: "SayHello".to_string(),
+                call_type: GrpcCallType::Unary,
+                use_reflection: false,
+            }),
+            assertions: Vec::new(),
+            examples: vec![grpc_stub],
+        };
+
+        vec![http_api, graphql_api, sse_api, ws_api, grpc_api]
+    }
+
+    #[tokio::test]
+    async fn single_port_five_protocol_mock_persists_scrubbed_traffic_and_introspects_proto() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("five-proto-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "five-proto", "Five Proto Studio", 0)
+            .await
+            .expect("create workspace");
+
+        // Place real `.proto` file inside workspace `protos/`.
+        fs::create_dir_all(ws_dir.join("protos")).expect("create protos dir");
+        fs::write(ws_dir.join("protos/greeter.proto"), GREETER_PROTO).expect("write proto");
+
+        let mut project = snap.project;
+        project.directories = vec![
+            "/orders".to_string(),
+            "/graphql".to_string(),
+            "/stream".to_string(),
+            "/ws".to_string(),
+            "/grpc".to_string(),
+        ];
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "ENV_TAG".to_string(),
+            default_value: Some("local-dev".to_string()),
+            is_secret: false,
+            description: "Environment tag".to_string(),
+        });
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "API_TOKEN".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: "Secret auth token".to_string(),
+        });
+        project.apis = build_five_protocol_apis();
+        project.assets_manifest = vec![AssetManifestEntry {
+            asset_key: "proto-greeter".to_string(),
+            kind: AssetKind::Proto,
+            relative_path: "protos/greeter.proto".to_string(),
+            mime_type: "text/plain".to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: GREETER_PROTO.len() as u64,
+        }];
+
+        // Store a secret in KeyringVault to verify debug env resolution + scrubbing.
+        runtime
+            .vault()
+            .set_secret("env/local-mock", "API_TOKEN", "smp_live_supersecret999")
+            .expect("store secret");
+
+        let saved = runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save five-protocol project");
+        assert!(saved.proto_sources.contains_key("protos/greeter.proto"));
+
+        // Verify gRPC proto introspection works directly from workspace `.proto`.
+        let proto_services = runtime
+            .inspect_proto_services(&snap.record.id)
+            .await
+            .expect("inspect proto services");
+        assert_eq!(proto_services.len(), 1);
+        assert_eq!(proto_services[0].full_name, "demo.Greeter");
+        assert_eq!(proto_services[0].methods.len(), 1);
+        assert_eq!(proto_services[0].methods[0].name, "SayHello");
+        assert_eq!(proto_services[0].methods[0].call_type, GrpcCallType::Unary);
+
+        // Start single-port mock server on ephemeral port.
+        let mut traffic_rx = runtime.subscribe_traffic();
+        let status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock server");
+        assert!(status.running);
+        assert_ne!(status.port, 0);
+        let port = status.port;
+        assert_eq!(runtime.running_mock_port(&snap.record.id), Some(port));
+
+        // 1. HTTP with secret header resolved from KeyringVault + declarative assertions.
+        let mut http_headers = BTreeMap::new();
+        http_headers.insert("Authorization".to_string(), "Bearer ${vars.API_TOKEN}".to_string());
+        let http_res = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/api/orders"),
+                headers: http_headers,
+                assertions: vec![
+                    AssertionSpec {
+                        target: "status".to_string(),
+                        operator: MatchOperator::EqualTo,
+                        expected: Some(json!(200)),
+                    },
+                    AssertionSpec {
+                        target: "jsonpath:$.env".to_string(),
+                        operator: MatchOperator::EqualTo,
+                        expected: Some(json!("local-dev")),
+                    },
+                ],
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("execute HTTP against local mock");
+        assert_eq!(http_res.status, 200);
+        assert!(http_res.assertions_passed);
+        assert_eq!(
+            http_res.body_json,
+            Some(json!({ "order_id": "ord-100", "env": "local-dev" }))
+        );
+
+        // 2. GraphQL over the exact same port.
+        let gql_res = runtime
+            .execute_graphql(DebugGraphQlRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                url: format!("http://127.0.0.1:{port}/graphql"),
+                query: "query GetUser { user { id name } }".to_string(),
+                operation_name: Some("GetUser".to_string()),
+                ..DebugGraphQlRequest::default()
+            })
+            .await
+            .expect("execute GraphQL against local mock");
+        assert_eq!(gql_res.status, 200);
+        assert_eq!(
+            gql_res.data,
+            Some(json!({ "user": { "id": "u-1", "name": "Alice" } }))
+        );
+
+        // 3. SSE streaming over the exact same port with real-time callback.
+        let mut streamed_sse = Vec::new();
+        let sse_res = runtime
+            .execute_sse(
+                DebugSseRequest {
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("http://127.0.0.1:{port}/events"),
+                    max_events: Some(2),
+                    timeout_ms: Some(3_000),
+                    ..DebugSseRequest::default()
+                },
+                |ev| streamed_sse.push(ev),
+            )
+            .await
+            .expect("execute SSE against local mock");
+        assert_eq!(sse_res.status, 200);
+        assert_eq!(sse_res.events.len(), 2);
+        assert_eq!(streamed_sse.len(), 2);
+        assert_eq!(streamed_sse[0].event.as_deref(), Some("tick"));
+        assert_eq!(streamed_sse[1].event.as_deref(), Some("done"));
+
+        // 4. WebSocket bidirectional session over the exact same port with real-time frame callback.
+        let mut streamed_ws = Vec::new();
+        let ws_res = runtime
+            .execute_ws(
+                DebugWsRequest {
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("ws://127.0.0.1:{port}/ws/chat"),
+                    outbound_frames: vec![WsFrameMessage {
+                        frame_type: "text".to_string(),
+                        payload: "ping-hello".to_string(),
+                    }],
+                    expected_receive_count: Some(2),
+                    timeout_ms: Some(3_000),
+                    ..DebugWsRequest::default()
+                },
+                |frame| streamed_ws.push(frame),
+            )
+            .await
+            .expect("execute WS against local mock");
+        assert_eq!(ws_res.status_code, 101);
+        assert_eq!(streamed_ws.len(), 2);
+        assert!(streamed_ws[0].payload.contains("connected"));
+        assert!(streamed_ws[1].payload.contains("pong"));
+
+        // 5. gRPC dynamic HTTP/2 invocation over the exact same port.
+        let grpc_res = runtime
+            .execute_grpc(
+                Some(&snap.record.id),
+                DebugGrpcRequest {
+                    endpoint: format!("http://127.0.0.1:{port}"),
+                    service: "demo.Greeter".to_string(),
+                    method_name: "SayHello".to_string(),
+                    call_type: GrpcCallType::Unary,
+                    request_messages: vec![json!({ "name": "SimMock" })],
+                    timeout_ms: Some(3_000),
+                    ..DebugGrpcRequest::default()
+                },
+            )
+            .await
+            .expect("execute gRPC against local mock");
+        assert_eq!(grpc_res.grpc_status, 0);
+        assert_eq!(
+            grpc_res.response_messages,
+            vec![json!({ "message": "Hello, SimMock!" })]
+        );
+
+        // Wait for all 5 live traffic notifications & verify secret scrubbing on broadcast + DB.
+        let mut seen_protocols = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            let notif = tokio::time::timeout(Duration::from_secs(3), traffic_rx.recv())
+                .await
+                .expect("traffic notification arrives")
+                .expect("traffic channel open");
+            assert_eq!(notif.workspace_id, snap.record.id);
+            let serialized = serde_json::to_string(&notif).expect("serialize notif");
+            assert!(
+                !serialized.contains("smp_live_supersecret999"),
+                "live traffic notification leaked secret: {serialized}"
+            );
+            seen_protocols.insert(protocol_wire_name(notif.event.protocol).to_string());
+        }
+        assert_eq!(seen_protocols.len(), 5, "all 5 protocols must be logged");
+
+        // Verify persisted logs in runtime_db are scrubbed.
+        let logs = runtime
+            .db()
+            .query_request_logs(&snap.record.id, &RequestLogFilter::default())
+            .await
+            .expect("query request logs");
+        assert_eq!(logs.len(), 5);
+        let http_log = logs
+            .iter()
+            .find(|l| l.protocol == "http")
+            .expect("http log persisted");
+        assert_eq!(
+            http_log
+                .request_headers
+                .get("authorization")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+        let all_logs_json = serde_json::to_string(&logs).expect("serialize logs");
+        assert!(!all_logs_json.contains("smp_live_supersecret999"));
+
+        // Verify active env switching updates running mock server responses on the same port.
+        let mut updated_proj = runtime
+            .get_workspace_snapshot(&snap.record.id)
+            .await
+            .expect("snapshot")
+            .project;
+        updated_proj.environments.push(EnvironmentSpec {
+            slug: "staging".to_string(),
+            name: "Staging".to_string(),
+            scope: EnvironmentScope::Server,
+            is_default: false,
+            variables: vec![EnvVariableSpec {
+                key: "ENV_TAG".to_string(),
+                default_value: Some("staging-env".to_string()),
+                is_secret: false,
+                description: String::new(),
+            }],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, updated_proj)
+            .await
+            .expect("save with staging env");
+        runtime
+            .set_workspace_active_env(&snap.record.id, Some("staging".to_string()))
+            .await
+            .expect("switch active env");
+        assert_eq!(runtime.running_mock_port(&snap.record.id), Some(port));
+
+        let after_env_switch = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/api/orders"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("http after env switch");
+        assert_eq!(
+            after_env_switch.body_json,
+            Some(json!({ "order_id": "ord-100", "env": "staging-env" }))
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn external_file_edit_triggers_watcher_and_hot_reloads_mock_server() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("hot-reload-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "hot-reload", "Hot Reload Studio", 0)
+            .await
+            .expect("create workspace");
+
+        let mut project = snap.project;
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: "/health".to_string(),
+            method: "GET".to_string(),
+            path: "/ping".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Ping".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"stage":"initial"}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save initial project");
+
+        let status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let port = status.port;
+
+        // Verify initial response.
+        let before = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/ping"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("initial ping");
+        assert_eq!(before.body_json, Some(json!({ "stage": "initial" })));
+
+        // Wait past self-write suppression window so external write is detected.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut reload_rx = runtime.subscribe_workspace_reloads();
+
+        // Externally modify the stub template file on disk.
+        let stubs_dir = ws_dir.join("apis/health");
+        let template_path = find_first_template_file(&stubs_dir).expect("template file exists");
+        fs::write(&template_path, r#"{"stage":"hot-reloaded"}"#).expect("external edit template");
+
+        let reload_notif = tokio::time::timeout(Duration::from_secs(4), reload_rx.recv())
+            .await
+            .expect("watcher reload notification arrives")
+            .expect("reload channel open");
+        assert_eq!(reload_notif.workspace_id, snap.record.id);
+        assert!(reload_notif.mock_reloaded);
+        assert!(reload_notif.reload_error.is_none());
+
+        // Hit the same port without restarting mock and verify updated response.
+        let after = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/ping"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("reloaded ping");
+        assert_eq!(after.body_json, Some(json!({ "stage": "hot-reloaded" })));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn port_conflict_returns_desktop_port_in_use_error() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("conflict-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "conflict", "Conflict Studio", 0)
+            .await
+            .expect("create workspace");
+
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind occupied listener");
+        let occupied_port = occupied.local_addr().expect("local addr").port();
+
+        let err = runtime
+            .start_mock_server(&snap.record.id, Some(occupied_port))
+            .await
+            .expect_err("occupied port must fail");
+        assert_eq!(err.code, "desktop.port_in_use");
+        assert!(err.message_en.contains(&occupied_port.to_string()));
+        assert!(runtime.running_mock_port(&snap.record.id).is_none());
+
+        drop(occupied);
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn desktop_local_policy_allows_runner_local_mock_and_blocks_passthrough_self_loop() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("loop-guard-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "loop-guard", "Loop Guard Studio", 0)
+            .await
+            .expect("create workspace");
+
+        // Start mock first to get an ephemeral bound port.
+        let initial_status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let port = initial_status.port;
+
+        // Configure upstream_proxy pointing back at its own local mock port + one matched stub.
+        let mut project = snap.project;
+        project.project.upstream_proxy = Some(UpstreamProxySpec {
+            enabled: true,
+            target_env_slug: "self-upstream".to_string(),
+            record_on_miss: false,
+        });
+        project.environments.push(EnvironmentSpec {
+            slug: "self-upstream".to_string(),
+            name: "Self Upstream".to_string(),
+            scope: EnvironmentScope::Local,
+            is_default: false,
+            variables: vec![EnvVariableSpec {
+                key: "BASE_URL".to_string(),
+                default_value: Some(format!("http://127.0.0.1:{port}")),
+                is_secret: false,
+                description: "Points back to own mock port".to_string(),
+            }],
+        });
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/matched".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Matched".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"ok":true}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save self-loop config");
+
+        // Runner calling local mock port MUST succeed!
+        let runner_ok = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/matched"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("runner calling local mock must be allowed");
+        assert_eq!(runner_ok.status, 200);
+        assert_eq!(runner_ok.body_json, Some(json!({ "ok": true })));
+
+        // Unmatched route triggers mock passthrough back to its own port -> MUST be blocked with outbound.self_loop!
+        let self_loop_resp = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/unmatched-loop"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("mock returns 502 error response for blocked self-loop");
+        assert_eq!(self_loop_resp.status, 502);
+        assert!(
+            self_loop_resp.body_text.contains("outbound.self_loop"),
+            "expected outbound.self_loop in passthrough response, got: {}",
+            self_loop_resp.body_text
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_data_bank_and_three_phase_scenario_execute_end_to_end() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("bank-scenario-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "bank-scen", "Bank Scenario Studio", 0)
+            .await
+            .expect("create workspace");
+
+        // Create a real local SQLite file inside the workspace directory.
+        let sqlite_file = ws_dir.join("datasets/orders.sqlite");
+        fs::create_dir_all(sqlite_file.parent().expect("parent")).expect("create datasets dir");
+        {
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&sqlite_file)
+                .create_if_missing(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .expect("create test sqlite db");
+            sqlx::query(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT NOT NULL, qty INTEGER NOT NULL)",
+            )
+            .execute(&pool)
+            .await
+            .expect("create table");
+            pool.close().await;
+        }
+
+        // Configure a mock endpoint + SQLite datasource + setup/main/teardown scenario.
+        let mut project = snap.project;
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: "/inventory".to_string(),
+            method: "POST".to_string(),
+            path: "/inventory/check".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Check Inventory".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub(
+                "ok",
+                200,
+                r#"{"checked_code":"${req.body.code}","status":"available"}"#,
+            )],
+        });
+        project.bank.datasources.push(DataSourceSpec {
+            key: "local-sqlite".to_string(),
+            name: "Local SQLite".to_string(),
+            scope: EnvironmentScope::Local,
+            managed_by_server: false,
+            db_type: DataSourceType::Sqlite,
+            host: String::new(),
+            port: None,
+            database_name: "datasets/orders.sqlite".to_string(),
+            username: String::new(),
+            secret_ref: None,
+            is_enabled: true,
+        });
+        project.bank.operations = vec![
+            BankOperationSpec {
+                key: "seed-item".to_string(),
+                name: "Seed Item".to_string(),
+                datasource_key: "local-sqlite".to_string(),
+                op_type: BankOperationType::DbQuery,
+                sql_text: Some(
+                    "INSERT INTO items (id, code, qty) VALUES (1, ${vars.seed_code}, 42)"
+                        .to_string(),
+                ),
+                redis_command: None,
+                redis_args: None,
+                is_write: true,
+                timeout_ms: 3_000,
+                max_rows: Some(100),
+                capture_rules: Vec::new(),
+            },
+            BankOperationSpec {
+                key: "query-item".to_string(),
+                name: "Query Item".to_string(),
+                datasource_key: "local-sqlite".to_string(),
+                op_type: BankOperationType::DbQuery,
+                sql_text: Some(
+                    "SELECT code, qty FROM items WHERE code = ${vars.seed_code}".to_string(),
+                ),
+                redis_command: None,
+                redis_args: None,
+                is_write: false,
+                timeout_ms: 3_000,
+                max_rows: Some(100),
+                capture_rules: vec![CaptureRuleSpec {
+                    var: "fetched_qty".to_string(),
+                    path: "$.rows[0].qty".to_string(),
+                }],
+            },
+            BankOperationSpec {
+                key: "cleanup-item".to_string(),
+                name: "Cleanup Item".to_string(),
+                datasource_key: "local-sqlite".to_string(),
+                op_type: BankOperationType::DbQuery,
+                sql_text: Some("DELETE FROM items WHERE code = ${vars.seed_code}".to_string()),
+                redis_command: None,
+                redis_args: None,
+                is_write: true,
+                timeout_ms: 3_000,
+                max_rows: Some(100),
+                capture_rules: Vec::new(),
+            },
+        ];
+
+        project.scenarios.push(ScenarioSpec {
+            id: "inventory-e2e".to_string(),
+            name: "Inventory Three-Phase E2E".to_string(),
+            description: String::new(),
+            variables: BTreeMap::from([(
+                "seed_code".to_string(),
+                Value::String("SKU-DEFAULT".to_string()),
+            )]),
+            setup_steps: vec![ScenarioStepSpec {
+                id: "setup-seed".to_string(),
+                kind: ScenarioStepKind::BankOp,
+                api_key: None,
+                operation_key: Some("seed-item".to_string()),
+                override_body: None,
+                var_name: None,
+                value: None,
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            }],
+            main_steps: vec![
+                ScenarioStepSpec {
+                    id: "main-query".to_string(),
+                    kind: ScenarioStepKind::BankOp,
+                    api_key: None,
+                    operation_key: Some("query-item".to_string()),
+                    override_body: None,
+                    var_name: None,
+                    value: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: Vec::new(),
+                },
+                ScenarioStepSpec {
+                    id: "main-api".to_string(),
+                    kind: ScenarioStepKind::ApiCall,
+                    api_key: Some("POST:/inventory/check".to_string()),
+                    operation_key: None,
+                    override_body: Some(r#"{"code":"${vars.seed_code}"}"#.to_string()),
+                    var_name: None,
+                    value: None,
+                    delay_ms: None,
+                    extract: Vec::new(),
+                    assertions: vec![
+                        AssertionSpec {
+                            target: "status".to_string(),
+                            operator: MatchOperator::EqualTo,
+                            expected: Some(json!(200)),
+                        },
+                        AssertionSpec {
+                            target: "jsonpath:$.checked_code".to_string(),
+                            operator: MatchOperator::EqualTo,
+                            expected: Some(json!("SKU-OVERRIDE")),
+                        },
+                    ],
+                },
+            ],
+            teardown_steps: vec![ScenarioStepSpec {
+                id: "teardown-clean".to_string(),
+                kind: ScenarioStepKind::BankOp,
+                api_key: None,
+                operation_key: Some("cleanup-item".to_string()),
+                override_body: None,
+                var_name: None,
+                value: None,
+                delay_ms: None,
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            }],
+        });
+
+        runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save bank+scenario project");
+
+        // Start mock server and point active env BASE_URL to its bound port.
+        let mock_status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let port = mock_status.port;
+        let mut updated = runtime
+            .get_workspace_snapshot(&snap.record.id)
+            .await
+            .expect("snapshot")
+            .project;
+        updated.environments[0].variables[0].default_value =
+            Some(format!("http://127.0.0.1:{port}"));
+        runtime
+            .save_workspace_project(&snap.record.id, updated)
+            .await
+            .expect("update BASE_URL");
+
+        // 1. Test datasource connectivity.
+        let health = runtime
+            .test_datasource(&snap.record.id, "local-sqlite")
+            .await
+            .expect("test sqlite datasource");
+        assert!(health.ok);
+        assert_eq!(health.db_type, DataSourceType::Sqlite);
+
+        // 2. Direct bank operation execution.
+        let direct_vars = BTreeMap::from([(
+            "seed_code".to_string(),
+            Value::String("SKU-DIRECT".to_string()),
+        )]);
+        runtime
+            .execute_bank_operation(&snap.record.id, "seed-item", direct_vars.clone())
+            .await
+            .expect("direct seed");
+        let query_res = runtime
+            .execute_bank_operation(&snap.record.id, "query-item", direct_vars.clone())
+            .await
+            .expect("direct query");
+        assert_eq!(query_res.captured_vars.get("fetched_qty"), Some(&json!(42)));
+        runtime
+            .execute_bank_operation(&snap.record.id, "cleanup-item", direct_vars)
+            .await
+            .expect("direct cleanup");
+
+        // 3. Three-phase scenario execution with override_vars & main_bank_op_warnings.
+        let bundle = runtime
+            .execute_scenario(
+                &snap.record.id,
+                "inventory-e2e",
+                None,
+                BTreeMap::from([(
+                    "seed_code".to_string(),
+                    Value::String("SKU-OVERRIDE".to_string()),
+                )]),
+            )
+            .await
+            .expect("execute scenario");
+        assert!(bundle.report.passed, "scenario report: {:?}", bundle.report);
+        assert_eq!(bundle.report.setup_results.len(), 1);
+        assert_eq!(bundle.report.main_results.len(), 2);
+        assert_eq!(bundle.report.teardown_results.len(), 1);
+        assert_eq!(bundle.report.final_vars.get("fetched_qty"), Some(&json!(42)));
+        assert_eq!(bundle.main_bank_op_warnings, vec!["query-item".to_string()]);
+
+        // Verify teardown actually cleaned up the seeded row.
+        let verify_cleaned = runtime
+            .execute_bank_operation(
+                &snap.record.id,
+                "query-item",
+                BTreeMap::from([(
+                    "seed_code".to_string(),
+                    Value::String("SKU-OVERRIDE".to_string()),
+                )]),
+            )
+            .await
+            .expect("verify cleaned");
+        assert!(verify_cleaned.captured_vars.is_empty());
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn import_export_helpers_and_three_way_sync_plan_cover_conflicts_and_dual_track_scope() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "sync-demo", "Sync Demo", 9100)
+            .await
+            .expect("create workspace");
+
+        // 1. Import Postman collection with `pm.*` script -> skipped_scripts report populated.
+        let postman_json = r#"{
+            "info": { "name": "Orders API", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+            "item": [{
+                "name": "Create Order",
+                "event": [{
+                    "listen": "test",
+                    "script": { "exec": ["pm.test('status 200', () => pm.response.to.have.status(200));"] }
+                }],
+                "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/orders",
+                    "body": { "mode": "raw", "raw": "{\"amount\":99}" }
+                }
+            }]
+        }"#;
+        let pm_report = runtime
+            .import_content(postman_json, None, None)
+            .expect("import postman");
+        assert_eq!(pm_report.format, ImportFormat::PostmanCollection);
+        assert_eq!(pm_report.project.apis.len(), 1);
+        assert_eq!(pm_report.skipped_scripts.len(), 1);
+        assert!(pm_report.skipped_scripts[0].script.contains("pm.test"));
+
+        // 2. Import cURL command.
+        let curl_report = runtime
+            .import_content(
+                "curl -X GET https://api.example.com/health -H 'Accept: application/json'",
+                Some(ImportFormat::Curl),
+                None,
+            )
+            .expect("import curl");
+        assert_eq!(curl_report.format, ImportFormat::Curl);
+        assert_eq!(curl_report.project.apis.len(), 1);
+
+        // 3. Helpers: preview_template, templatize_payload, compute_schema_diff.
+        let rendered = runtime
+            .preview_template(
+                r#"{"greeting":"hello ${vars.user}","sum":"${1 + 2}"}"#,
+                json!({ "vars": { "user": "SimMock" } }),
+            )
+            .await
+            .expect("preview template");
+        assert_eq!(rendered, json!({ "greeting": "hello SimMock", "sum": 3 }));
+
+        let templated = runtime
+            .templatize_payload(&json!({ "email": "alice@example.com", "count": 7 }), None)
+            .expect("templatize");
+        assert!(templated["email"].as_str().unwrap_or("").contains("${"));
+
+        let diff = runtime
+            .compute_schema_diff(
+                &json!({ "id": "string", "total": "number" }),
+                &json!({ "id": "ord-1", "total": "not-a-number" }),
+                None,
+            )
+            .expect("schema diff");
+        assert!(!diff.clean);
+
+        // 4. Save project with both local and server environments, then test all exporters.
+        let mut base_project = snap.project;
+        base_project.environments.push(EnvironmentSpec {
+            slug: "team-staging".to_string(),
+            name: "Team Staging".to_string(),
+            scope: EnvironmentScope::Server,
+            is_default: false,
+            variables: vec![EnvVariableSpec {
+                key: "BASE_URL".to_string(),
+                default_value: Some("https://staging.example.com".to_string()),
+                is_secret: false,
+                description: String::new(),
+            }],
+        });
+        base_project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: "/orders".to_string(),
+            method: "GET".to_string(),
+            path: "/orders".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "List Orders".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"items":[]}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, base_project.clone())
+            .await
+            .expect("save base project");
+
+        let native_out = runtime
+            .export_project(&snap.record.id, ExportFormatKind::NativeJson, None)
+            .await
+            .expect("export native");
+        assert!(native_out.contains("simmock-project"));
+        let pm_out = runtime
+            .export_project(&snap.record.id, ExportFormatKind::PostmanCollection, None)
+            .await
+            .expect("export postman");
+        assert!(pm_out.contains("List Orders"));
+        let oa_json = runtime
+            .export_project(&snap.record.id, ExportFormatKind::OpenApiJson, None)
+            .await
+            .expect("export openapi json");
+        assert!(oa_json.contains("/orders"));
+        let oa_yaml = runtime
+            .export_project(&snap.record.id, ExportFormatKind::OpenApiYaml, None)
+            .await
+            .expect("export openapi yaml");
+        assert!(oa_yaml.contains("/orders"));
+        let curl_out = runtime
+            .export_project(
+                &snap.record.id,
+                ExportFormatKind::Curl,
+                Some("GET:/orders"),
+            )
+            .await
+            .expect("export curl");
+        assert!(curl_out.contains("curl"));
+
+        // 5. Three-way sync plan: record base hashes, diverge both local & remote -> Conflict + local env skipped!
+        let base_hashes = compute_project_entity_hashes(&base_project, false)
+            .expect("compute base hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &base_hashes)
+            .await
+            .expect("store base sync hashes");
+
+        let mut local_diverged = base_project.clone();
+        local_diverged.apis[0].description = "local edit".to_string();
+        runtime
+            .save_workspace_project(&snap.record.id, local_diverged)
+            .await
+            .expect("save local edit");
+
+        let mut remote_diverged = base_project.clone();
+        remote_diverged.apis[0].description = "remote edit".to_string();
+        remote_diverged
+            .environments
+            .retain(|e| e.scope == EnvironmentScope::Server);
+
+        let plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_diverged, false)
+            .await
+            .expect("compute sync plan");
+        assert_eq!(plan.conflict_count, 1);
+        assert_eq!(plan.skipped_local_envs, vec!["local-mock".to_string()]);
+        let api_diff = plan
+            .items
+            .iter()
+            .find(|item| item.entity_key == "api:http:GET:/orders")
+            .expect("api diff present");
+        assert_eq!(api_diff.status, SyncConflictStatus::Conflict);
+        assert_eq!(api_diff.action, SyncAction::ResolveConflict);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_example_version_restores_stub_and_hot_reloads_mock() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("rollback-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "rollback", "Rollback Studio", 0)
+            .await
+            .expect("create workspace");
+
+        let original_stub = default_stub("default", 200, r#"{"revision":"original"}"#);
+        let mut project = snap.project;
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/status".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Status".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![original_stub.clone()],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, project.clone())
+            .await
+            .expect("save original");
+
+        // Save snapshot of the original stub into RuntimeDb.
+        let saved_ver = runtime
+            .db()
+            .save_example_version(
+                &snap.record.id,
+                "GET:/status",
+                "default",
+                &original_stub,
+                "before edit",
+                0,
+            )
+            .await
+            .expect("save snapshot");
+
+        // Start mock and mutate stub to a new revision.
+        let status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let port = status.port;
+
+        project.apis[0].examples[0].response_body = r#"{"revision":"broken-edit"}"#.to_string();
+        runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save edited");
+
+        let mutated = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/status"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("hit edited mock");
+        assert_eq!(mutated.body_json, Some(json!({ "revision": "broken-edit" })));
+
+        // Rollback to saved version and verify mock hot-reloaded immediately!
+        let rolled_back = runtime
+            .rollback_example_version(&snap.record.id, saved_ver.id)
+            .await
+            .expect("rollback version");
+        assert_eq!(
+            rolled_back.project.apis[0].examples[0].response_body,
+            r#"{"revision":"original"}"#
+        );
+
+        let restored = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/status"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("hit restored mock");
+        assert_eq!(restored.body_json, Some(json!({ "revision": "original" })));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_cleanly_stops_all_mocks_and_watchers() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws1 = runtime
+            .create_workspace(&temp.path().join("ws1"), "ws1", "WS 1", 0)
+            .await
+            .expect("create ws1");
+        let ws2 = runtime
+            .create_workspace(&temp.path().join("ws2"), "ws2", "WS 2", 0)
+            .await
+            .expect("create ws2");
+
+        let s1 = runtime
+            .start_mock_server(&ws1.record.id, Some(0))
+            .await
+            .expect("start mock 1");
+        let s2 = runtime
+            .start_mock_server(&ws2.record.id, Some(0))
+            .await
+            .expect("start mock 2");
+        assert_eq!(runtime.list_mock_statuses().len(), 2);
+
+        runtime.shutdown_all().await;
+
+        assert!(runtime.list_mock_statuses().is_empty());
+        assert!(runtime.running_mock_port(&ws1.record.id).is_none());
+        assert!(runtime.running_mock_port(&ws2.record.id).is_none());
+
+        // Both previously bound ports must be released and re-bindable immediately.
+        let rebind1 = tokio::net::TcpListener::bind(("127.0.0.1", s1.port)).await;
+        let rebind2 = tokio::net::TcpListener::bind(("127.0.0.1", s2.port)).await;
+        assert!(rebind1.is_ok(), "port {} should be released", s1.port);
+        assert!(rebind2.is_ok(), "port {} should be released", s2.port);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_pull_and_push_validate_urls_use_keyring_token_and_scrub_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("remote-sync-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "remote-sync", "Remote Sync", 9200)
+            .await
+            .expect("create workspace");
+
+        runtime
+            .vault()
+            .set_secret("server-sync", "token", "smp_live_secret_token_xyz")
+            .expect("save sync token");
+
+        // Reject inline URL credentials and query/fragment.
+        let cred_err = runtime
+            .sync_pull_from_server(
+                &snap.record.id,
+                "http://user:pass@127.0.0.1:8080",
+                "proj-1",
+                "server-sync/token",
+            )
+            .await
+            .expect_err("inline creds must be rejected");
+        assert_eq!(cred_err.code, "protocol.secret_plaintext_forbidden");
+
+        let query_err = runtime
+            .sync_pull_from_server(
+                &snap.record.id,
+                "http://127.0.0.1:8080?token=abc",
+                "proj-1",
+                "server-sync/token",
+            )
+            .await
+            .expect_err("query params must be rejected");
+        assert_eq!(query_err.code, "desktop.invalid_input");
+
+        // Spin up a local stub SimMock Server for pull + push verification.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let server_addr = listener.local_addr().expect("addr");
+        let remote_project = snap.project.clone();
+        let remote_json = serde_json::to_string(&remote_project).expect("serialize remote");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65_536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                assert!(
+                    req_str.contains("authorization: Bearer smp_live_secret_token_xyz")
+                        || req_str.contains("Authorization: Bearer smp_live_secret_token_xyz"),
+                    "missing bearer auth header in request: {req_str}"
+                );
+                let resp_body = if req_str.starts_with("GET /api/projects/proj-1/sync/pull") {
+                    remote_json.clone()
+                } else if req_str.starts_with("POST /api/projects/proj-1/sync/push") {
+                    r#"{"ok":true,"synced":true}"#.to_string()
+                } else {
+                    r#"{"error":"unexpected"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let server_url = format!("http://{server_addr}");
+        let pulled = runtime
+            .sync_pull_from_server(&snap.record.id, &server_url, "proj-1", "server-sync/token")
+            .await
+            .expect("sync pull succeeds");
+        assert_eq!(pulled.project.code, "remote-sync");
+
+        let pushed = runtime
+            .sync_push_to_server(
+                &snap.record.id,
+                &server_url,
+                "proj-1",
+                "server-sync/token",
+                false,
+            )
+            .await
+            .expect("sync push succeeds");
+        assert!(pushed.pushed);
+        assert_eq!(
+            pushed.server_response,
+            Some(json!({ "ok": true, "synced": true }))
+        );
+
+        server_task.await.expect("stub server finished");
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn debug_http_scrubs_resolved_keyring_secrets_from_errors_and_failed_assertions() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("scrub-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "scrub-demo", "Scrub Demo", 0)
+            .await
+            .expect("create workspace");
+
+        let mut project = snap.project;
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "MY_SECRET".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: "Secret value".to_string(),
+        });
+        project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/echo".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Echo".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"value":"other"}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, project)
+            .await
+            .expect("save project");
+
+        let raw_secret = "TopSecret_Unpatternable_Val_778899";
+        runtime
+            .vault()
+            .set_secret("env/local-mock", "MY_SECRET", raw_secret)
+            .expect("set secret");
+
+        // 1. Failing URL error must scrub the exact secret value.
+        let err = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: "not-a-valid-url://${vars.MY_SECRET}".to_string(),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect_err("invalid url must fail");
+        let err_json = serde_json::to_string(&err).expect("serialize err");
+        assert!(
+            !err_json.contains(raw_secret),
+            "error leaked resolved secret: {err_json}"
+        );
+
+        // 2. Failed assertion comparing against `${vars.MY_SECRET}` must scrub expected & messages.
+        let status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let resp = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{}/echo", status.port),
+                assertions: vec![AssertionSpec {
+                    target: "jsonpath:$.value".to_string(),
+                    operator: MatchOperator::EqualTo,
+                    expected: Some(Value::String("${vars.MY_SECRET}".to_string())),
+                }],
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("http succeeds with failing assertion");
+        assert!(!resp.assertions_passed);
+        let assertions_json = serde_json::to_string(&resp.assertions).expect("serialize assertions");
+        assert!(
+            !assertions_json.contains(raw_secret),
+            "assertion outcome leaked resolved secret: {assertions_json}"
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    fn find_first_template_file(dir: &Path) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_first_template_file(&path) {
+                    return Some(found);
+                }
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(".template."))
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+}
