@@ -9,9 +9,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simmock_protocol::{
-    validate_load_report, validate_project_json_secrets, BankOperationType, DataSourceType,
-    EnvironmentScope, ExampleStub, LoadReportEnvelope, LoadReportSource, LoadReportSummary,
-    ProtocolKind, SimMockProjectEnvelope,
+    validate_load_report, BankOperationType, DataSourceType, EnvironmentScope, ExampleStub,
+    LoadReportEnvelope, LoadReportSource, LoadReportSummary, ProtocolKind, SimMockProjectEnvelope,
 };
 use simmock_runner::{MockMatchSource, MockTrafficEvent};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -449,6 +448,17 @@ impl RuntimeDb {
         self.pool.close().await;
     }
 
+    async fn begin_write_tx(
+        &self,
+        context_zh: &str,
+        context_en: &str,
+    ) -> Result<sqlx::Transaction<'_, Sqlite>, DesktopHostError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| db_error(context_zh, context_en, err))
+    }
+
     // -------------------------------------------------------------------------
     // Workspaces
     // -------------------------------------------------------------------------
@@ -474,13 +484,9 @@ impl RuntimeDb {
         let updated_at = normalize_timestamp_or_now(&record.updated_at);
         let port_override_i64 = record.local_port_override.map(i64::from);
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
-                "开启工作区事务失败",
-                "Failed to begin workspace transaction",
-                err,
-            )
-        })?;
+        let mut tx = self
+            .begin_write_tx("开启工作区事务失败", "Failed to begin workspace transaction")
+            .await?;
 
         let existing_by_id: Option<String> =
             sqlx::query_scalar("SELECT id FROM workspaces WHERE id = ?")
@@ -878,13 +884,9 @@ impl RuntimeDb {
         workspace_id: &str,
         project: &SimMockProjectEnvelope,
     ) -> Result<usize, DesktopHostError> {
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
-                "开启搜索索引事务失败",
-                "Failed to begin search index transaction",
-                err,
-            )
-        })?;
+        let mut tx = self
+            .begin_write_tx("开启搜索索引事务失败", "Failed to begin search index transaction")
+            .await?;
 
         ensure_workspace_exists_tx(&mut tx, workspace_id).await?;
 
@@ -1052,13 +1054,9 @@ impl RuntimeDb {
         let timestamp_utc = normalize_timestamp_or_now(&event.timestamp_utc);
         let latency_ms = sanitize_finite(event.latency_ms).max(0.0);
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
-                "开启流量日志事务失败",
-                "Failed to begin request log transaction",
-                err,
-            )
-        })?;
+        let mut tx = self
+            .begin_write_tx("开启流量日志事务失败", "Failed to begin request log transaction")
+            .await?;
 
         sqlx::query(
             "INSERT INTO request_logs (
@@ -1124,7 +1122,7 @@ impl RuntimeDb {
             return Ok(Vec::new());
         }
         let capped_limit = i64::try_from(limit.min(MAX_QUERY_LIMIT)).unwrap_or(10_000);
-        let offset = i64::try_from(filter.offset.unwrap_or(0)).unwrap_or(0);
+        let offset = i64::try_from(filter.offset.unwrap_or(0)).unwrap_or(i64::MAX);
 
         let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
             "SELECT id, workspace_id, port, protocol, method, path, status_code, latency_ms,
@@ -1207,13 +1205,12 @@ impl RuntimeDb {
         max_rows: usize,
         retention_days: i64,
     ) -> Result<u64, DesktopHostError> {
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
+        let mut tx = self
+            .begin_write_tx(
                 "开启日志裁剪事务失败",
                 "Failed to begin request log prune transaction",
-                err,
             )
-        })?;
+            .await?;
 
         let deleted = prune_request_logs_tx(&mut tx, workspace_id, max_rows, retention_days).await?;
 
@@ -1253,18 +1250,10 @@ impl RuntimeDb {
         };
         let cap_i64 = i64::try_from(effective_cap).unwrap_or(i64::MAX);
 
-        let stub_value = serde_json::to_value(stub).map_err(|err| {
+        let snapshot_json = serde_json::to_string(stub).map_err(|err| {
             DesktopHostError::internal(
                 format!("序列化 Stub 快照失败：{err}"),
                 format!("Failed to serialize example stub snapshot: {err}"),
-            )
-        })?;
-        validate_project_json_secrets(&stub_value).map_err(DesktopHostError::from)?;
-
-        let snapshot_json = serde_json::to_string(&stub_value).map_err(|err| {
-            DesktopHostError::internal(
-                format!("编码 Stub 快照 JSON 失败：{err}"),
-                format!("Failed to encode example stub snapshot JSON: {err}"),
             )
         })?;
         if contains_smp_token(&snapshot_json) {
@@ -1274,17 +1263,23 @@ impl RuntimeDb {
                 "Refused to save stub snapshot containing a plaintext `smp_` token",
             ));
         }
+        if contains_inline_uri_credentials(&snapshot_json) {
+            return Err(DesktopHostError::new(
+                "protocol.secret_plaintext_forbidden",
+                "Stub 快照包含内联明文 URI 凭据（user:pass@），已拒绝落盘",
+                "Refused to save stub snapshot containing inline URI credentials (user:pass@)",
+            ));
+        }
 
         let scrubbed_note = scrub_sensitive_text(note.trim());
         let created_at = now_utc_rfc3339();
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
+        let mut tx = self
+            .begin_write_tx(
                 "开启 Stub 快照事务失败",
                 "Failed to begin example snapshot transaction",
-                err,
             )
-        })?;
+            .await?;
 
         let insert_res = sqlx::query(
             "INSERT INTO example_versions (
@@ -1470,7 +1465,18 @@ impl RuntimeDb {
         let workspace_id = require_non_empty(workspace_id, "工作区 ID", "workspace_id")?;
         let report_id = require_non_empty(&report.report_id, "压测报告 ID", "report_id")?;
 
-        let report_json = serde_json::to_string(report).map_err(|err| {
+        let mut sanitized_report = report.clone();
+        let mut scrubbed_breakdown = BTreeMap::new();
+        for (raw_key, &count) in &report.summary.error_breakdown {
+            let clean_key = scrub_sensitive_text(raw_key);
+            scrubbed_breakdown
+                .entry(clean_key)
+                .and_modify(|existing: &mut u64| *existing = existing.saturating_add(count))
+                .or_insert(count);
+        }
+        sanitized_report.summary.error_breakdown = scrubbed_breakdown;
+
+        let report_json = serde_json::to_string(&sanitized_report).map_err(|err| {
             DesktopHostError::internal(
                 format!("序列化压测报告失败：{err}"),
                 format!("Failed to serialize load report: {err}"),
@@ -1483,23 +1489,26 @@ impl RuntimeDb {
                 "Refused to persist load report containing a plaintext `smp_` token",
             ));
         }
+        if contains_inline_uri_credentials(&report_json) {
+            return Err(DesktopHostError::new(
+                "protocol.secret_plaintext_forbidden",
+                "压测报告包含内联明文 URI 凭据（user:pass@），已拒绝落盘",
+                "Refused to persist load report containing inline URI credentials (user:pass@)",
+            ));
+        }
 
-        let source = load_report_source_str(report.source).to_string();
-        let sla_passed_i64 = i64::from(report.sla_passed);
-        let avg_rps = sanitize_finite(report.summary.avg_rps);
-        let peak_rps = sanitize_finite(report.summary.peak_rps);
-        let p99_ms = sanitize_finite(report.summary.latency_ms.p99);
-        let error_rate = compute_error_rate(&report.summary);
-        let started_at = normalize_timestamp_or_now(&report.started_at);
-        let ended_at = normalize_timestamp_or_now(&report.ended_at);
+        let source = load_report_source_str(sanitized_report.source).to_string();
+        let sla_passed_i64 = i64::from(sanitized_report.sla_passed);
+        let avg_rps = sanitize_finite(sanitized_report.summary.avg_rps);
+        let peak_rps = sanitize_finite(sanitized_report.summary.peak_rps);
+        let p99_ms = sanitize_finite(sanitized_report.summary.latency_ms.p99);
+        let error_rate = compute_error_rate(&sanitized_report.summary);
+        let started_at = normalize_timestamp_or_now(&sanitized_report.started_at);
+        let ended_at = normalize_timestamp_or_now(&sanitized_report.ended_at);
 
-        let mut tx = self.pool.begin().await.map_err(|err| {
-            db_error(
-                "开启压测报告事务失败",
-                "Failed to begin load report transaction",
-                err,
-            )
-        })?;
+        let mut tx = self
+            .begin_write_tx("开启压测报告事务失败", "Failed to begin load report transaction")
+            .await?;
 
         let existing_owner: Option<String> =
             sqlx::query_scalar("SELECT workspace_id FROM load_reports WHERE report_id = ?")
@@ -1848,23 +1857,26 @@ async fn prune_request_logs_tx(
     let mut deleted: u64 = 0;
 
     if retention_days > 0 {
-        let cutoff = (Utc::now() - chrono::Duration::days(retention_days))
-            .to_rfc3339_opts(SecondsFormat::Micros, true);
-        let age_res = sqlx::query(
-            "DELETE FROM request_logs WHERE workspace_id = ? AND timestamp_utc < ?",
-        )
-        .bind(workspace_id)
-        .bind(&cutoff)
-        .execute(&mut **tx)
-        .await
-        .map_err(|err| {
-            db_error(
-                "按保留天数裁剪流量日志失败",
-                "Failed to prune expired request logs by retention days",
-                err,
+        if let Some(cutoff_dt) = chrono::Duration::try_days(retention_days)
+            .and_then(|d| Utc::now().checked_sub_signed(d))
+        {
+            let cutoff = cutoff_dt.to_rfc3339_opts(SecondsFormat::Micros, true);
+            let age_res = sqlx::query(
+                "DELETE FROM request_logs WHERE workspace_id = ? AND timestamp_utc < ?",
             )
-        })?;
-        deleted = deleted.saturating_add(age_res.rows_affected());
+            .bind(workspace_id)
+            .bind(&cutoff)
+            .execute(&mut **tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "按保留天数裁剪流量日志失败",
+                    "Failed to prune expired request logs by retention days",
+                    err,
+                )
+            })?;
+            deleted = deleted.saturating_add(age_res.rows_affected());
+        }
     }
 
     let count_res = if max_rows == 0 {
@@ -2249,6 +2261,12 @@ fn validate_remote_server_url(raw: Option<&str>) -> Result<Option<String>, Deskt
             "remote_server_url must not embed inline credentials; store tokens in the keyring",
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(DesktopHostError::invalid_input(
+            "远端服务端基础地址禁止包含查询参数或锚点片段",
+            "remote_server_url must not include query parameters or fragments",
+        ));
+    }
     if contains_smp_token(&trimmed) {
         return Err(DesktopHostError::new(
             "protocol.secret_leak_detected",
@@ -2257,6 +2275,35 @@ fn validate_remote_server_url(raw: Option<&str>) -> Result<Option<String>, Deskt
         ));
     }
     Ok(Some(trimmed))
+}
+
+fn contains_inline_uri_credentials(input: &str) -> bool {
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find("://") {
+        let scheme_end = cursor + rel + 3;
+        let rest = &input[scheme_end..];
+        let auth_limit = rest
+            .find([
+                '/', '?', '#', ' ', '\t', '\n', '\r', '"', '\'', '\\', ',', ';', ')', ']', '}',
+            ])
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_limit];
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if !host.is_empty() {
+                if let Some((_, password)) = userinfo.split_once(':') {
+                    if !password.is_empty()
+                        && password != "[REDACTED]"
+                        && !password.contains("{{")
+                        && !password.contains("${")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        cursor = scheme_end;
+    }
+    false
 }
 
 fn contains_smp_token(input: &str) -> bool {
@@ -2286,12 +2333,11 @@ fn normalize_timestamp_or_now(raw: &str) -> String {
     if trimmed.is_empty() {
         return now_utc_rfc3339();
     }
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        parsed
+    match DateTime::parse_from_rfc3339(trimmed) {
+        Ok(parsed) => parsed
             .with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Micros, true)
-    } else {
-        trimmed.to_string()
+            .to_rfc3339_opts(SecondsFormat::Micros, true),
+        Err(_) => now_utc_rfc3339(),
     }
 }
 
@@ -3357,5 +3403,205 @@ mod tests {
             .await
             .expect_err("deleted report must not be found");
         assert_eq!(missing.code, "desktop.not_found");
+    }
+
+    #[tokio::test]
+    async fn review_hardening_covers_truncated_previews_uri_creds_remote_url_retention_and_timestamps(
+    ) {
+        let tmp = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        db.upsert_workspace(&sample_workspace("ws-hard", "/tmp/simmock/hard"))
+            .await
+            .expect("upsert workspace");
+
+        // 1. Remote URL must reject query params and fragments.
+        let query_err = db
+            .update_remote_binding(
+                "ws-hard",
+                Some("https://team.simmock.local?token=abc"),
+                None,
+            )
+            .await
+            .expect_err("query params in remote_server_url must be rejected");
+        assert_eq!(query_err.code, "desktop.invalid_input");
+
+        let frag_err = db
+            .update_remote_binding("ws-hard", Some("https://team.simmock.local#frag"), None)
+            .await
+            .expect_err("fragment in remote_server_url must be rejected");
+        assert_eq!(frag_err.code, "desktop.invalid_input");
+
+        // 2. Truncated quoted secrets in traffic previews + malformed timestamps canonicalized.
+        let mut trunc_evt = sample_traffic_event("evt-trunc-1", "/api/login", "2026-12-06 10:00:00");
+        trunc_evt.request_preview = r#"{"password": "secret_trun"#.to_string();
+        trunc_evt.response_preview = r#"{"api_key": "sk_trun"#.to_string();
+        db.insert_request_log("ws-hard", &trunc_evt, 100, 14)
+            .await
+            .expect("insert truncated preview event");
+
+        let mut bad_ts_evt = sample_traffic_event("evt-trunc-2", "/api/check", "zzz-not-a-time");
+        bad_ts_evt.request_preview = "ok".to_string();
+        db.insert_request_log("ws-hard", &bad_ts_evt, 100, 14)
+            .await
+            .expect("insert malformed timestamp event");
+
+        let logs = db
+            .query_request_logs("ws-hard", &RequestLogFilter::default())
+            .await
+            .expect("query hardened logs");
+        assert_eq!(logs.len(), 2);
+        for row in &logs {
+            assert!(
+                DateTime::parse_from_rfc3339(&row.timestamp_utc).is_ok(),
+                "stored timestamp `{}` must be valid RFC-3339",
+                row.timestamp_utc
+            );
+            assert!(
+                row.timestamp_utc.ends_with('Z'),
+                "stored timestamp `{}` must be canonical UTC",
+                row.timestamp_utc
+            );
+        }
+        let trunc_row = logs
+            .iter()
+            .find(|r| r.id == "evt-trunc-1")
+            .expect("find truncated row");
+        assert_eq!(trunc_row.request_preview, r#"{"password": "[REDACTED]"#);
+        assert_eq!(trunc_row.response_preview, r#"{"api_key": "[REDACTED]"#);
+
+        // 3. Overflow-safe retention_days (i64::MAX must not panic and keeps recent rows).
+        let pruned = db
+            .prune_request_logs("ws-hard", 100, i64::MAX)
+            .await
+            .expect("prune with i64::MAX retention_days must not panic");
+        assert_eq!(pruned, 0);
+
+        // Saturating huge offset must return empty slice cleanly instead of wrapping to 0.
+        let far_page = db
+            .query_request_logs(
+                "ws-hard",
+                &RequestLogFilter {
+                    limit: Some(10),
+                    offset: Some(usize::MAX),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("huge offset must saturate safely");
+        assert!(far_page.is_empty());
+
+        // 4. Stub snapshots reject inline URI credentials while allowing templates.
+        let cred_stub = sample_stub(
+            "default",
+            200,
+            r#"{"dsn":"postgres://admin:PlainPass99@127.0.0.1:5432/orders"}"#,
+        );
+        let uri_err = db
+            .save_example_version(
+                "ws-hard",
+                "POST:/api/orders",
+                "default",
+                &cred_stub,
+                "bad uri",
+                DEFAULT_MAX_EXAMPLE_VERSIONS,
+            )
+            .await
+            .expect_err("stub with inline URI credentials must be rejected");
+        assert_eq!(uri_err.code, "protocol.secret_plaintext_forbidden");
+
+        let template_stub = sample_stub(
+            "default",
+            200,
+            r#"{"dsn":"postgres://{{ env.DB_USER }}:{{ env.DB_PASS }}@127.0.0.1:5432/orders"}"#,
+        );
+        db.save_example_version(
+            "ws-hard",
+            "POST:/api/orders",
+            "default",
+            &template_stub,
+            "template ok",
+            DEFAULT_MAX_EXAMPLE_VERSIONS,
+        )
+        .await
+        .expect("template URI placeholders must be allowed");
+
+        // 5. Load report scrubs & merges error_breakdown keys and rejects leaked creds elsewhere.
+        let mut scrubbed_report = sample_load_report(SampleLoadReportSpec {
+            report_id: "rep-scrub",
+            plan_id: "plan-steady",
+            started_at: "2026-12-06T10:00:00Z",
+            total: 100,
+            failed: 5,
+            avg_rps: 50.0,
+            peak_rps: 60.0,
+            p50: 5.0,
+            p90: 8.0,
+            p95: 10.0,
+            p99: 15.0,
+            p999: 20.0,
+            sla_passed: true,
+        });
+        scrubbed_report.summary.error_breakdown = BTreeMap::from([
+            (
+                "connect postgres://admin:PassA@127.0.0.1:5432/db failed".to_string(),
+                2,
+            ),
+            (
+                "connect postgres://admin:PassB@127.0.0.1:5432/db failed".to_string(),
+                3,
+            ),
+            ("auth failed token=smp_live_secret999".to_string(), 1),
+        ]);
+        db.save_load_report("ws-hard", &scrubbed_report)
+            .await
+            .expect("load report with scrubbable error_breakdown must succeed");
+
+        let loaded = db
+            .get_load_report("ws-hard", "rep-scrub")
+            .await
+            .expect("reload scrubbed load report");
+        assert_eq!(
+            loaded
+                .summary
+                .error_breakdown
+                .get("connect postgres://admin:[REDACTED]@127.0.0.1:5432/db failed"),
+            Some(&5)
+        );
+        assert_eq!(
+            loaded
+                .summary
+                .error_breakdown
+                .get("auth failed token=smp_[REDACTED]"),
+            Some(&1)
+        );
+        let loaded_json = serde_json::to_string(&loaded).expect("serialize reloaded report");
+        for secret in ["PassA", "PassB", "smp_live_secret999"] {
+            assert!(!loaded_json.contains(secret), "report leaked `{secret}`");
+        }
+
+        let mut leaky_uri_report = sample_load_report(SampleLoadReportSpec {
+            report_id: "rep-leak-uri",
+            plan_id: "postgres://admin:LeakPass@127.0.0.1:5432/db",
+            started_at: "2026-12-06T10:00:00Z",
+            total: 10,
+            failed: 0,
+            avg_rps: 10.0,
+            peak_rps: 10.0,
+            p50: 1.0,
+            p90: 2.0,
+            p95: 3.0,
+            p99: 4.0,
+            p999: 5.0,
+            sla_passed: true,
+        });
+        leaky_uri_report.scenario_id = "sc-1".to_string();
+        let leak_uri_err = db
+            .save_load_report("ws-hard", &leaky_uri_report)
+            .await
+            .expect_err("load report with inline URI credentials must be rejected");
+        assert_eq!(leak_uri_err.code, "protocol.secret_plaintext_forbidden");
     }
 }

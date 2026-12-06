@@ -387,14 +387,22 @@ fn scrub_sensitive_kv(input: &str) -> String {
                                 }
                                 content_end += 1;
                             }
-                            if content_end < bytes.len() && content_end > content_start {
+                            if content_end > content_start
+                                && &input[content_start..content_end] != "[REDACTED]"
+                            {
                                 out.push_str(&input[i..=val_start]);
                                 out.push_str("[REDACTED]");
-                                out.push(q as char);
-                                i = content_end + 1;
+                                if content_end < bytes.len() {
+                                    out.push(q as char);
+                                    i = content_end + 1;
+                                } else {
+                                    i = bytes.len();
+                                }
                                 continue;
                             }
-                        } else if !input[val_start..].starts_with("[REDACTED]") {
+                        } else if !input[val_start..].starts_with("[REDACTED]")
+                            && !input[val_start..].starts_with("smp_[REDACTED]")
+                        {
                             let mut val_end = val_start;
                             while val_end < bytes.len()
                                 && !matches!(
@@ -554,6 +562,25 @@ mod tests {
             );
         }
         assert_eq!(scrubbed_auth, "Bearer\t[REDACTED], Basic\t[REDACTED]; ok");
+    }
+
+    #[test]
+    fn scrubs_truncated_quoted_secrets_at_eof() {
+        let trunc_pwd = r#"{"password": "secret_trun"#;
+        let scrubbed_pwd = scrub_sensitive_text(trunc_pwd);
+        assert_eq!(scrubbed_pwd, r#"{"password": "[REDACTED]"#);
+        assert!(!scrubbed_pwd.contains("secret_trun"));
+        assert_eq!(scrub_sensitive_text(&scrubbed_pwd), scrubbed_pwd);
+
+        let trunc_key = r#"{"api_key": "sk_trun"#;
+        let scrubbed_key = scrub_sensitive_text(trunc_key);
+        assert_eq!(scrubbed_key, r#"{"api_key": "[REDACTED]"#);
+        assert!(!scrubbed_key.contains("sk_trun"));
+
+        let trunc_single = "{'secret': 'top_secret_val";
+        let scrubbed_single = scrub_sensitive_text(trunc_single);
+        assert_eq!(scrubbed_single, "{'secret': '[REDACTED]");
+        assert!(!scrubbed_single.contains("top_secret_val"));
     }
 
     #[test]
