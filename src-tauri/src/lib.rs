@@ -4,6 +4,8 @@ pub mod commands;
 pub mod error;
 pub mod keyring;
 pub mod tray;
+pub mod watcher;
+pub mod workspace_store;
 
 use error::DesktopHostError;
 use keyring::KeyringVault;
