@@ -42,6 +42,8 @@ pub struct HostShutdownGuard {
 
 struct HostShutdownGuardInner {
     started: AtomicBool,
+    finished: AtomicBool,
+    exit_requested: AtomicBool,
     completed: OnceCell<()>,
     events_shutdown_tx: watch::Sender<bool>,
     forwarder_tasks: StdMutex<Vec<JoinHandle<()>>>,
@@ -60,6 +62,8 @@ impl HostShutdownGuard {
         Self {
             inner: Arc::new(HostShutdownGuardInner {
                 started: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                exit_requested: AtomicBool::new(false),
                 completed: OnceCell::new(),
                 events_shutdown_tx,
                 forwarder_tasks: StdMutex::new(Vec::new()),
@@ -85,7 +89,13 @@ impl HostShutdownGuard {
 
     #[must_use]
     pub fn is_shutdown_completed(&self) -> bool {
-        self.inner.completed.initialized()
+        self.inner.finished.load(Ordering::SeqCst)
+    }
+
+    /// Atomically claims the one-shot async exit trigger so overlapping close/quit/exit events
+    /// only spawn a single background shutdown-and-exit task.
+    pub fn claim_exit_dispatch(&self) -> bool {
+        !self.inner.exit_requested.swap(true, Ordering::SeqCst)
     }
 
     /// Executes shutdown cleanup exactly once; concurrent callers wait until teardown finishes.
@@ -117,6 +127,7 @@ impl HostShutdownGuard {
                 }
 
                 cleanup().await;
+                self.inner.finished.store(true, Ordering::SeqCst);
             })
             .await;
     }
@@ -124,6 +135,9 @@ impl HostShutdownGuard {
 
 /// Idempotently shuts down all background host event forwarders, active `simmock-cli` load
 /// workers, local multi-protocol mock servers, and the SQLite WAL runtime database.
+///
+/// This function deliberately performs zero main-thread UI/tray calls so it can never deadlock
+/// with the Tauri event loop regardless of which thread initiates shutdown.
 pub async fn shutdown_all_services(app: &AppHandle) {
     let cleanup = || async {
         if let Some(load_worker) = app.try_state::<LoadWorkerManager>() {
@@ -133,7 +147,9 @@ pub async fn shutdown_all_services(app: &AppHandle) {
             runtime.shutdown_all().await;
         }
         if let Some(tray) = app.try_state::<TrayState>() {
-            tray.sync_from_mock_statuses(Some(app), &[]);
+            // Pass `None` to update in-memory state only without calling `TrayIcon::set_tooltip`
+            // (which dispatches synchronously to the main thread in Tauri).
+            tray.sync_from_mock_statuses(None, &[]);
         }
     };
 
@@ -142,6 +158,25 @@ pub async fn shutdown_all_services(app: &AppHandle) {
     } else {
         cleanup().await;
     }
+}
+
+/// Schedules asynchronous graceful host shutdown and then exits the Tauri application without
+/// ever blocking the main UI thread.
+pub fn request_graceful_exit(app: AppHandle) {
+    if let Some(guard) = app.try_state::<HostShutdownGuard>() {
+        if guard.is_shutdown_completed() {
+            app.exit(0);
+            return;
+        }
+        if !guard.claim_exit_dispatch() {
+            return;
+        }
+    }
+
+    tauri::async_runtime::spawn(async move {
+        shutdown_all_services(&app).await;
+        app.exit(0);
+    });
 }
 
 fn spawn_host_event_forwarders(
@@ -155,10 +190,12 @@ fn spawn_host_event_forwarders(
     let app_traffic = app.clone();
     let runtime_traffic = runtime.clone();
     let tray_traffic = tray.clone();
+    let guard_traffic = shutdown_guard.clone();
 
     let traffic_task = tauri::async_runtime::handle().inner().spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 changed = traffic_shutdown_rx.changed() => {
                     if changed.is_err() || *traffic_shutdown_rx.borrow() {
                         break;
@@ -168,14 +205,16 @@ fn spawn_host_event_forwarders(
                     match recv {
                         Ok(notif) => {
                             let _ = app_traffic.emit(EVENT_MOCK_TRAFFIC, &notif);
+                            let app_for_tray = (!guard_traffic.is_shutdown_started()).then_some(&app_traffic);
                             tray_traffic.sync_from_mock_statuses(
-                                Some(&app_traffic),
+                                app_for_tray,
                                 &runtime_traffic.list_mock_statuses(),
                             );
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let app_for_tray = (!guard_traffic.is_shutdown_started()).then_some(&app_traffic);
                             tray_traffic.sync_from_mock_statuses(
-                                Some(&app_traffic),
+                                app_for_tray,
                                 &runtime_traffic.list_mock_statuses(),
                             );
                         }
@@ -192,10 +231,12 @@ fn spawn_host_event_forwarders(
     let app_reload = app;
     let runtime_reload = runtime;
     let tray_reload = tray;
+    let guard_reload = shutdown_guard.clone();
 
     let reload_task = tauri::async_runtime::handle().inner().spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 changed = reload_shutdown_rx.changed() => {
                     if changed.is_err() || *reload_shutdown_rx.borrow() {
                         break;
@@ -207,8 +248,9 @@ fn spawn_host_event_forwarders(
                             let mock_reloaded = notif.mock_reloaded;
                             let _ = app_reload.emit(EVENT_WORKSPACE_CHANGED, &notif);
                             if mock_reloaded {
+                                let app_for_tray = (!guard_reload.is_shutdown_started()).then_some(&app_reload);
                                 tray_reload.sync_from_mock_statuses(
-                                    Some(&app_reload),
+                                    app_for_tray,
                                     &runtime_reload.list_mock_statuses(),
                                 );
                             }
@@ -248,11 +290,7 @@ pub fn run() {
                     let _ = window.hide();
                 } else {
                     api.prevent_close();
-                    let handle = window.app_handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        shutdown_all_services(&handle).await;
-                        handle.exit(0);
-                    });
+                    request_graceful_exit(window.app_handle().clone());
                 }
             }
         })
@@ -359,10 +397,29 @@ pub fn run() {
         .build(tauri::generate_context!())
     {
         Ok(app) => {
-            app.run(|app_handle, event| {
-                if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-                    tauri::async_runtime::block_on(shutdown_all_services(app_handle));
+            app.run(|app_handle, event| match event {
+                RunEvent::ExitRequested { api, .. } => {
+                    let completed = app_handle
+                        .try_state::<HostShutdownGuard>()
+                        .map(|guard| guard.is_shutdown_completed())
+                        .unwrap_or(true);
+                    if !completed {
+                        api.prevent_exit();
+                        request_graceful_exit(app_handle.clone());
+                    }
                 }
+                RunEvent::Exit => {
+                    let completed = app_handle
+                        .try_state::<HostShutdownGuard>()
+                        .map(|guard| guard.is_shutdown_completed())
+                        .unwrap_or(true);
+                    if !completed {
+                        // Non-UI emergency fallback only; `shutdown_all_services` never dispatches
+                        // to the main UI thread.
+                        tauri::async_runtime::block_on(shutdown_all_services(app_handle));
+                    }
+                }
+                _ => {}
             });
         }
         Err(err) => {
@@ -377,8 +434,13 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
-    async fn host_shutdown_guard_runs_cleanup_exactly_once_and_stops_forwarders() {
+    async fn host_shutdown_guard_runs_cleanup_exactly_once_and_tracks_completion_state() {
         let guard = HostShutdownGuard::new();
+        assert!(!guard.is_shutdown_started());
+        assert!(!guard.is_shutdown_completed());
+        assert!(guard.claim_exit_dispatch());
+        assert!(!guard.claim_exit_dispatch());
+
         let mut rx = guard.subscribe_events_shutdown();
         let forwarder_exited = Arc::new(AtomicBool::new(false));
         let exited_flag = Arc::clone(&forwarder_exited);
@@ -390,13 +452,19 @@ mod tests {
         guard.register_forwarder_task(task);
 
         let cleanup_calls = Arc::new(AtomicUsize::new(0));
+        let observed_mid_shutdown = Arc::new(AtomicBool::new(false));
         let c1 = Arc::clone(&cleanup_calls);
         let c2 = Arc::clone(&cleanup_calls);
+        let mid_flag = Arc::clone(&observed_mid_shutdown);
 
         let g1 = guard.clone();
+        let g1_check = guard.clone();
         let g2 = guard.clone();
         tokio::join!(
             g1.run_once(|| async move {
+                // During cleanup, shutdown is started but must not yet be marked completed.
+                let mid_ok = g1_check.is_shutdown_started() && !g1_check.is_shutdown_completed();
+                mid_flag.store(mid_ok, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 c1.fetch_add(1, Ordering::SeqCst);
             }),
@@ -405,6 +473,7 @@ mod tests {
             }),
         );
 
+        assert!(observed_mid_shutdown.load(Ordering::SeqCst));
         assert!(guard.is_shutdown_started());
         assert!(guard.is_shutdown_completed());
         assert!(forwarder_exited.load(Ordering::SeqCst));

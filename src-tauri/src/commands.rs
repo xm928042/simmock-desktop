@@ -174,6 +174,27 @@ pub fn parse_export_format(format: &str) -> Result<ExportFormatKind, DesktopHost
     }
 }
 
+/// Resolves an optional workspace identifier preferring a non-empty trimmed `top_level` value,
+/// falling back to a non-empty trimmed `nested` value so whitespace-only strings never mask a
+/// valid nested workspace identifier.
+#[must_use]
+pub fn resolve_optional_workspace_id(
+    top_level: Option<String>,
+    nested: Option<String>,
+) -> Option<String> {
+    let normalize = |opt: Option<String>| {
+        opt.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    };
+    normalize(top_level).or_else(|| normalize(nested))
+}
+
 fn require_non_empty_arg<'a>(
     value: &'a str,
     zh_name: &str,
@@ -536,26 +557,11 @@ pub async fn debug_execute_sse(
     req: DebugSseRequest,
     on_event: Channel<SseReceivedEvent>,
 ) -> Result<SseStreamResult, DesktopHostError> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<SseReceivedEvent>(STREAM_EVENT_CHANNEL_CAPACITY);
-    let forwarder = tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            if on_event.send(event).is_err() {
-                break;
-            }
-        }
-    });
-
-    let result = {
-        let tx_cb = tx;
-        runtime
-            .execute_sse(req, move |event| {
-                let _ = tx_cb.try_send(event);
-            })
-            .await
-    };
-
-    let _ = forwarder.await;
-    result
+    runtime
+        .execute_sse(req, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -564,26 +570,11 @@ pub async fn debug_execute_ws(
     req: DebugWsRequest,
     on_event: Channel<WsFrameMessage>,
 ) -> Result<WsSessionResult, DesktopHostError> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<WsFrameMessage>(STREAM_EVENT_CHANNEL_CAPACITY);
-    let forwarder = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if on_event.send(frame).is_err() {
-                break;
-            }
-        }
-    });
-
-    let result = {
-        let tx_cb = tx;
-        runtime
-            .execute_ws(req, move |frame| {
-                let _ = tx_cb.try_send(frame);
-            })
-            .await
-    };
-
-    let _ = forwarder.await;
-    result
+    runtime
+        .execute_ws(req, move |frame| {
+            let _ = on_event.send(frame);
+        })
+        .await
 }
 
 #[tauri::command]
@@ -592,10 +583,7 @@ pub async fn debug_execute_grpc(
     workspace_id: Option<String>,
     req: DebugGrpcCommandRequest,
 ) -> Result<GrpcClientResponse, DesktopHostError> {
-    let effective_ws = workspace_id
-        .or(req.workspace_id)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let effective_ws = resolve_optional_workspace_id(workspace_id, req.workspace_id);
     runtime
         .execute_grpc(effective_ws.as_deref(), req.request)
         .await
@@ -985,7 +973,7 @@ pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo,
 }
 
 #[tauri::command]
-pub fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopHostError> {
+pub async fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopHostError> {
     let (r, g, b) = theme_background_rgb(&theme);
     if let Some(win) = app.get_webview_window("main") {
         win.set_background_color(Some(Color(r, g, b, 255)))
@@ -1000,7 +988,7 @@ pub fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopH
 }
 
 #[tauri::command]
-pub fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
+pub async fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
     let data_dir = app.path().app_data_dir().map_err(|e| {
         DesktopHostError::io(
             "无法解析应用私有数据目录",
@@ -1088,7 +1076,7 @@ pub async fn save_file(
 }
 
 #[tauri::command]
-pub fn update_tray_services(
+pub async fn update_tray_services(
     app: AppHandle,
     tray: State<'_, TrayState>,
     services: Vec<TrayServiceSummary>,
@@ -1170,5 +1158,31 @@ mod tests {
         assert_eq!(grpc_cmd.workspace_id.as_deref(), Some("ws-grpc"));
         assert_eq!(grpc_cmd.request.service, "demo.Greeter");
         assert_eq!(grpc_cmd.request.method_name, "SayHello");
+    }
+
+    #[test]
+    fn resolve_optional_workspace_id_falls_back_when_top_level_is_blank() {
+        assert_eq!(
+            resolve_optional_workspace_id(
+                Some("   \t ".to_string()),
+                Some(" ws-nested ".to_string()),
+            ),
+            Some("ws-nested".to_string())
+        );
+        assert_eq!(
+            resolve_optional_workspace_id(
+                Some(" ws-top ".to_string()),
+                Some("ws-nested".to_string()),
+            ),
+            Some("ws-top".to_string())
+        );
+        assert_eq!(
+            resolve_optional_workspace_id(Some("  ".to_string()), Some("".to_string())),
+            None
+        );
+        assert_eq!(
+            resolve_optional_workspace_id(None, Some("ws-only".to_string())),
+            Some("ws-only".to_string())
+        );
     }
 }

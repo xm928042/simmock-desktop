@@ -158,11 +158,7 @@ impl TrayState {
                         let _ = win.set_focus();
                     }
                 } else if event.id().as_ref() == "quit_app" {
-                    let handle = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::shutdown_all_services(&handle).await;
-                        handle.exit(0);
-                    });
+                    crate::request_graceful_exit(app_handle.clone());
                 }
             });
 
