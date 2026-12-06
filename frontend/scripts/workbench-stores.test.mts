@@ -1058,3 +1058,64 @@ test('regression [P2-4] & [P3]: mergeImportedProject merges bank, preserves loca
   assert.equal(tabs.tabs.find((t) => t.id === tabWs1.id)?.title, 'WS1 Renamed')
   assert.equal(tabs.tabs.find((t) => t.id === tabWs2.id)?.title, 'Shared')
 })
+
+test('regression [Task3 P1-1]: startMock keeps portConflict intact during in-flight retry and clears only after settlement', async () => {
+  setActivePinia(createPinia())
+  const demoTransport = createBrowserDemoTransport()
+  let gateMockStart = false
+  let triggerResolve: (() => void) | null = null
+  let failWithPermissionError = false
+
+  const transport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.mockStart && gateMockStart) {
+        await new Promise<void>((resolve) => {
+          triggerResolve = resolve
+        })
+        if (failWithPermissionError) {
+          throw {
+            code: 'desktop.permission_denied',
+            message_zh: '无权限绑定该端口',
+            message_en: 'Permission denied binding port',
+          }
+        }
+      }
+      return demoTransport.invoke<T>(cmd, args)
+    },
+    createChannel: demoTransport.createChannel,
+    listen: demoTransport.listen,
+  }
+
+  const store = useWorkspaceStore()
+  store.setClient(new HostClient(transport))
+  const list = await store.refreshWorkspaces()
+  const ws1 = list[0].record.id
+  const ws2 = (await store.createWorkspace('/demo/conflict-ws', 'conflict', 'Conflict WS', 9555))!.record.id
+  await store.startMock(ws1, 9555)
+  assert.equal(await store.startMock(ws2, 9555), null)
+  assert.equal(store.portConflict?.port, 9555)
+
+  // In-flight retry: portConflict MUST stay populated until mockStart settles
+  gateMockStart = true
+  failWithPermissionError = true
+  const permRetryPromise = store.startMock(ws2, 9556)
+  assert.equal(store.portConflict?.port, 9555)
+  ;(triggerResolve as (() => void) | null)?.()
+  assert.equal(await permRetryPromise, null)
+  assert.equal(store.lastError?.code, 'desktop.permission_denied')
+  assert.equal(store.portConflict, null)
+
+  // Re-trigger conflict, then verify successful retry keeps portConflict while pending and clears on resolve
+  gateMockStart = false
+  failWithPermissionError = false
+  assert.equal(await store.startMock(ws2, 9555), null)
+  assert.equal(store.portConflict?.port, 9555)
+
+  gateMockStart = true
+  const okRetryPromise = store.startMock(ws2, 9556)
+  assert.equal(store.portConflict?.port, 9555)
+  ;(triggerResolve as (() => void) | null)?.()
+  const started = await okRetryPromise
+  assert.equal(started?.port, 9556)
+  assert.equal(store.portConflict, null)
+})

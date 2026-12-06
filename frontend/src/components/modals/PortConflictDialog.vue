@@ -4,26 +4,35 @@ import { useI18n } from 'vue-i18n'
 import { AlertTriangle, RefreshCw, Shuffle, X } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
-import { useWorkspaceStore } from '../../stores/workspace.ts'
+import { useWorkspaceStore, type PortConflictState } from '../../stores/workspace.ts'
+import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
-const conflict = computed(() => workspace.portConflict)
+const activeSession = ref<PortConflictState | null>(null)
 const newPortInput = ref('')
 const localError = ref('')
 const retrying = ref(false)
 
-watch(conflict, (next) => {
-  if (next) {
-    const suggested = next.port >= 1024 && next.port < 65535 ? next.port + 1 : 9001
-    newPortInput.value = String(suggested)
-    localError.value = ''
-    retrying.value = false
-  }
-})
+const conflict = computed(() => activeSession.value)
+
+watch(
+  () => workspace.portConflict,
+  (next) => {
+    if (next) {
+      activeSession.value = { ...next }
+      const suggested = next.port >= 1024 && next.port < 65535 ? next.port + 1 : 9001
+      newPortInput.value = String(suggested)
+      localError.value = ''
+    } else if (!retrying.value && !localError.value) {
+      activeSession.value = null
+    }
+  },
+  { immediate: true },
+)
 
 async function persistPortOverride(workspaceId: string, port: number): Promise<boolean> {
   if (workspaceId === workspace.activeWorkspaceId) {
@@ -47,23 +56,32 @@ async function persistPortOverride(workspaceId: string, port: number): Promise<b
 }
 
 async function handleRetryWithNewPort(): Promise<void> {
-  const activeConflict = conflict.value
-  if (!activeConflict || retrying.value) return
+  const session = activeSession.value
+  if (!session || retrying.value) return
   localError.value = ''
   const trimmed = newPortInput.value.trim()
   const parsed = Number(trimmed)
-  if (!trimmed || !Number.isInteger(parsed) || (parsed !== 0 && (parsed < 1 || parsed > 65535))) {
+  if (!trimmed || !isValidMockPort(parsed)) {
     localError.value = t('modals.portInvalid')
     return
   }
 
   retrying.value = true
   try {
-    const saved = await persistPortOverride(activeConflict.workspaceId, parsed)
-    if (!saved) return
-    const status = await workspace.startMock(activeConflict.workspaceId, parsed)
-    if (!status && !workspace.portConflict && workspace.lastError) {
-      localError.value = formatHostError(workspace.lastError, workbench.locale)
+    // Try starting on the requested port FIRST before persisting port override,
+    // so a failed start never leaves a broken override saved.
+    const status = await workspace.startMock(session.workspaceId, parsed)
+    if (status) {
+      const saved = await persistPortOverride(session.workspaceId, parsed)
+      if (saved) {
+        activeSession.value = null
+      }
+      return
+    }
+    if (!workspace.portConflict) {
+      localError.value = workspace.lastError
+        ? formatHostError(workspace.lastError, workbench.locale)
+        : t('mock.portConflictRetryFailed')
     }
   } finally {
     retrying.value = false
@@ -71,16 +89,23 @@ async function handleRetryWithNewPort(): Promise<void> {
 }
 
 async function handleStartWithAutoPort(): Promise<void> {
-  const activeConflict = conflict.value
-  if (!activeConflict || retrying.value) return
+  const session = activeSession.value
+  if (!session || retrying.value) return
   localError.value = ''
   retrying.value = true
   try {
-    const saved = await persistPortOverride(activeConflict.workspaceId, 0)
-    if (!saved) return
-    const status = await workspace.startMock(activeConflict.workspaceId, 0)
-    if (!status && !workspace.portConflict && workspace.lastError) {
-      localError.value = formatHostError(workspace.lastError, workbench.locale)
+    const status = await workspace.startMock(session.workspaceId, 0)
+    if (status) {
+      const saved = await persistPortOverride(session.workspaceId, 0)
+      if (saved) {
+        activeSession.value = null
+      }
+      return
+    }
+    if (!workspace.portConflict) {
+      localError.value = workspace.lastError
+        ? formatHostError(workspace.lastError, workbench.locale)
+        : t('mock.portConflictRetryFailed')
     }
   } finally {
     retrying.value = false
@@ -89,6 +114,8 @@ async function handleStartWithAutoPort(): Promise<void> {
 
 function handleDismiss(): void {
   if (retrying.value) return
+  localError.value = ''
+  activeSession.value = null
   workspace.dismissPortConflict()
 }
 

@@ -82,8 +82,23 @@ function normalizeDir(dirPath: string): string {
   return dirPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/')
 }
 
+watch(
+  () => workspace.activeWorkspaceId,
+  () => {
+    searchSeq += 1
+    remoteMatchedApiKeys.value = null
+  },
+)
+
 watch([searchQuery, protocolFilter, () => workspace.activeWorkspaceId], () => {
   if (debounceTimer) clearTimeout(debounceTimer)
+  const trimmed = searchQuery.value.trim()
+  if (!trimmed) {
+    searchSeq += 1
+    debouncedQuery.value = ''
+    remoteMatchedApiKeys.value = null
+    return
+  }
   debounceTimer = setTimeout(() => {
     void runSearch()
   }, 150)
@@ -238,9 +253,14 @@ function buildUniqueNewApi(protocol: ProtocolKind, directoryPath = ''): ApiSpec 
 function handleCreateApi(protocol: ProtocolKind, directoryPath = ''): void {
   newApiMenuOpen.value = false
   if (!workspace.activeWorkspaceId) return
-  const draft = buildUniqueNewApi(protocol, directoryPath)
+  const normalizedTargetDir = normalizeDir(directoryPath)
+  const draft = buildUniqueNewApi(protocol, normalizedTargetDir)
   const inserted = workspace.upsertApi(draft)
   if (inserted) {
+    if (normalizedTargetDir) {
+      collapsedDirs[normalizedTargetDir] = false
+    }
+    workbench.setActiveModule('collections')
     tabs.openApiTab(workspace.activeWorkspaceId, inserted)
   }
 }
@@ -249,6 +269,7 @@ function handleDuplicateApi(api: ApiSpec): void {
   if (!workspace.activeWorkspaceId) return
   const copy = workspace.duplicateApi(computeApiKey(api))
   if (copy) {
+    workbench.setActiveModule('collections')
     tabs.openApiTab(workspace.activeWorkspaceId, copy)
   }
 }
@@ -285,11 +306,23 @@ function handleDeleteDir(dirPath: string): void {
 
 async function handleOpenFolderQuick(): Promise<void> {
   sidebarError.value = ''
+  if (
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
+  ) {
+    return
+  }
+  const prevWorkspaceId = workspace.activeWorkspaceId
   try {
     const picked = await hostClient.pickFolder()
     if (!picked) return
     const snap = await workspace.openWorkspace(picked)
-    if (!snap && workspace.lastError) {
+    if (snap) {
+      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+        tabs.closeWorkspaceTabs(prevWorkspaceId)
+      }
+    } else if (workspace.lastError) {
       sidebarError.value = formatHostError(workspace.lastError, workbench.locale)
     }
   } catch (err: unknown) {

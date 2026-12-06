@@ -19,6 +19,7 @@ import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentSpec } from '../../types/host.ts'
+import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
@@ -130,14 +131,37 @@ function togglePortPopover(): void {
 async function handleSelectWorkspace(workspaceId: string): Promise<void> {
   wsMenuOpen.value = false
   actionError.value = ''
+  if (workspaceId === workspace.activeWorkspaceId) {
+    return
+  }
+  if (
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
+  ) {
+    return
+  }
+  const prevWorkspaceId = workspace.activeWorkspaceId
   const snap = await workspace.selectWorkspace(workspaceId)
-  if (!snap && workspace.lastError) {
+  if (snap) {
+    if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+      tabs.closeWorkspaceTabs(prevWorkspaceId)
+    }
+  } else if (workspace.lastError) {
     actionError.value = formatHostError(workspace.lastError, workbench.locale)
   }
 }
 
 async function handleCloseWorkspace(workspaceId: string): Promise<void> {
   actionError.value = ''
+  if (
+    workspaceId === workspace.activeWorkspaceId &&
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDiscardUnsavedClose'))
+  ) {
+    return
+  }
   const ok = await workspace.closeWorkspace(workspaceId)
   if (ok) {
     tabs.closeWorkspaceTabs(workspaceId)
@@ -149,11 +173,23 @@ async function handleCloseWorkspace(workspaceId: string): Promise<void> {
 async function handleOpenFolder(): Promise<void> {
   actionError.value = ''
   closeAllMenus()
+  if (
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
+  ) {
+    return
+  }
+  const prevWorkspaceId = workspace.activeWorkspaceId
   try {
     const picked = await hostClient.pickFolder()
     if (!picked) return
     const snap = await workspace.openWorkspace(picked)
-    if (!snap && workspace.lastError) {
+    if (snap) {
+      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+        tabs.closeWorkspaceTabs(prevWorkspaceId)
+      }
+    } else if (workspace.lastError) {
       actionError.value = formatHostError(workspace.lastError, workbench.locale)
     }
   } catch (err: unknown) {
@@ -186,7 +222,7 @@ async function handleSavePortOverride(): Promise<void> {
   portError.value = ''
   const trimmed = portInput.value.trim()
   const parsed = Number(trimmed)
-  if (!trimmed || !Number.isInteger(parsed) || (parsed !== 0 && (parsed < 1 || parsed > 65535))) {
+  if (!trimmed || !isValidMockPort(parsed)) {
     portError.value = t('modals.portInvalid')
     return
   }

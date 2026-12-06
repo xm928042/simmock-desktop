@@ -272,7 +272,9 @@ function goBackToCollections(): void {
               <div v-for="env in localEnvs" :key="env.slug" class="list-row">
                 <span class="row-key">{{ env.name }}</span>
                 <span class="card-code sm-mono">{{ env.slug }}</span>
-                <span class="metric-chip sm-mono">{{ env.variables.length }} vars</span>
+                <span class="metric-chip sm-mono">
+                  {{ t('workbench.envVarCount', { n: env.variables.length }) }}
+                </span>
               </div>
             </div>
           </div>
@@ -289,7 +291,9 @@ function goBackToCollections(): void {
               <div v-for="env in serverEnvs" :key="env.slug" class="list-row">
                 <span class="row-key">{{ env.name }}</span>
                 <span class="card-code sm-mono">{{ env.slug }}</span>
-                <span class="metric-chip sm-mono">{{ env.variables.length }} vars</span>
+                <span class="metric-chip sm-mono">
+                  {{ t('workbench.envVarCount', { n: env.variables.length }) }}
+                </span>
               </div>
             </div>
           </div>

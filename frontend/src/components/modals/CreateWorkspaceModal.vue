@@ -3,8 +3,10 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AlertCircle, FolderOpen, FolderPlus, X } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
+import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
+import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 
 const props = defineProps<{
@@ -19,6 +21,7 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const tabs = useTabsStore()
 
 const rootPath = ref('')
 const projectCode = ref('')
@@ -101,7 +104,7 @@ function validate(): number | null {
     return null
   }
   const portNum = portRaw === '' ? 9000 : Number(portRaw)
-  if (!Number.isInteger(portNum) || (portNum !== 0 && (portNum < 1024 || portNum > 65535))) {
+  if (!isValidMockPort(portNum)) {
     validationError.value = t('modals.portInvalid')
     return null
   }
@@ -114,6 +117,15 @@ async function handleSubmit(): Promise<void> {
   const parsedPort = validate()
   if (parsedPort === null) return
 
+  if (
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
+  ) {
+    return
+  }
+
+  const prevWorkspaceId = workspace.activeWorkspaceId
   submitting.value = true
   try {
     const snap = await workspace.createWorkspace(
@@ -125,8 +137,11 @@ async function handleSubmit(): Promise<void> {
     if (!snap) {
       submitError.value = workspace.lastError
         ? formatHostError(workspace.lastError, workbench.locale)
-        : t('app.sidecarError')
+        : t('modals.createWorkspaceFailed')
       return
+    }
+    if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+      tabs.closeWorkspaceTabs(prevWorkspaceId)
     }
     emit('created', snap.record.id)
     emit('close')

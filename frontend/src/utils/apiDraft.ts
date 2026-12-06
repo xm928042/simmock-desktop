@@ -477,6 +477,10 @@ export function summarizeImportReport(report: ImportReport): ImportReportSummary
   }
 }
 
+export function isValidMockPort(port: number): boolean {
+  return Number.isInteger(port) && (port === 0 || (port >= 1024 && port <= 65535))
+}
+
 export function protocolDisplayBadge(
   protocol: ProtocolKind,
   method?: string,

@@ -41,10 +41,17 @@ function handleTabDblClick(tabId: string): void {
 
 function handleTabContextMenu(event: MouseEvent, tab: WorkbenchTab): void {
   overflowOpen.value = false
+  const menuWidth = 188
+  const menuHeight = 152
+  const padding = 8
+  const maxX =
+    typeof window !== 'undefined' ? Math.max(padding, window.innerWidth - menuWidth - padding) : event.clientX
+  const maxY =
+    typeof window !== 'undefined' ? Math.max(padding, window.innerHeight - menuHeight - padding) : event.clientY
   contextMenu.value = {
     open: true,
-    x: event.clientX,
-    y: event.clientY,
+    x: Math.max(padding, Math.min(event.clientX, maxX)),
+    y: Math.max(padding, Math.min(event.clientY, maxY)),
     tabId: tab.id,
   }
 }
@@ -212,7 +219,8 @@ onBeforeUnmount(() => {
         type="button"
         class="tab-overflow-btn"
         :disabled="tabs.tabs.length === 0"
-        :title="t('workbench.tabCloseOthers')"
+        :title="t('workbench.tabMoreActions')"
+        :aria-label="t('workbench.tabMoreActions')"
         @click="overflowOpen = !overflowOpen"
       >
         <MoreHorizontal :size="14" />

@@ -103,15 +103,22 @@ async function loadPlatformAndSecrets(): Promise<void> {
   } else {
     secretScope.value = 'server-sync'
   }
-  await refreshCurrentScope()
+  await refreshCurrentScope(true)
 }
 
-async function refreshCurrentScope(): Promise<void> {
+async function refreshCurrentScope(preserveExistingError = false): Promise<void> {
   const scope = secretScope.value.trim()
   if (!scope) return
+  workspace.clearError()
+  if (!preserveExistingError) {
+    errorMessage.value = ''
+  }
   secretBusy.value = true
   try {
     await workspace.refreshSecretKeys(scope)
+    if (workspace.lastError) {
+      errorMessage.value = formatHostError(workspace.lastError, workbench.locale)
+    }
   } finally {
     secretBusy.value = false
   }
@@ -379,7 +386,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--sm"
                 :disabled="secretBusy"
-                @click="refreshCurrentScope"
+                @click="refreshCurrentScope()"
               >
                 <RefreshCw :size="12" />
                 <span>{{ t('workbench.refreshList') }}</span>
@@ -398,13 +405,13 @@ onBeforeUnmount(() => {
                   type="text"
                   class="sm-input sm-mono scope-input"
                   :placeholder="t('settings.secretScopePlaceholder')"
-                  @keydown.enter.prevent="refreshCurrentScope"
+                  @keydown.enter.prevent="refreshCurrentScope()"
                 />
                 <button
                   type="button"
                   class="sm-btn sm-btn--sm"
                   :disabled="secretBusy || !secretScope.trim()"
-                  @click="refreshCurrentScope"
+                  @click="refreshCurrentScope()"
                 >
                   {{ t('logs.refresh') }}
                 </button>

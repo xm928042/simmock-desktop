@@ -12,6 +12,7 @@ import {
   createDefaultScenarioStep,
   createKvRow,
   isApiSpecEqual,
+  isValidMockPort,
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
   summarizeImportReport,
@@ -286,6 +287,20 @@ test('protocolDisplayBadge returns compact labels and semantic tones for all pro
   assert.deepEqual(protocolDisplayBadge('sse', 'GET'), { label: 'SSE', tone: 'sse', protocol: 'sse' })
   assert.deepEqual(protocolDisplayBadge('websocket', 'GET'), { label: 'WS', tone: 'websocket', protocol: 'websocket' })
   assert.deepEqual(protocolDisplayBadge('grpc', 'POST'), { label: 'gRPC', tone: 'grpc', protocol: 'grpc' })
+})
+
+test('isValidMockPort enforces 0 (auto-assign) or unprivileged range 1024..65535', () => {
+  assert.equal(isValidMockPort(0), true)
+  assert.equal(isValidMockPort(1024), true)
+  assert.equal(isValidMockPort(9000), true)
+  assert.equal(isValidMockPort(65535), true)
+  assert.equal(isValidMockPort(-1), false)
+  assert.equal(isValidMockPort(80), false)
+  assert.equal(isValidMockPort(443), false)
+  assert.equal(isValidMockPort(1023), false)
+  assert.equal(isValidMockPort(65536), false)
+  assert.equal(isValidMockPort(9000.5), false)
+  assert.equal(isValidMockPort(Number.NaN), false)
 })
 
 test('zh-CN and en-US i18n dictionaries have 100% symmetrical keys and non-empty translations', () => {

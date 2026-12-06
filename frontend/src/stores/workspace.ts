@@ -647,9 +647,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const targetId = workspaceId ?? activeWorkspaceId.value
     if (!targetId) return null
     lastError.value = null
-    portConflict.value = null
     try {
       const status = await client.mockStart(targetId, portOverride ?? null)
+      if (portConflict.value?.workspaceId === targetId) {
+        portConflict.value = null
+      }
       const idx = mockStatuses.value.findIndex((s) => s.workspace_id === targetId)
       if (idx >= 0) {
         mockStatuses.value.splice(idx, 1, status)
@@ -673,6 +675,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           port: conflict.port ?? fallbackPort,
           message: formatHostError(parsed, 'zh-CN'),
         }
+      } else if (portConflict.value?.workspaceId === targetId) {
+        portConflict.value = null
       }
       return null
     }

@@ -478,6 +478,11 @@ html.dark {
   color: var(--sm-wb-text);
 }
 
+.sm-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
 .sm-btn--primary {
   background: var(--sm-wb-accent);
   border-color: var(--sm-wb-accent);
