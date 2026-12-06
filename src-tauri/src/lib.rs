@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod error;
 pub mod keyring;
+pub mod runtime_db;
 pub mod tray;
 pub mod watcher;
 pub mod workspace_store;
