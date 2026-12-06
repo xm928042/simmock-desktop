@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use simmock_runner::{
 use simmock_template::{BilingualError, DesktopLocalPolicy, OutboundCaller, OutboundPolicy};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use url::{Host, Url};
 use uuid::Uuid;
@@ -52,9 +52,11 @@ pub const NON_LOOPBACK_MAX_SAFE_RPS: f64 = 1_000.0;
 pub const NON_LOOPBACK_MAX_SAFE_VUS: u32 = 100;
 
 const READY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(1_200);
+const IPC_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const NORMAL_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_000);
-const STOP_WAIT_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
+const STOP_REAP_SAFETY_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_DRAIN_SAFETY_TIMEOUT: Duration = Duration::from_secs(10);
 const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 const TICK_SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const TERMINAL_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(500);
@@ -534,34 +536,16 @@ fn detect_non_loopback_targets(
     let resolved_base_url =
         resolve_static_base_url(project, scenario, effective_env_slug, extra_vars, local_mock_port);
 
-    // Check any step dynamically mutating BASE_URL in setup_steps or main_steps.
-    for step in scenario.setup_steps.iter().chain(scenario.main_steps.iter()) {
-        if step.kind == ScenarioStepKind::SetVar
-            && step
-                .var_name
-                .as_deref()
-                .is_some_and(|v| v.eq_ignore_ascii_case("base_url"))
-        {
-            match step.value.as_ref().and_then(Value::as_str) {
-                Some(candidate) if is_loopback_url(candidate) => {}
-                Some(candidate) => {
-                    non_loopback.insert(candidate.trim().to_string());
-                }
-                None => {
-                    non_loopback.insert("<dynamic BASE_URL>".to_string());
-                }
-            }
-        }
-        if step
-            .extract
-            .iter()
-            .any(|rule| rule.var.eq_ignore_ascii_case("base_url"))
-        {
-            non_loopback.insert("<extracted BASE_URL>".to_string());
-        }
-    }
+    // Check any step dynamically mutating BASE_URL in setup_steps (including nested API pre/post steps).
+    let mut setup_visited_apis = HashSet::new();
+    inspect_steps_for_base_url_mutations(
+        project,
+        &scenario.setup_steps,
+        &mut setup_visited_apis,
+        &mut non_loopback,
+    );
 
-    // Collect all ApiCall steps from main_steps (and nested API pre_steps/post_steps).
+    // Collect all ApiCall / BankOp / BASE_URL mutation risks from main_steps (and nested API pre/post steps).
     let mut visited_apis = HashSet::new();
     let mut saw_api_call = false;
     inspect_steps_for_non_loopback(
@@ -590,6 +574,93 @@ fn detect_non_loopback_targets(
     non_loopback.into_iter().collect()
 }
 
+fn inspect_step_base_url_mutation(
+    project: &SimMockProjectEnvelope,
+    step: &ScenarioStepSpec,
+    non_loopback: &mut BTreeSet<String>,
+) {
+    if step.kind == ScenarioStepKind::SetVar
+        && step
+            .var_name
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("base_url"))
+    {
+        match step.value.as_ref().and_then(Value::as_str) {
+            Some(candidate) if is_loopback_url(candidate) => {}
+            Some(candidate) => {
+                non_loopback.insert(candidate.trim().to_string());
+            }
+            None => {
+                non_loopback.insert("<dynamic BASE_URL>".to_string());
+            }
+        }
+    }
+
+    if step
+        .extract
+        .iter()
+        .any(|rule| rule.var.eq_ignore_ascii_case("base_url"))
+    {
+        non_loopback.insert("<extracted BASE_URL>".to_string());
+    }
+
+    if step.kind == ScenarioStepKind::BankOp {
+        if let Some(op_key) = step
+            .operation_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(op) = project.bank.operations.iter().find(|o| o.key == op_key) {
+                if op
+                    .capture_rules
+                    .iter()
+                    .any(|rule| rule.var.eq_ignore_ascii_case("base_url"))
+                {
+                    non_loopback.insert(format!("<captured BASE_URL from {op_key}>"));
+                }
+            }
+        }
+    }
+}
+
+fn inspect_steps_for_base_url_mutations(
+    project: &SimMockProjectEnvelope,
+    steps: &[ScenarioStepSpec],
+    visited_apis: &mut HashSet<String>,
+    non_loopback: &mut BTreeSet<String>,
+) {
+    for step in steps {
+        inspect_step_base_url_mutation(project, step, non_loopback);
+        if step.kind == ScenarioStepKind::ApiCall {
+            if let Some(api_key) = step
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(api) = resolve_api(project, api_key) {
+                    let canonical = canonical_api_key(api);
+                    if visited_apis.insert(canonical) {
+                        inspect_steps_for_base_url_mutations(
+                            project,
+                            &api.pre_steps,
+                            visited_apis,
+                            non_loopback,
+                        );
+                        inspect_steps_for_base_url_mutations(
+                            project,
+                            &api.post_steps,
+                            visited_apis,
+                            non_loopback,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn inspect_steps_for_non_loopback(
     project: &SimMockProjectEnvelope,
     steps: &[ScenarioStepSpec],
@@ -599,6 +670,7 @@ fn inspect_steps_for_non_loopback(
     non_loopback: &mut BTreeSet<String>,
 ) {
     for step in steps {
+        inspect_step_base_url_mutation(project, step, non_loopback);
         match step.kind {
             ScenarioStepKind::ApiCall => {
                 *saw_api_call = true;
@@ -715,31 +787,40 @@ fn resolve_static_base_url(
         return Some(val);
     }
     if let Some(env) = select_environment(project, effective_env_slug) {
-        if let Some(val) = env
+        if let Some(env_var) = env
             .variables
             .iter()
-            .find(|v| !v.is_secret && v.key.eq_ignore_ascii_case("BASE_URL"))
-            .and_then(|v| v.default_value.as_deref())
+            .find(|v| v.key.eq_ignore_ascii_case("BASE_URL"))
+        {
+            if env_var.is_secret {
+                // Never fall back to local_mock_port when BASE_URL is secret: treat conservatively as unresolved.
+                return None;
+            }
+            if let Some(val) = env_var
+                .default_value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    if let Some(bank_var) = project.bank.variables.iter().find(|v| {
+        v.scope == BankVariableScope::Global && bank_var_symbol(v).eq_ignore_ascii_case("BASE_URL")
+    }) {
+        if bank_var.is_secret {
+            // Never fall back to local_mock_port when global bank BASE_URL is secret.
+            return None;
+        }
+        if let Some(val) = bank_var
+            .value
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             return Some(val.to_string());
         }
-    }
-    if let Some(val) = project
-        .bank
-        .variables
-        .iter()
-        .find(|v| {
-            v.scope == BankVariableScope::Global
-                && !v.is_secret
-                && bank_var_symbol(v).eq_ignore_ascii_case("BASE_URL")
-        })
-        .and_then(|v| v.value.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(val.to_string());
     }
     local_mock_port.map(|port| format!("http://127.0.0.1:{port}"))
 }
@@ -959,6 +1040,11 @@ async fn collect_worker_secret_injection(
         }
     }
 
+    // Sort longest-first and deduplicate so shorter secrets never corrupt longer matches during scrubbing.
+    secret_values.retain(|s| !s.is_empty());
+    secret_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secret_values.dedup();
+
     Ok(WorkerSecretInjection {
         env_vars,
         secret_values,
@@ -1086,7 +1172,7 @@ fn configure_restricted_worker_env(cmd: &mut Command, secret_envs: &BTreeMap<Str
 struct ActiveRunEntry {
     summary: ActiveLoadRunSummary,
     stop_tx: watch::Sender<bool>,
-    done_rx: watch::Receiver<bool>,
+    process_reaped_rx: watch::Receiver<bool>,
     #[cfg(test)]
     child_pid: Option<u32>,
 }
@@ -1095,7 +1181,32 @@ struct LoadWorkerManagerInner {
     runtime: DesktopHostRuntime,
     resource_dir: Option<PathBuf>,
     active_runs: StdMutex<HashMap<String, ActiveRunEntry>>,
+    driver_done_handles: StdMutex<HashMap<String, watch::Receiver<bool>>>,
     is_shutdown: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
+    in_flight_starts: AtomicUsize,
+    in_flight_zero: Notify,
+}
+
+struct InFlightStartGuard {
+    inner: Arc<LoadWorkerManagerInner>,
+}
+
+impl InFlightStartGuard {
+    fn acquire(inner: &Arc<LoadWorkerManagerInner>) -> Self {
+        inner.in_flight_starts.fetch_add(1, Ordering::SeqCst);
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for InFlightStartGuard {
+    fn drop(&mut self) {
+        if self.inner.in_flight_starts.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.in_flight_zero.notify_waiters();
+        }
+    }
 }
 
 /// Manages isolated `simmock-cli worker --stdio-ipc` load-testing subprocesses.
@@ -1158,6 +1269,7 @@ struct WorkerDriverContext {
     stderr_task: Option<JoinHandle<String>>,
     teardown_ctx: Option<TeardownContext>,
     stop_rx: watch::Receiver<bool>,
+    process_reaped_tx: watch::Sender<bool>,
     done_tx: watch::Sender<bool>,
     event_tx: mpsc::Sender<LoadStreamEvent>,
 }
@@ -1165,18 +1277,29 @@ struct WorkerDriverContext {
 struct ActiveRunCleanupGuard {
     manager_inner: Arc<LoadWorkerManagerInner>,
     run_id: String,
+    process_reaped_tx: watch::Sender<bool>,
     done_tx: watch::Sender<bool>,
 }
 
 impl Drop for ActiveRunCleanupGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .manager_inner
-            .active_runs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.remove(&self.run_id);
-        drop(guard);
+        {
+            let mut guard = self
+                .manager_inner
+                .active_runs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.remove(&self.run_id);
+        }
+        let _ = self.process_reaped_tx.send(true);
+        {
+            let mut guard = self
+                .manager_inner
+                .driver_done_handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.remove(&self.run_id);
+        }
         let _ = self.done_tx.send(true);
     }
 }
@@ -1185,12 +1308,17 @@ impl LoadWorkerManager {
     /// Creates a new [`LoadWorkerManager`] bound to `runtime` and optional bundled `resource_dir`.
     #[must_use]
     pub fn new(runtime: DesktopHostRuntime, resource_dir: Option<PathBuf>) -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             inner: Arc::new(LoadWorkerManagerInner {
                 runtime,
                 resource_dir,
                 active_runs: StdMutex::new(HashMap::new()),
+                driver_done_handles: StdMutex::new(HashMap::new()),
                 is_shutdown: AtomicBool::new(false),
+                shutdown_tx,
+                in_flight_starts: AtomicUsize::new(0),
+                in_flight_zero: Notify::new(),
             }),
         }
     }
@@ -1220,6 +1348,10 @@ impl LoadWorkerManager {
         req: LoadStartRequest,
         event_tx: mpsc::Sender<LoadStreamEvent>,
     ) -> Result<LoadStartReceipt, DesktopHostError> {
+        // Register in-flight start BEFORE checking `is_shutdown` (SeqCst store-load barrier) so
+        // concurrent `shutdown_all()` always observes and awaits this startup attempt.
+        let _in_flight_guard = InFlightStartGuard::acquire(&self.inner);
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
         if self.inner.is_shutdown.load(Ordering::SeqCst) {
             return Err(runtime_shutdown_error());
         }
@@ -1277,7 +1409,26 @@ impl LoadWorkerManager {
         let duration_sec = validate_load_profile(&plan.profile)?;
         validate_sla_rules(&plan.sla_rules).map_err(DesktopHostError::from)?;
 
-        // 2. Resolve target environment slug (`req.env_slug` > `plan.target_env_slug` > `record.active_env_slug`).
+        // 2. Validate explicit `req.env_slug` if provided, then resolve target environment slug
+        // (`req.env_slug` > `plan.target_env_slug` > `record.active_env_slug`).
+        if let Some(requested_slug) = req
+            .env_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !project
+                .environments
+                .iter()
+                .any(|env| env.slug == requested_slug)
+            {
+                return Err(DesktopHostError::not_found(
+                    format!("环境 `{requested_slug}`"),
+                    format!("Environment `{}`", sanitize_ascii(requested_slug)),
+                ));
+            }
+        }
+
         let effective_env_slug = req
             .env_slug
             .as_deref()
@@ -1339,6 +1490,7 @@ impl LoadWorkerManager {
                 req.request_timeout_ms,
                 &req.extra_vars,
                 &secret_injection,
+                shutdown_rx.clone(),
             )
             .await?;
 
@@ -1398,9 +1550,10 @@ impl LoadWorkerManager {
         let stderr_task = child.stderr.take().map(spawn_bounded_stderr_reader);
         let mut stdout_reader = BufReader::new(stdout);
 
-        // 8. Enforce 5-second `Ready` NDJSON handshake.
+        // 8. Enforce 5-second `Ready` NDJSON handshake (interruptible immediately on shutdown_all).
         if let Err(handshake_err) = verify_ready_handshake(
             &mut stdout_reader,
+            &mut shutdown_rx,
             &secret_injection.secret_values,
         )
         .await
@@ -1410,7 +1563,7 @@ impl LoadWorkerManager {
             if let Some(ctx) = teardown_ctx.take() {
                 ctx.run_and_close().await;
             }
-            let err = if stderr_note.is_empty() {
+            let err = if stderr_note.is_empty() || handshake_err.code == "desktop.runtime_shutdown" {
                 handshake_err
             } else {
                 handshake_err.with_details(stderr_note)
@@ -1418,7 +1571,7 @@ impl LoadWorkerManager {
             return Err(scrub_host_error_secrets(err, &secret_injection.secret_values));
         }
 
-        // 9. Build WorkSlice and transmit StartSlice NDJSON over stdin.
+        // 9. Build WorkSlice and transmit StartSlice NDJSON over stdin (bounded + shutdown-interruptible).
         let run_uuid = Uuid::new_v4();
         let run_id = format!("run-{run_uuid}");
         let short_id = &run_uuid.simple().to_string()[..8];
@@ -1451,24 +1604,43 @@ impl LoadWorkerManager {
             request_timeout_ms: req.request_timeout_ms,
         };
 
-        if let Err(ipc_err) = write_ipc_request(&mut stdin, &start_frame).await {
+        let write_outcome: Result<(), Result<String, ()>> = tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut shutdown_rx) => Err(Err(())),
+            res = tokio::time::timeout(
+                READY_HANDSHAKE_TIMEOUT,
+                write_ipc_request(&mut stdin, &start_frame),
+            ) => match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(Ok(err)),
+                Err(_) => Err(Ok("timed out writing StartSlice IPC frame".to_string())),
+            },
+        };
+
+        if let Err(write_err) = write_outcome {
+            drop(stdin);
             kill_and_reap_child(&mut child).await;
             let stderr_note = finish_stderr_reader(stderr_task, &secret_injection.secret_values).await;
             if let Some(ctx) = teardown_ctx.take() {
                 ctx.run_and_close().await;
             }
-            let mut err = DesktopHostError::new(
-                "desktop.load_worker_ipc_error",
-                format!("向压测子进程发送 StartSlice 指令失败：{ipc_err}"),
-                format!(
-                    "Failed to send StartSlice IPC frame to load worker: {}",
-                    sanitize_ascii(&ipc_err)
-                ),
-            );
-            if !stderr_note.is_empty() {
-                err = err.with_details(stderr_note);
-            }
-            return Err(scrub_host_error_secrets(err, &secret_injection.secret_values));
+            return match write_err {
+                Err(()) => Err(runtime_shutdown_error()),
+                Ok(ipc_err) => {
+                    let mut err = DesktopHostError::new(
+                        "desktop.load_worker_ipc_error",
+                        format!("向压测子进程发送 StartSlice 指令失败：{ipc_err}"),
+                        format!(
+                            "Failed to send StartSlice IPC frame to load worker: {}",
+                            sanitize_ascii(&ipc_err)
+                        ),
+                    );
+                    if !stderr_note.is_empty() {
+                        err = err.with_details(stderr_note);
+                    }
+                    Err(scrub_host_error_secrets(err, &secret_injection.secret_values))
+                }
+            };
         }
 
         // 10. Register active run (atomically re-checking shutdown), emit Started, spawn driver.
@@ -1481,13 +1653,14 @@ impl LoadWorkerManager {
             started_at_utc: started_at_utc.clone(),
         };
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (process_reaped_tx, process_reaped_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);
 
         #[cfg(test)]
         let child_pid = child.id();
 
         let registered = {
-            let mut guard = self
+            let mut active_guard = self
                 .inner
                 .active_runs
                 .lock()
@@ -1495,21 +1668,28 @@ impl LoadWorkerManager {
             if self.inner.is_shutdown.load(Ordering::SeqCst) {
                 false
             } else {
-                guard.insert(
+                active_guard.insert(
                     run_id.clone(),
                     ActiveRunEntry {
                         summary,
                         stop_tx,
-                        done_rx,
+                        process_reaped_rx,
                         #[cfg(test)]
                         child_pid,
                     },
                 );
+                let mut done_guard = self
+                    .inner
+                    .driver_done_handles
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                done_guard.insert(run_id.clone(), done_rx);
                 true
             }
         };
 
         if !registered {
+            drop(stdin);
             kill_and_reap_child(&mut child).await;
             let _ = finish_stderr_reader(stderr_task, &secret_injection.secret_values).await;
             if let Some(ctx) = teardown_ctx.take() {
@@ -1557,6 +1737,7 @@ impl LoadWorkerManager {
             stderr_task,
             teardown_ctx,
             stop_rx,
+            process_reaped_tx,
             done_tx,
             event_tx,
         };
@@ -1565,7 +1746,8 @@ impl LoadWorkerManager {
         Ok(receipt)
     }
 
-    /// Requests immediate cancellation of `run_id` and waits until the subprocess is reaped.
+    /// Requests immediate cancellation of `run_id` and waits until the subprocess is reaped and
+    /// removed from `active_runs` (strictly `<= 2s`, unblocked by post-stop `teardown_steps`).
     ///
     /// Returns `Ok(true)` if an active run was found and stopped, or `Ok(false)` if no such run
     /// is currently active.
@@ -1578,49 +1760,70 @@ impl LoadWorkerManager {
                 .unwrap_or_else(|poison| poison.into_inner());
             guard
                 .get(run_id)
-                .map(|entry| (entry.stop_tx.clone(), entry.done_rx.clone()))
+                .map(|entry| (entry.stop_tx.clone(), entry.process_reaped_rx.clone()))
         };
 
-        let Some((stop_tx, mut done_rx)) = entry_handles else {
+        let Some((stop_tx, mut process_reaped_rx)) = entry_handles else {
             return Ok(false);
         };
 
         let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(
-            STOP_WAIT_SAFETY_TIMEOUT,
-            done_rx.wait_for(|finished| *finished),
+            STOP_REAP_SAFETY_TIMEOUT,
+            process_reaped_rx.wait_for(|reaped| *reaped),
         )
         .await;
         Ok(true)
     }
 
-    /// Marks the manager shut down, signals all active workers concurrently, and awaits full
-    /// subprocess reclamation so zero orphan processes remain.
+    /// Marks the manager shut down, interrupts all in-flight startups, signals all active workers
+    /// concurrently, and awaits full subprocess reclamation and `teardown_steps` completion so
+    /// zero orphan processes or in-flight startups remain.
     pub async fn shutdown_all(&self) {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
+        let _ = self.inner.shutdown_tx.send(true);
 
-        let entries: Vec<(watch::Sender<bool>, watch::Receiver<bool>)> = {
+        // Wait until every in-flight `start_load_run` has either aborted+cleaned up or finished registering.
+        loop {
+            let notified = self.inner.in_flight_zero.notified();
+            if self.inner.in_flight_starts.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
+
+        // Signal all active runs to stop immediately.
+        let stop_senders: Vec<watch::Sender<bool>> = {
             let guard = self
                 .inner
                 .active_runs
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            guard
-                .values()
-                .map(|entry| (entry.stop_tx.clone(), entry.done_rx.clone()))
-                .collect()
+            guard.values().map(|entry| entry.stop_tx.clone()).collect()
+        };
+        for stop_tx in stop_senders {
+            let _ = stop_tx.send(true);
+        }
+
+        // Await full driver completion (child reap + guaranteed teardown) across all runs.
+        let done_receivers: Vec<watch::Receiver<bool>> = {
+            let guard = self
+                .inner
+                .driver_done_handles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.values().cloned().collect()
         };
 
-        if entries.is_empty() {
+        if done_receivers.is_empty() {
             return;
         }
 
         let mut waiters = JoinSet::new();
-        for (stop_tx, mut done_rx) in entries {
-            let _ = stop_tx.send(true);
+        for mut done_rx in done_receivers {
             waiters.spawn(async move {
                 let _ = tokio::time::timeout(
-                    STOP_WAIT_SAFETY_TIMEOUT,
+                    SHUTDOWN_DRAIN_SAFETY_TIMEOUT,
                     done_rx.wait_for(|finished| *finished),
                 )
                 .await;
@@ -1652,6 +1855,7 @@ impl LoadWorkerManager {
         request_timeout_ms: Option<u64>,
         extra_vars: &BTreeMap<String, Value>,
         secret_injection: &WorkerSecretInjection,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(BTreeMap<String, Value>, Option<TeardownContext>), DesktopHostError> {
         let needs_executor = !scenario.setup_steps.is_empty() || !scenario.teardown_steps.is_empty();
         if !needs_executor {
@@ -1672,7 +1876,8 @@ impl LoadWorkerManager {
         .with_local_mock_port(local_mock_port)
         .with_proto_sources(proto_sources.clone())
         .with_sqlite_root(workspace_root.to_path_buf())
-        .with_default_timeout_ms(request_timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS));
+        .with_default_timeout_ms(request_timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS))
+        .with_cancel_rx(shutdown_rx);
 
         if !effective_env_slug.is_empty() {
             exec_cfg = exec_cfg.with_env_slug(effective_env_slug.to_string());
@@ -1766,6 +1971,7 @@ async fn run_worker_driver(mut ctx: WorkerDriverContext) {
     let _cleanup_guard = ActiveRunCleanupGuard {
         manager_inner: Arc::clone(&ctx.manager_inner),
         run_id: ctx.run_id.clone(),
+        process_reaped_tx: ctx.process_reaped_tx.clone(),
         done_tx: ctx.done_tx.clone(),
     };
 
@@ -1813,71 +2019,121 @@ async fn run_worker_driver(mut ctx: WorkerDriverContext) {
         }
     }
 
-    // Phase B: Graceful stop drain (max 1.5s) -> forced kill + wait.
+    // Phase B: Bounded graceful stop drain (max 1.2s) -> forced kill + reap strictly within <= 2s.
     if stop_requested {
         let stop_deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+        let mut stop_sent = false;
         if let Some(ref mut stdin_pipe) = ctx.stdin {
-            let _ = write_ipc_request(
-                stdin_pipe,
-                &WorkerIpcRequest::StopSlice {
-                    slice_id: ctx.slice_id.clone(),
-                },
-            )
-            .await;
-        }
-
-        // Wait up to 1.5s for the worker to emit its final Report (ignoring Stopped/Ticks).
-        loop {
-            let remaining = stop_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
+            let write_budget = stop_deadline
+                .saturating_duration_since(Instant::now())
+                .min(IPC_CONTROL_WRITE_TIMEOUT);
             match tokio::time::timeout(
-                remaining,
-                read_bounded_line(&mut ctx.stdout_reader, MAX_IPC_LINE_BYTES),
+                write_budget,
+                write_ipc_request(
+                    stdin_pipe,
+                    &WorkerIpcRequest::StopSlice {
+                        slice_id: ctx.slice_id.clone(),
+                    },
+                ),
             )
             .await
             {
-                Ok(Ok(Some(line))) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    match serde_json::from_str::<WorkerIpcResponse>(trimmed) {
-                        Ok(WorkerIpcResponse::Tick { tick }) => {
-                            record_tick(&tick, &mut timeseries, &mut peak_rps, &mut prev_failed);
-                        }
-                        Ok(WorkerIpcResponse::Report { report }) => {
-                            final_worker_report = Some(report);
-                            break;
-                        }
-                        Ok(WorkerIpcResponse::Stopped { .. } | WorkerIpcResponse::Ready { .. }) => {}
-                        Ok(WorkerIpcResponse::Error { .. }) | Err(_) => {
-                            break;
-                        }
-                    }
+                Ok(Ok(())) => {
+                    stop_sent = true;
                 }
-                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) | Err(_) => {
+                    // Frozen or broken stdin pipe: drop immediately and escalate straight to kill + reap.
+                    ctx.stdin = None;
+                }
             }
         }
 
-        // Ask worker to exit cleanly, drop stdin, wait remaining budget, then force kill + reap.
+        if stop_sent {
+            // Wait up to remaining stop_deadline for final Report (ignoring Stopped/Ticks).
+            loop {
+                let remaining = stop_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(
+                    remaining,
+                    read_bounded_line(&mut ctx.stdout_reader, MAX_IPC_LINE_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(Some(line))) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<WorkerIpcResponse>(trimmed) {
+                            Ok(WorkerIpcResponse::Tick { tick }) => {
+                                record_tick(&tick, &mut timeseries, &mut peak_rps, &mut prev_failed);
+                            }
+                            Ok(WorkerIpcResponse::Report { report }) => {
+                                final_worker_report = Some(report);
+                                break;
+                            }
+                            Ok(
+                                WorkerIpcResponse::Stopped { .. }
+                                | WorkerIpcResponse::Ready { .. },
+                            ) => {}
+                            Ok(WorkerIpcResponse::Error { .. }) | Err(_) => {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+                }
+            }
+        }
+
+        // Ask worker to exit cleanly (bounded write timeout), drop stdin, wait remaining budget, then kill + reap.
         if let Some(mut stdin_pipe) = ctx.stdin.take() {
-            let _ = write_ipc_request(&mut stdin_pipe, &WorkerIpcRequest::Shutdown).await;
+            let write_budget = stop_deadline
+                .saturating_duration_since(Instant::now())
+                .min(IPC_CONTROL_WRITE_TIMEOUT);
+            if !write_budget.is_zero() {
+                let _ = tokio::time::timeout(
+                    write_budget,
+                    write_ipc_request(&mut stdin_pipe, &WorkerIpcRequest::Shutdown),
+                )
+                .await;
+            }
             drop(stdin_pipe);
         }
-        let exit_budget = stop_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250));
+        let exit_budget = if stop_sent {
+            stop_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250))
+        } else {
+            Duration::ZERO
+        };
         reap_child_with_timeout(&mut ctx.child, exit_budget).await;
     } else {
-        // Normal completion or error: request clean Shutdown, drop stdin, and guarantee reap.
+        // Normal completion or error: request clean Shutdown (bounded write), drop stdin, and guarantee reap.
         if let Some(mut stdin_pipe) = ctx.stdin.take() {
-            let _ = write_ipc_request(&mut stdin_pipe, &WorkerIpcRequest::Shutdown).await;
+            let _ = tokio::time::timeout(
+                IPC_CONTROL_WRITE_TIMEOUT,
+                write_ipc_request(&mut stdin_pipe, &WorkerIpcRequest::Shutdown),
+            )
+            .await;
             drop(stdin_pipe);
         }
         reap_child_with_timeout(&mut ctx.child, NORMAL_EXIT_DRAIN_TIMEOUT).await;
     }
+
+    // Subprocess is now guaranteed dead and reaped: remove from `active_runs` and wake `stop_run`
+    // immediately so slow post-stop `teardown_steps` never delay stop acknowledgement.
+    {
+        let mut guard = ctx
+            .manager_inner
+            .active_runs
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.remove(&ctx.run_id);
+    }
+    let _ = ctx.process_reaped_tx.send(true);
 
     let stderr_note = finish_stderr_reader(ctx.stderr_task.take(), &ctx.secret_values).await;
 
@@ -1925,16 +2181,6 @@ async fn run_worker_driver(mut ctx: WorkerDriverContext) {
         None => Ok(None),
     };
 
-    // Remove from active_runs BEFORE sending terminal event / signaling done_tx.
-    {
-        let mut guard = ctx
-            .manager_inner
-            .active_runs
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        guard.remove(&ctx.run_id);
-    }
-
     // Emit final lifecycle event.
     let final_event = if stop_requested {
         LoadStreamEvent::Stopped {
@@ -1979,7 +2225,7 @@ async fn run_worker_driver(mut ctx: WorkerDriverContext) {
     };
 
     let _ = tokio::time::timeout(TERMINAL_EVENT_SEND_TIMEOUT, ctx.event_tx.send(final_event)).await;
-    // `_cleanup_guard` Drop signals `done_tx.send(true)`.
+    // `_cleanup_guard` Drop removes `driver_done_handles` entry and signals `done_tx.send(true)`.
 }
 
 enum LineOutcome {
@@ -2237,13 +2483,19 @@ async fn write_ipc_request(
 
 async fn verify_ready_handshake(
     stdout_reader: &mut BufReader<ChildStdout>,
+    shutdown_rx: &mut watch::Receiver<bool>,
     secret_values: &[String],
 ) -> Result<(), DesktopHostError> {
-    let line_res = tokio::time::timeout(
-        READY_HANDSHAKE_TIMEOUT,
-        read_bounded_line(stdout_reader, MAX_IPC_LINE_BYTES),
-    )
-    .await;
+    let line_res = tokio::select! {
+        biased;
+        _ = wait_for_stop(shutdown_rx) => {
+            return Err(runtime_shutdown_error());
+        }
+        res = tokio::time::timeout(
+            READY_HANDSHAKE_TIMEOUT,
+            read_bounded_line(stdout_reader, MAX_IPC_LINE_BYTES),
+        ) => res,
+    };
 
     let line = match line_res {
         Err(_) => {
@@ -2562,7 +2814,7 @@ fn strip_secret_vars(
 ) -> BTreeMap<String, Value> {
     let mut safe = BTreeMap::new();
     for (k, v) in vars {
-        if secret_keys.contains(k) {
+        if secret_keys.contains(k) || text_contains_secret(k, secret_values) {
             continue;
         }
         if value_contains_secret(v, secret_values) {
@@ -2573,29 +2825,48 @@ fn strip_secret_vars(
     safe
 }
 
+fn text_contains_secret(text: &str, secret_values: &[String]) -> bool {
+    secret_values
+        .iter()
+        .any(|secret| !secret.is_empty() && text.contains(secret))
+}
+
 fn value_contains_secret(val: &Value, secret_values: &[String]) -> bool {
     if secret_values.is_empty() {
         return false;
     }
     match val {
-        Value::String(s) => secret_values
-            .iter()
-            .any(|secret| !secret.is_empty() && s.contains(secret)),
+        Value::String(s) => text_contains_secret(s, secret_values),
         Value::Array(items) => items
             .iter()
             .any(|item| value_contains_secret(item, secret_values)),
-        Value::Object(map) => map
-            .values()
-            .any(|item| value_contains_secret(item, secret_values)),
+        Value::Object(map) => map.iter().any(|(k, item)| {
+            text_contains_secret(k, secret_values) || value_contains_secret(item, secret_values)
+        }),
         _ => false,
     }
 }
 
 fn scrub_explicit_secrets(text: &str, secrets: &[String]) -> String {
     let mut out = scrub_sensitive_text(text);
-    for secret in secrets {
-        if !secret.is_empty() && out.contains(secret) {
-            out = out.replace(secret, "[REDACTED]");
+    if secrets.len() <= 1 || secrets.windows(2).all(|w| w[0].len() >= w[1].len()) {
+        for secret in secrets {
+            if !secret.is_empty() && out.contains(secret) {
+                out = out.replace(secret, "[REDACTED]");
+            }
+        }
+    } else {
+        let mut sorted: Vec<&str> = secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sorted.dedup();
+        for secret in sorted {
+            if out.contains(secret) {
+                out = out.replace(secret, "[REDACTED]");
+            }
         }
     }
     out
@@ -3592,6 +3863,479 @@ mod tests {
         assert!(manager.list_active_runs().is_empty());
 
         manager.shutdown_all().await;
+        runtime.shutdown_all().await;
+    }
+
+    #[test]
+    fn non_loopback_gate_blocks_secret_base_url_with_local_mock_and_detects_nested_api_step_mutations(
+    ) {
+        // 1. Secret environment BASE_URL MUST NOT fall back to local_mock_port (127.0.0.1).
+        let mut secret_env_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            Some(2_000),
+            LoadProfileMode::ConstantRps,
+        );
+        secret_env_proj.environments[0].variables = vec![EnvVariableSpec {
+            key: "BASE_URL".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: "External secret base URL".to_string(),
+        }];
+        let err_secret_env = check_non_loopback_high_load_gate(
+            &secret_env_proj,
+            &secret_env_proj.load_plans[0],
+            &secret_env_proj.scenarios[0],
+            Some("local-mock"),
+            &BTreeMap::new(),
+            Some(8787),
+            false,
+        )
+        .expect_err("secret BASE_URL must not fall back to local_mock_port");
+        assert_eq!(err_secret_env.code, "desktop.load_confirm_required");
+
+        // 2. Secret global bank BASE_URL MUST NOT fall back to local_mock_port either.
+        let mut secret_bank_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            Some(2_000),
+            LoadProfileMode::ConstantRps,
+        );
+        secret_bank_proj.environments[0].variables.clear();
+        secret_bank_proj
+            .bank
+            .variables
+            .push(simmock_protocol::BankVariableSpec {
+                key: "BASE_URL".to_string(),
+                name: "BASE_URL".to_string(),
+                scope: BankVariableScope::Global,
+                api_key: None,
+                value: None,
+                is_secret: true,
+                source: "manual".to_string(),
+            });
+        let err_secret_bank = check_non_loopback_high_load_gate(
+            &secret_bank_proj,
+            &secret_bank_proj.load_plans[0],
+            &secret_bank_proj.scenarios[0],
+            Some("local-mock"),
+            &BTreeMap::new(),
+            Some(8787),
+            false,
+        )
+        .expect_err("secret global bank BASE_URL must not fall back to local_mock_port");
+        assert_eq!(err_secret_bank.code, "desktop.load_confirm_required");
+
+        // 3. `api.pre_steps` SetVar overwriting BASE_URL to an external host is detected.
+        let mut pre_setvar_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        pre_setvar_proj.apis[0].pre_steps.push(ScenarioStepSpec {
+            id: "pre-set-url".to_string(),
+            kind: ScenarioStepKind::SetVar,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: Some("BASE_URL".to_string()),
+            value: Some(json!("https://prod.example.com")),
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+        });
+        let err_pre_setvar = check_non_loopback_high_load_gate(
+            &pre_setvar_proj,
+            &pre_setvar_proj.load_plans[0],
+            &pre_setvar_proj.scenarios[0],
+            Some("local-mock"),
+            &BTreeMap::new(),
+            Some(8787),
+            false,
+        )
+        .expect_err("api.pre_steps SetVar mutating BASE_URL must be blocked");
+        assert_eq!(err_pre_setvar.code, "desktop.load_confirm_required");
+        assert!(err_pre_setvar.message_en.contains("prod.example.com"));
+
+        // 4. `api.pre_steps` extract rule writing BASE_URL is detected.
+        let mut pre_extract_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        pre_extract_proj.apis[0].pre_steps.push(ScenarioStepSpec {
+            id: "pre-extract".to_string(),
+            kind: ScenarioStepKind::SetVar,
+            api_key: None,
+            operation_key: None,
+            override_body: None,
+            var_name: Some("TMP".to_string()),
+            value: Some(json!("ok")),
+            delay_ms: None,
+            extract: vec![simmock_protocol::ExtractRuleSpec {
+                var: "base_url".to_string(),
+                source: "jsonpath".to_string(),
+                expr: "$.endpoint".to_string(),
+            }],
+            assertions: Vec::new(),
+        });
+        let err_pre_extract = check_non_loopback_high_load_gate(
+            &pre_extract_proj,
+            &pre_extract_proj.load_plans[0],
+            &pre_extract_proj.scenarios[0],
+            Some("local-mock"),
+            &BTreeMap::new(),
+            Some(8787),
+            false,
+        )
+        .expect_err("api.pre_steps extract mutating BASE_URL must be blocked");
+        assert_eq!(err_pre_extract.code, "desktop.load_confirm_required");
+
+        // 5. `api.post_steps` BankOp capture_rules writing BASE_URL is detected.
+        let mut post_bank_proj = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            10,
+            200,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        post_bank_proj
+            .bank
+            .operations
+            .push(simmock_protocol::BankOperationSpec {
+                key: "op_fetch_endpoint".to_string(),
+                name: "Fetch Endpoint".to_string(),
+                op_type: simmock_protocol::BankOperationType::DbQuery,
+                datasource_key: "ds_local".to_string(),
+                sql_text: Some("SELECT endpoint FROM targets LIMIT 1".to_string()),
+                redis_command: None,
+                redis_args: None,
+                timeout_ms: 1_000,
+                max_rows: Some(1),
+                is_write: false,
+                capture_rules: vec![simmock_protocol::CaptureRuleSpec {
+                    var: "BASE_URL".to_string(),
+                    path: "$.rows[0].endpoint".to_string(),
+                }],
+            });
+        post_bank_proj.apis[0].post_steps.push(ScenarioStepSpec {
+            id: "post-bank-capture".to_string(),
+            kind: ScenarioStepKind::BankOp,
+            api_key: None,
+            operation_key: Some("op_fetch_endpoint".to_string()),
+            override_body: None,
+            var_name: None,
+            value: None,
+            delay_ms: None,
+            extract: Vec::new(),
+            assertions: Vec::new(),
+        });
+        let err_post_bank = check_non_loopback_high_load_gate(
+            &post_bank_proj,
+            &post_bank_proj.load_plans[0],
+            &post_bank_proj.scenarios[0],
+            Some("local-mock"),
+            &BTreeMap::new(),
+            Some(8787),
+            false,
+        )
+        .expect_err("api.post_steps BankOp capture_rules writing BASE_URL must be blocked");
+        assert_eq!(err_post_bank.code, "desktop.load_confirm_required");
+    }
+
+    #[tokio::test]
+    async fn secret_scrubbing_sorts_longest_first_and_strips_secret_var_and_object_keys() {
+        let tmp = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(tmp.path().join("vault"));
+        vault
+            .set_secret("env/local-mock", "SHORT_TOK", "tok")
+            .expect("set short secret");
+        vault
+            .set_secret("env/local-mock", "LONG_TOK", "tok_prod_secret")
+            .expect("set long secret");
+
+        let mut project = make_load_test_project(
+            "http://127.0.0.1:8787",
+            None,
+            2,
+            1,
+            None,
+            LoadProfileMode::FixedVu,
+        );
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "SHORT_TOK".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: "Short".to_string(),
+        });
+        project.environments[0].variables.push(EnvVariableSpec {
+            key: "LONG_TOK".to_string(),
+            default_value: None,
+            is_secret: true,
+            description: "Long".to_string(),
+        });
+
+        let injection = collect_worker_secret_injection(
+            &vault,
+            &project,
+            &project.scenarios[0],
+            Some("local-mock"),
+        )
+        .await
+        .expect("collect secrets");
+
+        assert_eq!(
+            injection.secret_values,
+            vec!["tok_prod_secret".to_string(), "tok".to_string()]
+        );
+
+        let raw = "upstream rejected tok_prod_secret and tok";
+        let scrubbed = scrub_explicit_secrets(raw, &injection.secret_values);
+        assert_eq!(scrubbed, "upstream rejected [REDACTED] and [REDACTED]");
+        assert!(!scrubbed.contains("_prod_secret"));
+        assert!(!scrubbed.contains("tok"));
+
+        // Direct call with unsorted slice also scrubs longest-first without substring residue.
+        let unsorted = vec!["tok".to_string(), "tok_prod_secret".to_string()];
+        let scrubbed_unsorted = scrub_explicit_secrets(raw, &unsorted);
+        assert_eq!(
+            scrubbed_unsorted,
+            "upstream rejected [REDACTED] and [REDACTED]"
+        );
+
+        // `strip_secret_vars` drops top-level secret-bearing keys and nested object keys.
+        let mut vars = BTreeMap::new();
+        vars.insert("safe_key".to_string(), json!("safe_value"));
+        vars.insert("header_tok_prod_secret".to_string(), json!("innocent"));
+        vars.insert(
+            "nested_obj".to_string(),
+            json!({ "key_with_tok_prod_secret": 123 }),
+        );
+        let stripped = strip_secret_vars(&vars, &HashSet::new(), &injection.secret_values);
+        assert_eq!(stripped.len(), 1);
+        assert_eq!(stripped.get("safe_key"), Some(&json!("safe_value")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_all_interrupts_in_flight_handshake_and_waits_for_child_reap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = CLI_ENV_LOCK.write().await;
+
+        let (_tmp, runtime, manager, ws_id) = setup_runtime_and_workspace(|port| {
+            make_load_test_project(
+                &format!("http://127.0.0.1:{port}"),
+                None,
+                10,
+                1,
+                None,
+                LoadProfileMode::FixedVu,
+            )
+        })
+        .await;
+
+        let hang_dir = TempDir::new().expect("tempdir");
+        let pid_file = hang_dir.path().join("worker.pid");
+        let hang_cli = hang_dir.path().join("simmock-cli");
+        let script = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        );
+        fs::write(&hang_cli, script.as_bytes()).expect("write hanging cli script");
+        fs::set_permissions(&hang_cli, fs::Permissions::from_mode(0o755))
+            .expect("chmod hanging cli");
+
+        let _override = EnvVarGuard::set("SIMMOCK_CLI_PATH", hang_cli.as_os_str());
+
+        let manager_for_start = manager.clone();
+        let ws_id_for_start = ws_id.clone();
+        let start_handle = tokio::spawn(async move {
+            let (tx, _rx) = mpsc::channel::<LoadStreamEvent>(8);
+            manager_for_start
+                .start_load_run(
+                    LoadStartRequest {
+                        workspace_id: ws_id_for_start,
+                        plan_id: "plan-ping".to_string(),
+                        env_slug: None,
+                        confirm_non_loopback: false,
+                        request_timeout_ms: None,
+                        extra_vars: BTreeMap::new(),
+                    },
+                    tx,
+                )
+                .await
+        });
+
+        // Wait until the hanging child process has started and written its PID (inside Ready handshake).
+        let child_pid = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(raw) = fs::read_to_string(&pid_file) {
+                    if let Ok(pid) = raw.trim().parse::<u32>() {
+                        return pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("hanging worker wrote its PID");
+        assert!(is_pid_alive(child_pid), "hanging worker should be alive during handshake");
+
+        // Trigger concurrent shutdown_all(): must interrupt the 5s handshake immediately and reap child.
+        let shutdown_started = Instant::now();
+        manager.shutdown_all().await;
+        let shutdown_elapsed = shutdown_started.elapsed();
+        assert!(
+            shutdown_elapsed < Duration::from_secs(2),
+            "shutdown_all should interrupt handshake immediately instead of waiting 5s: {shutdown_elapsed:?}"
+        );
+        assert!(
+            !is_pid_alive(child_pid),
+            "in-flight worker PID {child_pid} must be reaped before shutdown_all returns"
+        );
+        assert!(manager.list_active_runs().is_empty());
+
+        let start_err = start_handle
+            .await
+            .expect("join start_load_run task")
+            .expect_err("interrupted start_load_run must return runtime_shutdown");
+        assert_eq!(start_err.code, "desktop.runtime_shutdown");
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_missing_env_slug_returns_not_found() {
+        let _env_guard = CLI_ENV_LOCK.read().await;
+
+        let (_tmp, runtime, manager, ws_id) = setup_runtime_and_workspace(|port| {
+            make_load_test_project(
+                &format!("http://127.0.0.1:{port}"),
+                None,
+                2,
+                1,
+                None,
+                LoadProfileMode::FixedVu,
+            )
+        })
+        .await;
+
+        let (tx, _rx) = mpsc::channel::<LoadStreamEvent>(8);
+        let err = manager
+            .start_load_run(
+                LoadStartRequest {
+                    workspace_id: ws_id,
+                    plan_id: "plan-ping".to_string(),
+                    env_slug: Some("missing-env-slug".to_string()),
+                    confirm_non_loopback: false,
+                    request_timeout_ms: None,
+                    extra_vars: BTreeMap::new(),
+                },
+                tx,
+            )
+            .await
+            .expect_err("missing explicit env_slug must return not_found");
+        assert_eq!(err.code, "desktop.not_found");
+        assert!(err.message_en.is_ascii());
+        assert!(err.message_en.contains("missing-env-slug"));
+
+        manager.shutdown_all().await;
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn stop_run_returns_within_two_seconds_even_with_slow_teardown_steps() {
+        let _env_guard = CLI_ENV_LOCK.read().await;
+
+        let (_tmp, runtime, manager, ws_id) = setup_runtime_and_workspace(|port| {
+            let mut project = make_load_test_project(
+                &format!("http://127.0.0.1:{port}"),
+                None,
+                30,
+                2,
+                None,
+                LoadProfileMode::FixedVu,
+            );
+            project.scenarios[0].teardown_steps.push(ScenarioStepSpec {
+                id: "slow-teardown-delay".to_string(),
+                kind: ScenarioStepKind::Delay,
+                api_key: None,
+                operation_key: None,
+                override_body: None,
+                var_name: None,
+                value: None,
+                delay_ms: Some(1_800),
+                extract: Vec::new(),
+                assertions: Vec::new(),
+            });
+            project
+        })
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<LoadStreamEvent>(64);
+        let receipt = manager
+            .start_load_run(
+                LoadStartRequest {
+                    workspace_id: ws_id,
+                    plan_id: "plan-ping".to_string(),
+                    env_slug: None,
+                    confirm_non_loopback: false,
+                    request_timeout_ms: Some(3_000),
+                    extra_vars: BTreeMap::new(),
+                },
+                tx,
+            )
+            .await
+            .expect("start load run with slow teardown");
+
+        let child_pid = manager
+            .active_run_pid(&receipt.run_id)
+            .expect("active run has PID");
+        let first_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("receive Started")
+            .expect("channel open");
+        assert!(matches!(first_ev, LoadStreamEvent::Started { .. }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // `stop_run` must return immediately once the child is reaped, not blocked by the 1.8s teardown.
+        let stop_started = Instant::now();
+        let stopped = manager
+            .stop_run(&receipt.run_id)
+            .await
+            .expect("stop_run succeeds");
+        let stop_elapsed = stop_started.elapsed();
+        assert!(stopped);
+        assert!(
+            stop_elapsed < Duration::from_millis(1_600),
+            "stop_run must not block on 1.8s teardown_steps: {stop_elapsed:?}"
+        );
+        assert!(manager.list_active_runs().is_empty());
+        assert!(!is_pid_alive(child_pid));
+
+        // `shutdown_all` awaits full teardown completion cleanly.
+        manager.shutdown_all().await;
+        let mut saw_stopped = false;
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            if matches!(ev, LoadStreamEvent::Stopped { .. }) {
+                saw_stopped = true;
+                break;
+            }
+        }
+        assert!(saw_stopped, "expected Stopped event after teardown completed");
+
         runtime.shutdown_all().await;
     }
 }
