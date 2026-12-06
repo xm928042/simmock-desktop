@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -110,11 +111,13 @@ pub struct WorkspaceChangedEvent {
 
 struct WorkspaceWatchHandle {
     _watcher: RecommendedWatcher,
+    active: Arc<AtomicBool>,
     debounce_task: JoinHandle<()>,
 }
 
 impl Drop for WorkspaceWatchHandle {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::SeqCst);
         self.debounce_task.abort();
     }
 }
@@ -244,8 +247,13 @@ impl WorkspaceWatcher {
         let (raw_tx, raw_rx) = mpsc::unbounded_channel::<String>();
         let tracker = self.inner.tracker.clone();
         let callback_root = canonical_root.clone();
+        let active = Arc::new(AtomicBool::new(true));
+        let callback_active = active.clone();
 
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if !callback_active.load(Ordering::SeqCst) {
+                return;
+            }
             let Ok(event) = res else {
                 return;
             };
@@ -300,10 +308,12 @@ impl WorkspaceWatcher {
         let debounce = self.inner.debounce;
         let event_tx = self.inner.event_tx.clone();
         let task_ws_id = workspace_id.clone();
+        let task_active = active.clone();
         let debounce_task = runtime.spawn(run_debounce_loop(
             task_ws_id,
             display_root,
             debounce,
+            task_active,
             raw_rx,
             event_tx,
         ));
@@ -317,6 +327,7 @@ impl WorkspaceWatcher {
             workspace_id,
             WorkspaceWatchHandle {
                 _watcher: watcher,
+                active,
                 debounce_task,
             },
         );
@@ -331,7 +342,12 @@ impl WorkspaceWatcher {
             .handles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(workspace_id).is_some()
+        if let Some(handle) = guard.remove(workspace_id) {
+            handle.active.store(false, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
     }
 
     /// Stops all active workspace watchers immediately.
@@ -341,6 +357,9 @@ impl WorkspaceWatcher {
             .handles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in guard.values() {
+            handle.active.store(false, Ordering::SeqCst);
+        }
         guard.clear();
     }
 }
@@ -349,6 +368,7 @@ async fn run_debounce_loop(
     workspace_id: String,
     root_path: PathBuf,
     debounce: Duration,
+    active: Arc<AtomicBool>,
     mut raw_rx: mpsc::UnboundedReceiver<String>,
     event_tx: broadcast::Sender<WorkspaceChangedEvent>,
 ) {
@@ -358,10 +378,16 @@ async fn run_debounce_loop(
     let mut timer_active = false;
 
     loop {
+        if !active.load(Ordering::SeqCst) {
+            break;
+        }
         tokio::select! {
             maybe_rel = raw_rx.recv() => {
                 match maybe_rel {
                     Some(rel) => {
+                        if !active.load(Ordering::SeqCst) {
+                            break;
+                        }
                         pending.insert(rel);
                         timer.as_mut().reset(tokio::time::Instant::now() + debounce);
                         timer_active = true;
@@ -371,9 +397,15 @@ async fn run_debounce_loop(
             }
             () = &mut timer, if timer_active => {
                 timer_active = false;
+                if !active.load(Ordering::SeqCst) {
+                    break;
+                }
                 if !pending.is_empty() {
                     let changed_relative_paths: Vec<String> = pending.iter().cloned().collect();
                     pending.clear();
+                    if !active.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let evt = WorkspaceChangedEvent {
                         workspace_id: workspace_id.clone(),
                         root_path: root_path.clone(),
@@ -479,7 +511,7 @@ mod tests {
             let link_dir = temp.path().join("linked");
             std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
 
-            let tracker = SelfWriteTracker::new(Duration::from_millis(80));
+            let tracker = SelfWriteTracker::new(Duration::from_millis(250));
             let via_link = link_dir.join("new_sub").join("orders.api.json");
             let via_real = real_dir.join("new_sub").join("orders.api.json");
 
@@ -492,7 +524,7 @@ mod tests {
             assert!(tracker.is_suppressed(&via_real));
             assert!(tracker.is_suppressed(&via_link));
 
-            std::thread::sleep(Duration::from_millis(110));
+            std::thread::sleep(Duration::from_millis(300));
             assert!(!tracker.is_suppressed(&via_real));
         }
 

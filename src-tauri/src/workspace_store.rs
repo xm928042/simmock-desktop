@@ -603,6 +603,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
             )
         })?;
         validate_project_secrets(&project).map_err(DesktopHostError::from)?;
+        validate_project_directory_paths(&project.directories, &project.apis)?;
+        validate_assets_manifest_paths(&canonical_root, &project.assets_manifest)?;
 
         let mut parse_errors = Vec::new();
         let proto_sources =
@@ -637,6 +639,9 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
             ),
         ));
     }
+    for dir in &manifest.directories {
+        let _ = sanitize_logical_directory_segments(dir)?;
+    }
 
     let mut parse_errors = Vec::new();
     let environments = load_split_environments(&canonical_root, &mut parse_errors)?;
@@ -645,6 +650,9 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     let scenarios = load_split_scenarios(&canonical_root, &mut parse_errors)?;
     let load_plans = load_split_load_plans(&canonical_root, &mut parse_errors)?;
     let assets_manifest = load_split_assets_manifest(&canonical_root, &mut parse_errors)?;
+
+    validate_project_directory_paths(&manifest.directories, &apis)?;
+    validate_assets_manifest_paths(&canonical_root, &assets_manifest)?;
 
     let project = SimMockProjectEnvelope {
         format: manifest.format,
@@ -835,9 +843,24 @@ fn load_split_apis(
     let Some(apis_dir) = resolve_optional_existing_dir(canonical_root, "apis")? else {
         return Ok(Vec::new());
     };
+    let canonical_apis_root = fs::canonicalize(&apis_dir).map_err(|err| {
+        DesktopHostError::io(
+            "无法解析工作区 apis 根目录",
+            "Failed to resolve workspace apis root directory",
+            err,
+        )
+    })?;
 
     let mut api_files = Vec::new();
-    collect_recursive_api_files(canonical_root, &apis_dir, &mut api_files)?;
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canonical_apis_root.clone());
+    collect_recursive_api_files(
+        canonical_root,
+        &canonical_apis_root,
+        &canonical_apis_root,
+        &mut visited_dirs,
+        &mut api_files,
+    )?;
     api_files.sort_by(|(a, _), (b, _)| a.cmp(b));
 
     let mut loaded: Vec<(i32, String, ApiSpec)> = Vec::new();
@@ -1126,6 +1149,29 @@ fn load_split_assets_manifest(
     }
 }
 
+fn validate_assets_manifest_paths(
+    canonical_root: &Path,
+    entries: &[AssetManifestEntry],
+) -> Result<(), DesktopHostError> {
+    for entry in entries {
+        let _ = resolve_safe_workspace_path(canonical_root, &entry.relative_path)?;
+    }
+    Ok(())
+}
+
+fn validate_project_directory_paths(
+    directories: &[String],
+    apis: &[ApiSpec],
+) -> Result<(), DesktopHostError> {
+    for dir in directories {
+        let _ = sanitize_logical_directory_segments(dir)?;
+    }
+    for api in apis {
+        let _ = sanitize_logical_directory_segments(&api.directory_path)?;
+    }
+    Ok(())
+}
+
 fn load_manifest_proto_sources(
     canonical_root: &Path,
     project: &SimMockProjectEnvelope,
@@ -1405,7 +1451,9 @@ fn collect_flat_files_with_suffix(
 
 fn collect_recursive_api_files(
     canonical_root: &Path,
+    canonical_apis_root: &Path,
     dir: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), DesktopHostError> {
     let mut entries = Vec::new();
@@ -1432,6 +1480,13 @@ fn collect_recursive_api_files(
             .strip_prefix(canonical_root)
             .map(path_to_slash_string)
             .unwrap_or_else(|_| path.display().to_string());
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            DesktopHostError::io(
+                format!("无法读取 API 路径元数据 `{rel_path}`"),
+                format!("Failed to inspect API path metadata `{rel_path}`"),
+                err,
+            )
+        })?;
         ensure_path_contained_for_read(canonical_root, &path, &rel_path)?;
 
         let file_name = path
@@ -1439,12 +1494,53 @@ fn collect_recursive_api_files(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        if path.is_dir() {
+        if meta.file_type().is_symlink() {
+            if path.is_dir() {
+                return Err(invalid_workspace_path_error(
+                    format!(
+                        "检测到 API 目录下存在符号链接目录 `{rel_path}`，为防止循环递归或目录越界已拒绝"
+                    ),
+                    format!(
+                        "Directory symlink `{rel_path}` inside apis/ is rejected to prevent recursive loops or directory escape"
+                    ),
+                ));
+            }
+            if path.is_file() && file_name.ends_with(".api.json") {
+                out.push((rel_path, path));
+            }
+            continue;
+        }
+
+        if meta.is_dir() {
             if file_name.ends_with(".stubs") {
                 continue;
             }
-            collect_recursive_api_files(canonical_root, &path, out)?;
-        } else if path.is_file() && file_name.ends_with(".api.json") {
+            let canonical_dir = fs::canonicalize(&path).map_err(|err| {
+                invalid_workspace_path_error(
+                    format!("无法解析 API 子目录 `{rel_path}`：{err}"),
+                    format!("Failed to resolve API subdirectory `{rel_path}`: {err}"),
+                )
+            })?;
+            if !canonical_dir.starts_with(canonical_apis_root) {
+                return Err(invalid_workspace_path_error(
+                    format!("检测到 API 子目录 `{rel_path}` 逃逸出 apis/ 根目录"),
+                    format!("API subdirectory `{rel_path}` escapes apis/ root directory"),
+                ));
+            }
+            if !visited_dirs.insert(canonical_dir) {
+                return Err(invalid_workspace_path_error(
+                    format!("检测到 API 目录循环引用 `{rel_path}`"),
+                    format!("Recursive API directory cycle detected at `{rel_path}`"),
+                ));
+            }
+            collect_recursive_api_files(
+                canonical_root,
+                canonical_apis_root,
+                &path,
+                visited_dirs,
+                out,
+            )?;
+        } else if meta.is_file() && file_name.ends_with(".api.json") {
             out.push((rel_path, path));
         }
     }
@@ -2938,5 +3034,201 @@ mod tests {
             loaded.parse_errors[0].error.code,
             "protocol.secret_plaintext_forbidden"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_directory_symlink_loops_and_parent_escapes_in_apis() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let ws_self = temp.path().join("ws-self-loop");
+        let project = create_default_project("loop", "Loop", 8787);
+        save_workspace(&ws_self, &project, None).expect("save clean ws");
+
+        std::os::unix::fs::symlink(".", ws_self.join("apis/self")).expect("create self loop");
+        let err_self = load_workspace(&ws_self).expect_err("must reject apis/self -> . loop");
+        assert_eq!(err_self.code, "desktop.invalid_workspace_path");
+
+        let ws_up = temp.path().join("ws-up-loop");
+        save_workspace(&ws_up, &project, None).expect("save clean ws");
+        std::os::unix::fs::symlink("..", ws_up.join("apis/up")).expect("create parent link");
+        let err_up = load_workspace(&ws_up).expect_err("must reject apis/up -> .. link");
+        assert_eq!(err_up.code, "desktop.invalid_workspace_path");
+    }
+
+    #[test]
+    fn validates_all_assets_manifest_entries_on_split_and_monolithic_loads() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+
+        // 1. Split layout: malicious DatasetCsv traversal in assets/assets.json.
+        let ws_split = temp.path().join("ws-split-csv");
+        let project = create_default_project("csv", "CSV", 8787);
+        save_workspace(&ws_split, &project, None).expect("save split ws");
+        let malicious_manifest = vec![AssetManifestEntry {
+            asset_key: "bad-csv".to_string(),
+            kind: AssetKind::DatasetCsv,
+            relative_path: "../../etc/passwd".to_string(),
+            sha256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string(),
+            size_bytes: 16,
+            mime_type: "text/csv".to_string(),
+        }];
+        fs::write(
+            ws_split.join("assets/assets.json"),
+            to_pretty_json_deterministic(&malicious_manifest).expect("json"),
+        )
+        .expect("write malicious assets.json");
+        let err_split =
+            load_workspace(&ws_split).expect_err("split load must reject traversal DatasetCsv");
+        assert_eq!(err_split.code, "desktop.invalid_workspace_path");
+
+        // 2. Monolithic layout: malicious DatasetCsv traversal in simmock.project.json.
+        let ws_mono = temp.path().join("ws-mono-csv");
+        fs::create_dir_all(&ws_mono).expect("create mono dir");
+        let mut mono_proj = create_default_project("csv-mono", "CSV Mono", 8787);
+        mono_proj.assets_manifest = malicious_manifest;
+        fs::write(
+            ws_mono.join("simmock.project.json"),
+            to_pretty_json_deterministic(&mono_proj).expect("json"),
+        )
+        .expect("write mono project");
+        let err_mono =
+            load_workspace(&ws_mono).expect_err("monolithic load must reject traversal DatasetCsv");
+        assert_eq!(err_mono.code, "desktop.invalid_workspace_path");
+
+        // 3. Escaping symlink on DatasetCsv in both layouts.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside-csv");
+            fs::create_dir_all(&outside).expect("create outside");
+            fs::write(outside.join("secret.csv"), "a,b\n1,2\n").expect("write outside csv");
+
+            let ws_sym = temp.path().join("ws-split-sym-csv");
+            save_workspace(&ws_sym, &project, None).expect("save split ws");
+            let sym_manifest = vec![AssetManifestEntry {
+                asset_key: "sym-csv".to_string(),
+                kind: AssetKind::DatasetCsv,
+                relative_path: "datasets/escape.csv".to_string(),
+                sha256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    .to_string(),
+                size_bytes: 8,
+                mime_type: "text/csv".to_string(),
+            }];
+            fs::write(
+                ws_sym.join("assets/assets.json"),
+                to_pretty_json_deterministic(&sym_manifest).expect("json"),
+            )
+            .expect("write sym manifest");
+            std::os::unix::fs::symlink(
+                outside.join("secret.csv"),
+                ws_sym.join("datasets/escape.csv"),
+            )
+            .expect("create escaping csv symlink");
+            let err_sym = load_workspace(&ws_sym)
+                .expect_err("split load must reject escaping DatasetCsv symlink");
+            assert_eq!(err_sym.code, "desktop.invalid_workspace_path");
+
+            let ws_mono_sym = temp.path().join("ws-mono-sym-csv");
+            fs::create_dir_all(ws_mono_sym.join("datasets")).expect("create datasets dir");
+            let mut mono_sym_proj = create_default_project("sym-mono", "Sym Mono", 8787);
+            mono_sym_proj.assets_manifest = sym_manifest;
+            fs::write(
+                ws_mono_sym.join("simmock.project.json"),
+                to_pretty_json_deterministic(&mono_sym_proj).expect("json"),
+            )
+            .expect("write mono sym project");
+            std::os::unix::fs::symlink(
+                outside.join("secret.csv"),
+                ws_mono_sym.join("datasets/escape.csv"),
+            )
+            .expect("create escaping mono csv symlink");
+            let err_mono_sym = load_workspace(&ws_mono_sym)
+                .expect_err("monolithic load must reject escaping DatasetCsv symlink");
+            assert_eq!(err_mono_sym.code, "desktop.invalid_workspace_path");
+        }
+    }
+
+    #[test]
+    fn validates_directories_and_api_directory_path_on_split_and_monolithic_loads() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+
+        // 1. Split layout: malicious `directories` in simmock.project.json.
+        let ws_split_dirs = temp.path().join("ws-split-bad-dirs");
+        let base_proj = create_default_project("dirs", "Dirs", 8787);
+        save_workspace(&ws_split_dirs, &base_proj, None).expect("save clean ws");
+        let mut manifest_val: Value = serde_json::from_str(
+            &fs::read_to_string(ws_split_dirs.join("simmock.project.json")).expect("read"),
+        )
+        .expect("parse");
+        manifest_val["directories"] = json!(["../../escape"]);
+        fs::write(
+            ws_split_dirs.join("simmock.project.json"),
+            to_pretty_json_deterministic(&manifest_val).expect("json"),
+        )
+        .expect("write bad manifest");
+        let err = load_workspace(&ws_split_dirs)
+            .expect_err("split load must reject traversal in directories");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
+
+        // 2. Split layout: malicious `directory_path` in an `.api.json`.
+        let ws_split_api = temp.path().join("ws-split-bad-api-dir");
+        save_workspace(&ws_split_api, &base_proj, None).expect("save clean ws");
+        let bad_api = json!({
+            "protocol": "http",
+            "directory_path": "../../escape",
+            "method": "GET",
+            "path": "/ok",
+            "match_type": "exact",
+            "name": "Bad Dir"
+        });
+        fs::write(
+            ws_split_api.join("apis/bad.api.json"),
+            to_pretty_json_deterministic(&bad_api).expect("json"),
+        )
+        .expect("write bad api");
+        let err = load_workspace(&ws_split_api)
+            .expect_err("split load must reject traversal in api.directory_path");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
+
+        // 3. Monolithic layout: malicious `directories`.
+        let ws_mono_dirs = temp.path().join("ws-mono-bad-dirs");
+        fs::create_dir_all(&ws_mono_dirs).expect("mkdir");
+        let mut mono_dirs = create_default_project("mdirs", "Mono Dirs", 8787);
+        mono_dirs.directories = vec!["../../escape".to_string()];
+        fs::write(
+            ws_mono_dirs.join("simmock.project.json"),
+            to_pretty_json_deterministic(&mono_dirs).expect("json"),
+        )
+        .expect("write mono");
+        let err = load_workspace(&ws_mono_dirs)
+            .expect_err("monolithic load must reject traversal in directories");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
+
+        // 4. Monolithic layout: malicious `api.directory_path`.
+        let ws_mono_api = temp.path().join("ws-mono-bad-api-dir");
+        fs::create_dir_all(&ws_mono_api).expect("mkdir");
+        let mut mono_api = create_default_project("mapi", "Mono API", 8787);
+        mono_api.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: "../../escape".to_string(),
+            method: "GET".to_string(),
+            path: "/ok".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Bad".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: Vec::new(),
+        });
+        fs::write(
+            ws_mono_api.join("simmock.project.json"),
+            to_pretty_json_deterministic(&mono_api).expect("json"),
+        )
+        .expect("write mono api");
+        let err = load_workspace(&ws_mono_api)
+            .expect_err("monolithic load must reject traversal in api.directory_path");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
     }
 }
