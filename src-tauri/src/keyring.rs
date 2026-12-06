@@ -130,8 +130,15 @@ impl KeyringVault {
             if self.vault_file_path().exists() {
                 let mut store = self.load_encrypted_store()?;
                 if remove_from_store(&mut store, scope, key) {
-                    self.save_encrypted_store(&store)?;
+                    if store.is_empty() {
+                        remove_file_if_exists(&self.vault_file_path())?;
+                        guard.fallback_active = false;
+                    } else {
+                        self.save_encrypted_store(&store)?;
+                    }
                 }
+            } else {
+                guard.fallback_active = false;
             }
         } else {
             guard.fallback_active = true;
@@ -143,13 +150,14 @@ impl KeyringVault {
             self.save_encrypted_store(&store)?;
         }
 
-        guard
-            .index
+        let mut next_index = guard.index.clone();
+        next_index
             .scopes
             .entry(scope.to_string())
             .or_default()
             .insert(key.to_string());
-        self.save_key_index(&guard.index)?;
+        self.save_key_index(&next_index)?;
+        guard.index = next_index;
 
         Ok(stored_in_os)
     }
@@ -170,17 +178,26 @@ impl KeyringVault {
         if self.vault_file_path().exists() {
             let mut store = self.load_encrypted_store()?;
             if remove_from_store(&mut store, scope, key) {
-                self.save_encrypted_store(&store)?;
+                if store.is_empty() {
+                    remove_file_if_exists(&self.vault_file_path())?;
+                    if self.mode == KeyringBackendMode::OsWithEncryptedFallback {
+                        guard.fallback_active = false;
+                    }
+                } else {
+                    self.save_encrypted_store(&store)?;
+                }
             }
         }
 
-        if let Some(keys) = guard.index.scopes.get_mut(scope) {
+        let mut next_index = guard.index.clone();
+        if let Some(keys) = next_index.scopes.get_mut(scope) {
             keys.remove(key);
             if keys.is_empty() {
-                guard.index.scopes.remove(scope);
+                next_index.scopes.remove(scope);
             }
         }
-        self.save_key_index(&guard.index)?;
+        self.save_key_index(&next_index)?;
+        guard.index = next_index;
 
         Ok(())
     }
@@ -254,7 +271,7 @@ impl KeyringVault {
             ));
         }
 
-        let candidates = parse_secret_ref_candidates(trimmed);
+        let candidates = parse_secret_ref_candidates(trimmed)?;
         for (scope, key) in candidates {
             if let Some(val) = self.get_secret_raw(&scope, &key)? {
                 return Ok(Some(val));
@@ -303,13 +320,28 @@ impl KeyringVault {
     }
 
     fn ensure_data_dir(&self) -> Result<(), DesktopHostError> {
+        let existed = self.data_dir.exists();
         fs::create_dir_all(&self.data_dir).map_err(|err| {
             DesktopHostError::io(
                 "无法创建凭据存储目录",
                 "Failed to create credential data directory",
                 err,
             )
-        })
+        })?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.data_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |err| {
+                    DesktopHostError::io(
+                        "设置凭据存储目录权限失败",
+                        "Failed to set credential data directory permissions",
+                        err,
+                    )
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn load_or_create_master_key(&self) -> Result<[u8; MASTER_KEY_LEN], DesktopHostError> {
@@ -540,7 +572,47 @@ fn remove_from_store(store: &mut SecretStoreMap, scope: &str, key: &str) -> bool
     removed
 }
 
-fn parse_secret_ref_candidates(secret_ref: &str) -> Vec<(String, String)> {
+fn remove_file_if_exists(path: &Path) -> Result<(), DesktopHostError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DesktopHostError::io(
+            "删除空的加密凭据文件失败",
+            "Failed to remove empty encrypted credential file",
+            err,
+        )),
+    }
+}
+
+fn invalid_secret_ref(secret_ref: &str) -> DesktopHostError {
+    DesktopHostError::invalid_input(
+        format!("凭据引用 `{secret_ref}` 格式无效，不能包含空段、尾部斜杠或路径穿越段"),
+        format!(
+            "Invalid secret reference `{secret_ref}`: empty segments, trailing slashes, and traversal segments are forbidden"
+        ),
+    )
+}
+
+fn validate_slash_segments<'a>(
+    raw: &'a str,
+    full_ref: &str,
+) -> Result<Vec<&'a str>, DesktopHostError> {
+    if raw.is_empty() {
+        return Err(invalid_secret_ref(full_ref));
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.trim().is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err(invalid_secret_ref(full_ref));
+    }
+    Ok(segments)
+}
+
+fn parse_secret_ref_candidates(
+    secret_ref: &str,
+) -> Result<Vec<(String, String)>, DesktopHostError> {
     let mut candidates: Vec<(String, String)> = Vec::new();
     let mut push_unique = |scope: String, key: String| {
         if !scope.trim().is_empty()
@@ -551,39 +623,73 @@ fn parse_secret_ref_candidates(secret_ref: &str) -> Vec<(String, String)> {
         }
     };
 
-    if let Some(rest) = secret_ref.strip_prefix("keychain://simmock/") {
-        if let Some((scope, key)) = rest.rsplit_once('/') {
-            push_unique(scope.to_string(), key.to_string());
+    if let Some(rest) = secret_ref.strip_prefix("keychain://") {
+        let Some(path_part) = rest.strip_prefix("simmock/") else {
+            return Err(invalid_secret_ref(secret_ref));
+        };
+        let parts = validate_slash_segments(path_part, secret_ref)?;
+        if parts.len() < 2 {
+            return Err(invalid_secret_ref(secret_ref));
         }
+        let key = parts[parts.len() - 1];
+        let scope = parts[..parts.len() - 1].join("/");
+        push_unique(scope, key.to_string());
         push_unique("refs".to_string(), secret_ref.to_string());
-        return candidates;
+        return Ok(candidates);
     }
 
     if let Some(rest) = secret_ref.strip_prefix("env://") {
-        let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 3 {
-            let key = parts[parts.len() - 1];
-            let env = parts[parts.len() - 2];
-            let project = parts[..parts.len() - 2].join("/");
-            push_unique(format!("env:{project}:{env}"), key.to_string());
-            push_unique(format!("simmock:{project}:{env}"), key.to_string());
-            push_unique(format!("{project}/{env}"), key.to_string());
-        } else if parts.len() == 2 {
-            push_unique(format!("env:{}", parts[0]), parts[1].to_string());
-            push_unique(parts[0].to_string(), parts[1].to_string());
+        let parts = validate_slash_segments(rest, secret_ref)?;
+        if parts.len() < 3 {
+            return Err(invalid_secret_ref(secret_ref));
         }
+        let key = parts[parts.len() - 1];
+        let env = parts[parts.len() - 2];
+        let project = parts[..parts.len() - 2].join("/");
+        push_unique(format!("env:{project}:{env}"), key.to_string());
+        push_unique(format!("simmock:{project}:{env}"), key.to_string());
+        push_unique(format!("{project}/{env}"), key.to_string());
         push_unique("refs".to_string(), secret_ref.to_string());
-        return candidates;
+        return Ok(candidates);
     }
 
-    if let Some((scope, key)) = secret_ref.rsplit_once('/') {
-        push_unique(scope.to_string(), key.to_string());
-    } else if let Some((scope, key)) = secret_ref.rsplit_once(':') {
-        push_unique(scope.to_string(), key.to_string());
+    if secret_ref.contains("://") {
+        return Err(invalid_secret_ref(secret_ref));
     }
 
+    if secret_ref.contains('/') {
+        let parts = validate_slash_segments(secret_ref, secret_ref)?;
+        if parts.len() < 2 {
+            return Err(invalid_secret_ref(secret_ref));
+        }
+        let key = parts[parts.len() - 1];
+        let scope = parts[..parts.len() - 1].join("/");
+        push_unique(scope, key.to_string());
+        push_unique("refs".to_string(), secret_ref.to_string());
+        return Ok(candidates);
+    }
+
+    if secret_ref.contains(':') {
+        let parts: Vec<&str> = secret_ref.split(':').collect();
+        if parts.len() < 2
+            || parts
+                .iter()
+                .any(|seg| seg.trim().is_empty() || *seg == "." || *seg == "..")
+        {
+            return Err(invalid_secret_ref(secret_ref));
+        }
+        let key = parts[parts.len() - 1];
+        let scope = parts[..parts.len() - 1].join(":");
+        push_unique(scope, key.to_string());
+        push_unique("refs".to_string(), secret_ref.to_string());
+        return Ok(candidates);
+    }
+
+    if secret_ref == "." || secret_ref == ".." {
+        return Err(invalid_secret_ref(secret_ref));
+    }
     push_unique("refs".to_string(), secret_ref.to_string());
-    candidates
+    Ok(candidates)
 }
 
 fn load_key_index(path: &Path) -> Option<VaultKeyIndex> {
@@ -696,22 +802,29 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new().expect("tempdir");
-        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+        let nested_dir = dir.path().join("vault-data");
+        let vault = KeyringVault::encrypted_only(nested_dir.clone());
         vault
             .set_secret("proj", "API_TOKEN", "top-secret-token")
             .expect("set secret");
 
-        let key_mode = fs::metadata(dir.path().join(VAULT_KEY_NAME))
+        let dir_mode = fs::metadata(&nested_dir)
+            .expect("dir metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let key_mode = fs::metadata(nested_dir.join(VAULT_KEY_NAME))
             .expect("key metadata")
             .permissions()
             .mode()
             & 0o777;
-        let enc_mode = fs::metadata(dir.path().join(VAULT_FILE_NAME))
+        let enc_mode = fs::metadata(nested_dir.join(VAULT_FILE_NAME))
             .expect("enc metadata")
             .permissions()
             .mode()
             & 0o777;
 
+        assert_eq!(dir_mode, 0o700);
         assert_eq!(key_mode, 0o600);
         assert_eq!(enc_mode, 0o600);
     }
@@ -854,6 +967,7 @@ mod tests {
             .expect("delete");
         assert!(!vault.has_secret("simmock:demo:dev", "API_KEY"));
         assert!(vault.list_secret_keys("simmock:demo:dev").is_empty());
+        assert!(!dir.path().join(VAULT_FILE_NAME).exists());
         assert_eq!(
             vault
                 .get_secret_raw("simmock:demo:dev", "API_KEY")
@@ -869,6 +983,48 @@ mod tests {
                 .expect("read after reload"),
             None
         );
+    }
+
+    #[test]
+    fn rejects_malformed_secret_refs_consistently() {
+        let dir = TempDir::new().expect("tempdir");
+        let vault = KeyringVault::encrypted_only(dir.path().to_path_buf());
+
+        for malformed in [
+            "",
+            "   ",
+            "keychain://simmock/",
+            "keychain://simmock/only-one",
+            "keychain://simmock/checkout-core/ds-orders-mysql/",
+            "keychain://simmock/checkout-core//ds-orders-mysql",
+            "keychain://simmock/../escape/key",
+            "keychain://other/scope/key",
+            "env://",
+            "env://proj",
+            "env://proj/only-two",
+            "env://proj/dev/API_KEY/",
+            "env://proj//dev/API_KEY",
+            "env://proj/../API_KEY",
+            "unknown://a/b",
+            "scope/",
+            "/key",
+            "scope//key",
+            "../key",
+            "scope/..",
+            "scope:",
+            ":key",
+            "scope::key",
+            "..",
+            ".",
+        ] {
+            let err = vault
+                .resolve_secret_ref(malformed)
+                .expect_err(&format!("malformed ref `{malformed}` must be rejected"));
+            assert_eq!(
+                err.code, "desktop.invalid_input",
+                "unexpected code for `{malformed}`: {err}"
+            );
+        }
     }
 
     #[test]

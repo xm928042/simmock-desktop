@@ -5,6 +5,7 @@ pub mod error;
 pub mod keyring;
 pub mod tray;
 
+use error::DesktopHostError;
 use keyring::KeyringVault;
 use tauri::{Manager, WindowEvent};
 use tray::TrayState;
@@ -38,10 +39,13 @@ pub fn run() {
             let tray = handle.state::<TrayState>().inner().clone();
             let _ = tray.build_tray(&handle);
 
-            let data_dir = handle
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("simmock-desktop"));
+            let data_dir = handle.path().app_data_dir().map_err(|err| {
+                Box::new(DesktopHostError::io(
+                    "无法解析应用私有数据目录",
+                    "Failed to resolve application private data directory",
+                    err,
+                )) as Box<dyn std::error::Error>
+            })?;
             let keyring_vault = KeyringVault::with_data_dir(data_dir);
             app.manage(keyring_vault);
 

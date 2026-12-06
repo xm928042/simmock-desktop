@@ -62,10 +62,13 @@ pub fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopH
 
 #[tauri::command]
 pub fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("simmock-desktop"));
+    let data_dir = app.path().app_data_dir().map_err(|e| {
+        DesktopHostError::io(
+            "无法解析应用私有数据目录",
+            "Failed to resolve application private data directory",
+            e,
+        )
+    })?;
     let logs = data_dir.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| {
         DesktopHostError::io(
@@ -81,22 +84,38 @@ pub fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
 }
 
 #[tauri::command]
-pub fn set_secret(
+pub async fn set_secret(
     vault: State<'_, KeyringVault>,
     scope: String,
     key: String,
     value: String,
 ) -> Result<bool, DesktopHostError> {
-    vault.set_secret(&scope, &key, &value)
+    let vault = vault.inner().clone();
+    tokio::task::spawn_blocking(move || vault.set_secret(&scope, &key, &value))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存系统凭据任务异常中断：{err}"),
+                format!("Blocking credential save task failed: {err}"),
+            )
+        })?
 }
 
 #[tauri::command]
-pub fn delete_secret(
+pub async fn delete_secret(
     vault: State<'_, KeyringVault>,
     scope: String,
     key: String,
 ) -> Result<(), DesktopHostError> {
-    vault.delete_secret(&scope, &key)
+    let vault = vault.inner().clone();
+    tokio::task::spawn_blocking(move || vault.delete_secret(&scope, &key))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除系统凭据任务异常中断：{err}"),
+                format!("Blocking credential delete task failed: {err}"),
+            )
+        })?
 }
 
 #[tauri::command]

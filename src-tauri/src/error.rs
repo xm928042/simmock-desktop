@@ -190,8 +190,11 @@ pub fn sanitize_ascii(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+fn is_auth_value_stop(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+    )
 }
 
 fn scrub_url_credentials(input: &str) -> String {
@@ -267,9 +270,19 @@ fn scrub_auth_schemes(input: &str) -> String {
 
     while i < bytes.len() {
         let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        let matched = if prev_ok && lower[i..].starts_with("bearer ") {
+        let matched = if prev_ok
+            && lower[i..].starts_with("bearer")
+            && bytes
+                .get(i + 6)
+                .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+        {
             Some(6usize)
-        } else if prev_ok && lower[i..].starts_with("basic ") {
+        } else if prev_ok
+            && lower[i..].starts_with("basic")
+            && bytes
+                .get(i + 5)
+                .is_some_and(|&b| matches!(b, b' ' | b'\t'))
+        {
             Some(5usize)
         } else {
             None
@@ -277,18 +290,20 @@ fn scrub_auth_schemes(input: &str) -> String {
 
         if let Some(scheme_len) = matched {
             let mut val_start = i + scheme_len;
-            while val_start < bytes.len() && bytes[val_start] == b' ' {
+            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
                 val_start += 1;
             }
-            let mut val_end = val_start;
-            while val_end < bytes.len() && is_token_char(bytes[val_end]) {
-                val_end += 1;
-            }
-            if val_end > val_start {
-                out.push_str(&input[i..val_start]);
-                out.push_str("[REDACTED]");
-                i = val_end;
-                continue;
+            if val_start < bytes.len() && !input[val_start..].starts_with("[REDACTED]") {
+                let mut val_end = val_start;
+                while val_end < bytes.len() && !is_auth_value_stop(bytes[val_end]) {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    out.push_str(&input[i..val_start]);
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
             }
         }
 
@@ -330,7 +345,9 @@ fn scrub_sensitive_kv(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        let prev_ok = i == 0 || is_key_boundary(bytes[i - 1]);
+        // Allow `_` / `-` prefixes (e.g. `db_password`, `x-auth-token`) while keeping a strict
+        // trailing boundary so non-secret suffixes like `password_hash` or `prompt_tokens` pass.
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         if prev_ok {
             if let Some(&key) = SENSITIVE_KEYS.iter().find(|&&k| {
                 lower[i..].starts_with(k)
@@ -360,7 +377,14 @@ fn scrub_sensitive_kv(input: &str) -> String {
                         if let Some(q) = quote {
                             let content_start = val_start + 1;
                             let mut content_end = content_start;
-                            while content_end < bytes.len() && bytes[content_end] != q {
+                            while content_end < bytes.len() {
+                                if bytes[content_end] == b'\\' && content_end + 1 < bytes.len() {
+                                    content_end += 2;
+                                    continue;
+                                }
+                                if bytes[content_end] == q {
+                                    break;
+                                }
                                 content_end += 1;
                             }
                             if content_end < bytes.len() && content_end > content_start {
@@ -370,7 +394,7 @@ fn scrub_sensitive_kv(input: &str) -> String {
                                 i = content_end + 1;
                                 continue;
                             }
-                        } else {
+                        } else if !input[val_start..].starts_with("[REDACTED]") {
                             let mut val_end = val_start;
                             while val_end < bytes.len()
                                 && !matches!(
@@ -491,6 +515,45 @@ mod tests {
         assert!(scrubbed.contains("mysql://admin:[REDACTED]@127.0.0.1:3306/db"));
         assert!(scrubbed.contains("Bearer [REDACTED]"));
         assert!(scrubbed.contains("\"api_key\": \"[REDACTED]\""));
+    }
+
+    #[test]
+    fn scrubs_prefixed_keys_escaped_quotes_and_extended_auth_tokens() {
+        let prefixed = "db_password=Secret123 pg_password: \"Secret456\" client_secret=shh_val \
+                        auth_token=tok123 x-auth-token: tok456 mysql_passwd=pwd789 \
+                        password_hash=sha256ok prompt_tokens=42";
+        let scrubbed_prefixed = scrub_sensitive_text(prefixed);
+        for leaked in ["Secret123", "Secret456", "shh_val", "tok123", "tok456", "pwd789"] {
+            assert!(
+                !scrubbed_prefixed.contains(leaked),
+                "prefixed key leaked `{leaked}`: {scrubbed_prefixed}"
+            );
+        }
+        assert!(scrubbed_prefixed.contains("password_hash=sha256ok"));
+        assert!(scrubbed_prefixed.contains("prompt_tokens=42"));
+
+        let escaped = r#"{"password": "abc\"def\\ghi", 'secret': 'x\'tail'}"#;
+        let scrubbed_escaped = scrub_sensitive_text(escaped);
+        for leaked in ["abc", "def", "ghi", "tail"] {
+            assert!(
+                !scrubbed_escaped.contains(leaked),
+                "escaped quote value leaked `{leaked}`: {scrubbed_escaped}"
+            );
+        }
+        assert_eq!(
+            scrubbed_escaped,
+            r#"{"password": "[REDACTED]", 'secret': '[REDACTED]'}"#
+        );
+
+        let auth = "Bearer\tabc:def~123!$@rest, Basic\tuser:pa$s!~99; ok";
+        let scrubbed_auth = scrub_sensitive_text(auth);
+        for leaked in ["abc", "def", "123", "rest", "user", "pa$s", "99"] {
+            assert!(
+                !scrubbed_auth.contains(leaked),
+                "auth scheme token leaked `{leaked}`: {scrubbed_auth}"
+            );
+        }
+        assert_eq!(scrubbed_auth, "Bearer\t[REDACTED], Basic\t[REDACTED]; ok");
     }
 
     #[test]
