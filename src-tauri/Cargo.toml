@@ -1,7 +1,7 @@
 [package]
 name = "simmock-desktop"
 version = "1.0.0"
-description = "SimMock Desktop - Local-first programmable HTTP/API Mock & Debugger"
+description = "SimMock Desktop - Local-first programmable API Mock, Debugger & Load Studio"
 authors = ["SimMock Contributors"]
 edition = "2021"
 
@@ -13,15 +13,34 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "5c5f40e76239f9c724d425bcb2c7837937b89258" }
+
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-window-state = "2"
 tauri-plugin-opener = "2"
-keyring = "3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
+notify = "6"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "tls-rustls-ring-webpki"] }
 tokio = { version = "1", features = ["full"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,5 +1,5 @@
+use crate::error::DesktopHostError;
 use crate::keyring::KeyringVault;
-use crate::sidecar::{SidecarConnection, SidecarManager};
 use crate::tray::{TrayServiceSummary, TrayState};
 use serde::{Deserialize, Serialize};
 use tauri::window::Color;
@@ -38,68 +38,82 @@ pub fn theme_background_rgb(theme: &str) -> (u8, u8, u8) {
 }
 
 #[tauri::command]
-pub fn get_sidecar_connection(sidecar: State<'_, SidecarManager>) -> SidecarConnection {
-    sidecar.snapshot()
-}
-
-#[tauri::command]
-pub fn get_platform_info(vault: State<'_, KeyringVault>) -> PlatformInfo {
-    PlatformInfo {
+pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo, DesktopHostError> {
+    Ok(PlatformInfo {
         os: current_os_name().to_string(),
         keyring_fallback_active: vault.is_fallback_active(),
-    }
+    })
 }
 
 #[tauri::command]
-pub fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), String> {
+pub fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopHostError> {
     let (r, g, b) = theme_background_rgb(&theme);
     if let Some(win) = app.get_webview_window("main") {
         win.set_background_color(Some(Color(r, g, b, 255)))
-            .map_err(|e| format!("set_background_color failed: {e}"))?;
+            .map_err(|e| {
+                DesktopHostError::internal(
+                    format!("设置窗口背景色失败：{e}"),
+                    format!("Failed to set window background color: {e}"),
+                )
+            })?;
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn open_logs_dir(app: AppHandle, sidecar: State<'_, SidecarManager>) -> Result<(), String> {
-    let logs = sidecar.logs_dir();
-    std::fs::create_dir_all(&logs).map_err(|e| format!("create logs dir failed: {e}"))?;
+pub fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join("simmock-desktop"));
+    let logs = data_dir.join("logs");
+    std::fs::create_dir_all(&logs).map_err(|e| {
+        DesktopHostError::io(
+            "创建日志目录失败",
+            "Failed to create logs directory",
+            e,
+        )
+    })?;
     let path_str = logs.to_string_lossy().to_string();
-    app.opener()
-        .open_path(path_str, None::<&str>)
-        .map_err(|e| format!("open_path failed: {e}"))
+    app.opener().open_path(path_str, None::<&str>).map_err(|e| {
+        DesktopHostError::io("打开日志目录失败", "Failed to open logs directory", e)
+    })
 }
 
 #[tauri::command]
-pub async fn set_secret(
-    sidecar: State<'_, SidecarManager>,
+pub fn set_secret(
     vault: State<'_, KeyringVault>,
     scope: String,
     key: String,
     value: String,
-) -> Result<bool, String> {
-    let stored = vault.set_secret(&scope, &key, &value);
-    let conn = sidecar.snapshot();
-    vault.sync_to_sidecar(conn.port, &conn.token).await;
-    Ok(stored)
+) -> Result<bool, DesktopHostError> {
+    vault.set_secret(&scope, &key, &value)
 }
 
 #[tauri::command]
-pub async fn delete_secret(
-    sidecar: State<'_, SidecarManager>,
+pub fn delete_secret(
     vault: State<'_, KeyringVault>,
     scope: String,
     key: String,
-) -> Result<(), String> {
-    vault.delete_secret(&scope, &key);
-    let conn = sidecar.snapshot();
-    vault.sync_to_sidecar(conn.port, &conn.token).await;
-    Ok(())
+) -> Result<(), DesktopHostError> {
+    vault.delete_secret(&scope, &key)
 }
 
 #[tauri::command]
-pub fn list_secret_keys(vault: State<'_, KeyringVault>, scope: String) -> Vec<String> {
-    vault.list_secret_keys(&scope)
+pub fn list_secret_keys(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+) -> Result<Vec<String>, DesktopHostError> {
+    Ok(vault.list_secret_keys(&scope))
+}
+
+#[tauri::command]
+pub fn has_secret(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+) -> Result<bool, DesktopHostError> {
+    Ok(vault.has_secret(&scope, &key))
 }
 
 fn dialog_path_to_string(p: FilePath) -> String {
@@ -110,7 +124,7 @@ fn dialog_path_to_string(p: FilePath) -> String {
 }
 
 #[tauri::command]
-pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, DesktopHostError> {
     let picked = app.dialog().file().blocking_pick_folder();
     Ok(picked.map(dialog_path_to_string))
 }
@@ -119,7 +133,7 @@ pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
 pub async fn pick_file(
     app: AppHandle,
     filters: Option<Vec<FileFilterArg>>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, DesktopHostError> {
     let mut builder = app.dialog().file();
     if let Some(list) = filters {
         for f in list {
@@ -135,7 +149,7 @@ pub async fn pick_file(
 pub async fn save_file(
     app: AppHandle,
     default_name: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, DesktopHostError> {
     let mut builder = app.dialog().file();
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
@@ -148,13 +162,16 @@ pub async fn save_file(
 pub fn update_tray_services(
     tray: State<'_, TrayState>,
     services: Vec<TrayServiceSummary>,
-) -> Result<(), String> {
+) -> Result<(), DesktopHostError> {
     tray.replace_services(services);
     Ok(())
 }
 
 #[tauri::command]
-pub fn set_close_behavior(tray: State<'_, TrayState>, minimize_to_tray: bool) -> Result<(), String> {
+pub fn set_close_behavior(
+    tray: State<'_, TrayState>,
+    minimize_to_tray: bool,
+) -> Result<(), DesktopHostError> {
     tray.set_minimize_to_tray(minimize_to_tray);
     Ok(())
 }
