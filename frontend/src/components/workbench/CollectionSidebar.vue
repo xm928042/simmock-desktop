@@ -1,0 +1,993 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-vue-next'
+import { hostClient } from '../../services/hostClient.ts'
+import { useTabsStore } from '../../stores/tabs.ts'
+import { useWorkbenchStore } from '../../stores/workbench.ts'
+import { useWorkspaceStore } from '../../stores/workspace.ts'
+import type { ApiSpec, ProtocolKind } from '../../types/host.ts'
+import {
+  computeApiKey,
+  createDefaultApiSpec,
+  protocolDisplayBadge,
+} from '../../utils/apiDraft.ts'
+import { formatHostError } from '../../utils/hostError.ts'
+
+const emit = defineEmits<{
+  (event: 'open-create-workspace'): void
+}>()
+
+type ProtocolFilter = 'all' | ProtocolKind
+
+interface DirectoryGroup {
+  dirPath: string
+  label: string
+  isRoot: boolean
+  apis: ApiSpec[]
+}
+
+const { t } = useI18n()
+const workbench = useWorkbenchStore()
+const workspace = useWorkspaceStore()
+const tabs = useTabsStore()
+
+const searchQuery = ref('')
+const debouncedQuery = ref('')
+const protocolFilter = ref<ProtocolFilter>('all')
+const remoteMatchedApiKeys = ref<Set<string> | null>(null)
+const newApiMenuOpen = ref(false)
+const creatingDir = ref(false)
+const newDirPath = ref('')
+const collapsedDirs = reactive<Record<string, boolean>>({})
+const isResizing = ref(false)
+const sidebarError = ref('')
+
+const newApiMenuRef = ref<HTMLElement | null>(null)
+
+let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let searchSeq = 0
+
+const protocolFilters: Array<{ id: ProtocolFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'http', label: 'HTTP' },
+  { id: 'graphql', label: 'GQL' },
+  { id: 'sse', label: 'SSE' },
+  { id: 'websocket', label: 'WS' },
+  { id: 'grpc', label: 'gRPC' },
+]
+
+const protocolCreateOptions: Array<{ protocol: ProtocolKind; labelKey: string; badge: string }> = [
+  { protocol: 'http', labelKey: 'api.protocolHttp', badge: 'GET' },
+  { protocol: 'graphql', labelKey: 'api.protocolGraphql', badge: 'GQL' },
+  { protocol: 'sse', labelKey: 'api.protocolSse', badge: 'SSE' },
+  { protocol: 'websocket', labelKey: 'api.protocolWebsocket', badge: 'WS' },
+  { protocol: 'grpc', labelKey: 'api.protocolGrpc', badge: 'gRPC' },
+]
+
+function normalizeDir(dirPath: string): string {
+  return dirPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/')
+}
+
+watch([searchQuery, protocolFilter, () => workspace.activeWorkspaceId], () => {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  debounceTimer = setTimeout(() => {
+    void runSearch()
+  }, 150)
+})
+
+async function runSearch(): Promise<void> {
+  const q = searchQuery.value.trim()
+  debouncedQuery.value = q
+  const wsId = workspace.activeWorkspaceId
+  if (!q || !wsId) {
+    remoteMatchedApiKeys.value = null
+    return
+  }
+  const seq = ++searchSeq
+  try {
+    const protoArg = protocolFilter.value === 'all' ? null : protocolFilter.value
+    const entries = await hostClient.workspaceSearch(wsId, q, protoArg, 200)
+    if (seq !== searchSeq) return
+    const keySet = new Set<string>()
+    for (const entry of entries) {
+      if (entry.entity_kind === 'api') {
+        keySet.add(entry.entity_key)
+      }
+    }
+    remoteMatchedApiKeys.value = keySet
+  } catch {
+    if (seq === searchSeq) {
+      remoteMatchedApiKeys.value = null
+    }
+  }
+}
+
+const filteredApis = computed<ApiSpec[]>(() => {
+  const all = workspace.activeApis
+  const proto = protocolFilter.value
+  const q = debouncedQuery.value.toLowerCase()
+  const remoteKeys = remoteMatchedApiKeys.value
+
+  return all.filter((api) => {
+    if (proto !== 'all' && api.protocol !== proto) return false
+    if (!q) return true
+    const key = computeApiKey(api)
+    const legacyKey = `${api.method.toUpperCase()}:${api.path}`
+    if (remoteKeys && (remoteKeys.has(key) || remoteKeys.has(legacyKey))) {
+      return true
+    }
+    const haystack = `${api.name} ${api.path} ${api.method} ${api.protocol} ${api.directory_path}`.toLowerCase()
+    return haystack.includes(q)
+  })
+})
+
+const directoryGroups = computed<DirectoryGroup[]>(() => {
+  const project = workspace.draftProject
+  if (!project) return []
+
+  const isFiltering = Boolean(debouncedQuery.value) || protocolFilter.value !== 'all'
+  const dirMap = new Map<string, ApiSpec[]>()
+
+  if (!isFiltering) {
+    for (const rawDir of project.directories) {
+      const normalized = normalizeDir(rawDir)
+      if (normalized && !dirMap.has(normalized)) {
+        dirMap.set(normalized, [])
+      }
+    }
+  }
+
+  const rootApis: ApiSpec[] = []
+  for (const api of filteredApis.value) {
+    const dir = normalizeDir(api.directory_path)
+    if (!dir) {
+      rootApis.push(api)
+    } else {
+      const bucket = dirMap.get(dir) ?? []
+      bucket.push(api)
+      dirMap.set(dir, bucket)
+    }
+  }
+
+  const groups: DirectoryGroup[] = []
+  const sortedDirs = [...dirMap.keys()].sort((a, b) => a.localeCompare(b))
+  for (const dirPath of sortedDirs) {
+    const apis = dirMap.get(dirPath) ?? []
+    apis.sort((a, b) => a.sort_order - b.sort_order || a.path.localeCompare(b.path))
+    groups.push({
+      dirPath,
+      label: dirPath,
+      isRoot: false,
+      apis,
+    })
+  }
+
+  if (rootApis.length > 0 || (groups.length === 0 && !isFiltering && project.apis.length > 0)) {
+    rootApis.sort((a, b) => a.sort_order - b.sort_order || a.path.localeCompare(b.path))
+    groups.push({
+      dirPath: '',
+      label: t('workbench.ungroupedApis'),
+      isRoot: true,
+      apis: rootApis,
+    })
+  }
+
+  return groups
+})
+
+function isDirCollapsed(dirKey: string): boolean {
+  return Boolean(collapsedDirs[dirKey])
+}
+
+function toggleDir(dirKey: string): void {
+  collapsedDirs[dirKey] = !collapsedDirs[dirKey]
+}
+
+function isApiActive(api: ApiSpec): boolean {
+  const active = tabs.activeTab
+  if (!active || active.kind !== 'api') return false
+  return active.workspaceId === workspace.activeWorkspaceId && active.apiKey === computeApiKey(api)
+}
+
+function handleSelectApi(api: ApiSpec): void {
+  if (!workspace.activeWorkspaceId) return
+  workbench.setActiveModule('collections')
+  tabs.openApiTab(workspace.activeWorkspaceId, api)
+}
+
+function buildUniqueNewApi(protocol: ProtocolKind, directoryPath = ''): ApiSpec {
+  const spec = createDefaultApiSpec(protocol, directoryPath)
+  const existingKeys = new Set(workspace.activeApis.map((item) => computeApiKey(item)))
+  let candidateKey = computeApiKey(spec)
+  if (!existingKeys.has(candidateKey)) {
+    return spec
+  }
+  const basePath = spec.path
+  const baseGrpcMethod = spec.grpc?.method_name ?? 'UnaryCall'
+  for (let i = 2; i <= 999; i += 1) {
+    if (protocol === 'grpc' && spec.grpc) {
+      const nextMethod = `${baseGrpcMethod}${i}`
+      spec.grpc.method_name = nextMethod
+      spec.path = `/${spec.grpc.service}/${nextMethod}`
+    } else {
+      spec.path = `${basePath}-${i}`
+    }
+    candidateKey = computeApiKey(spec)
+    if (!existingKeys.has(candidateKey)) {
+      spec.name = `${spec.name} ${i}`
+      return spec
+    }
+  }
+  return spec
+}
+
+function handleCreateApi(protocol: ProtocolKind, directoryPath = ''): void {
+  newApiMenuOpen.value = false
+  if (!workspace.activeWorkspaceId) return
+  const draft = buildUniqueNewApi(protocol, directoryPath)
+  const inserted = workspace.upsertApi(draft)
+  if (inserted) {
+    tabs.openApiTab(workspace.activeWorkspaceId, inserted)
+  }
+}
+
+function handleDuplicateApi(api: ApiSpec): void {
+  if (!workspace.activeWorkspaceId) return
+  const copy = workspace.duplicateApi(computeApiKey(api))
+  if (copy) {
+    tabs.openApiTab(workspace.activeWorkspaceId, copy)
+  }
+}
+
+function handleDeleteApi(api: ApiSpec): void {
+  const key = computeApiKey(api)
+  const deleted = workspace.deleteApi(key)
+  if (deleted) {
+    const matching = tabs.tabs.filter(
+      (tab) =>
+        tab.kind === 'api' &&
+        tab.workspaceId === workspace.activeWorkspaceId &&
+        tab.apiKey === key,
+    )
+    for (const tab of matching) {
+      tabs.closeTab(tab.id)
+    }
+  }
+}
+
+function handleCommitNewDir(): void {
+  const trimmed = normalizeDir(newDirPath.value)
+  if (trimmed) {
+    workspace.addDirectory(trimmed)
+    collapsedDirs[trimmed] = false
+  }
+  newDirPath.value = ''
+  creatingDir.value = false
+}
+
+function handleDeleteDir(dirPath: string): void {
+  workspace.deleteDirectory(dirPath)
+}
+
+async function handleOpenFolderQuick(): Promise<void> {
+  sidebarError.value = ''
+  try {
+    const picked = await hostClient.pickFolder()
+    if (!picked) return
+    const snap = await workspace.openWorkspace(picked)
+    if (!snap && workspace.lastError) {
+      sidebarError.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+  } catch (err: unknown) {
+    sidebarError.value = formatHostError(err, workbench.locale)
+  }
+}
+
+// Resizable Sidebar Handle
+let startX = 0
+let startWidth = 0
+
+function onResizeStart(event: MouseEvent): void {
+  isResizing.value = true
+  startX = event.clientX
+  startWidth = workbench.sidebarWidth
+  document.addEventListener('mousemove', onResizeMove)
+  document.addEventListener('mouseup', onResizeEnd)
+}
+
+function onResizeMove(event: MouseEvent): void {
+  if (!isResizing.value) return
+  const delta = event.clientX - startX
+  workbench.setSidebarWidth(startWidth + delta)
+}
+
+function onResizeEnd(): void {
+  isResizing.value = false
+  document.removeEventListener('mousemove', onResizeMove)
+  document.removeEventListener('mouseup', onResizeEnd)
+}
+
+function handleDocumentClick(event: MouseEvent): void {
+  const target = event.target as Node | null
+  if (newApiMenuOpen.value && newApiMenuRef.value && target && !newApiMenuRef.value.contains(target)) {
+    newApiMenuOpen.value = false
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleDocumentClick)
+})
+
+onBeforeUnmount(() => {
+  if (debounceTimer) clearTimeout(debounceTimer)
+  document.removeEventListener('mousedown', handleDocumentClick)
+  document.removeEventListener('mousemove', onResizeMove)
+  document.removeEventListener('mouseup', onResizeEnd)
+})
+</script>
+
+<template>
+  <aside
+    class="collection-sidebar"
+    :style="{ width: `${workbench.sidebarWidth}px` }"
+  >
+    <!-- Parse Error Diagnostic Banner -->
+    <button
+      v-if="workspace.parseErrors.length > 0"
+      type="button"
+      class="parse-error-banner"
+      @click="workbench.setParseErrorDrawerOpen(true)"
+    >
+      <AlertTriangle :size="14" class="parse-error-icon" />
+      <span class="truncate">
+        {{ t('workbench.statusParseErrors', { n: workspace.parseErrors.length }) }}
+      </span>
+      <ChevronRight :size="13" />
+    </button>
+
+    <!-- Top Search & Create Actions -->
+    <div class="sidebar-header">
+      <div class="search-box">
+        <Search :size="13" class="search-icon" />
+        <input
+          v-model="searchQuery"
+          type="text"
+          class="search-input"
+          :disabled="!workspace.activeWorkspaceId"
+          :placeholder="t('workbench.filterApisPlaceholder')"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          class="search-clear"
+          @click="searchQuery = ''"
+        >
+          <X :size="12" />
+        </button>
+      </div>
+
+      <div class="header-actions">
+        <div ref="newApiMenuRef" class="new-api-anchor">
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            :disabled="!workspace.activeWorkspaceId"
+            @click="newApiMenuOpen = !newApiMenuOpen"
+          >
+            <Plus :size="13" />
+            <span>{{ t('workbench.newApi') }}</span>
+            <ChevronDown :size="12" />
+          </button>
+
+          <div v-if="newApiMenuOpen" class="new-api-menu" role="menu">
+            <button
+              v-for="opt in protocolCreateOptions"
+              :key="opt.protocol"
+              type="button"
+              class="new-api-menu-item"
+              role="menuitem"
+              @click="handleCreateApi(opt.protocol)"
+            >
+              <span
+                class="sm-proto-badge sm-proto-badge--sm"
+                :class="`sm-proto-badge--${protocolDisplayBadge(opt.protocol).tone}`"
+              >
+                {{ opt.badge }}
+              </span>
+              <span>{{ t(opt.labelKey) }}</span>
+            </button>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+          :disabled="!workspace.activeWorkspaceId"
+          :title="t('workbench.newDirectory')"
+          :aria-label="t('workbench.newDirectory')"
+          @click="creatingDir = !creatingDir"
+        >
+          <FolderPlus :size="14" />
+        </button>
+      </div>
+
+      <!-- Inline New Folder Input -->
+      <div v-if="creatingDir" class="new-dir-row">
+        <input
+          v-model="newDirPath"
+          type="text"
+          class="sm-input new-dir-input"
+          :placeholder="t('workbench.newFolderPlaceholder')"
+          @keydown.enter.prevent="handleCommitNewDir"
+          @keydown.esc.prevent="creatingDir = false"
+        />
+        <button
+          type="button"
+          class="sm-btn sm-btn--primary sm-btn--sm"
+          @click="handleCommitNewDir"
+        >
+          {{ t('modals.create') }}
+        </button>
+      </div>
+
+      <!-- Protocol Filter Pills -->
+      <div class="proto-pills">
+        <button
+          v-for="pill in protocolFilters"
+          :key="pill.id"
+          type="button"
+          class="proto-pill"
+          :class="{ 'is-active': protocolFilter === pill.id }"
+          :disabled="!workspace.activeWorkspaceId"
+          @click="protocolFilter = pill.id"
+        >
+          {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Directory Tree / Empty States -->
+    <div class="sidebar-tree sm-scroll">
+      <!-- No workspace open -->
+      <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
+        <FolderOpen :size="26" class="empty-icon" />
+        <p class="empty-text">{{ t('tree.noWorkspaceSelected') }}</p>
+        <div v-if="sidebarError" class="sm-alert sm-alert--danger" role="alert">
+          <span>{{ sidebarError }}</span>
+        </div>
+        <div class="empty-actions">
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            @click="emit('open-create-workspace')"
+          >
+            <Plus :size="13" />
+            <span>{{ t('workbench.workspaceCreate') }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm"
+            @click="handleOpenFolderQuick"
+          >
+            <FolderOpen :size="13" />
+            <span>{{ t('workbench.workspaceOpen') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Workspace has zero APIs -->
+      <div v-else-if="workspace.activeApis.length === 0" class="sm-empty-state">
+        <Folder :size="26" class="empty-icon" />
+        <p class="empty-text">{{ t('workbench.noApisInWorkspace') }}</p>
+        <div class="empty-actions">
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            @click="handleCreateApi('http')"
+          >
+            <Plus :size="13" />
+            <span>{{ t('workbench.newApi') }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm"
+            @click="workbench.setImportExportModalOpen(true)"
+          >
+            <Upload :size="13" />
+            <span>{{ t('modals.importTab') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Filtered empty -->
+      <div v-else-if="directoryGroups.length === 0" class="sm-empty-state">
+        <Search :size="22" class="empty-icon" />
+        <p class="empty-text">{{ t('modals.commandEmpty') }}</p>
+      </div>
+
+      <!-- Directory Tree Groups -->
+      <div v-else class="tree-groups">
+        <div
+          v-for="group in directoryGroups"
+          :key="group.dirPath || '__root__'"
+          class="tree-group"
+        >
+          <div
+            class="dir-row"
+            @click="toggleDir(group.dirPath || '__root__')"
+          >
+            <ChevronRight
+              v-if="isDirCollapsed(group.dirPath || '__root__')"
+              :size="13"
+              class="dir-chevron"
+            />
+            <ChevronDown v-else :size="13" class="dir-chevron" />
+            <FolderOpen
+              v-if="!isDirCollapsed(group.dirPath || '__root__')"
+              :size="14"
+              class="dir-icon"
+            />
+            <Folder v-else :size="14" class="dir-icon" />
+            <span class="dir-name truncate">{{ group.label }}</span>
+            <span class="dir-count sm-mono">{{ group.apis.length }}</span>
+
+            <div class="row-actions" @click.stop>
+              <button
+                type="button"
+                class="row-action-btn"
+                :title="t('workbench.newApi')"
+                @click="handleCreateApi('http', group.isRoot ? '' : group.dirPath)"
+              >
+                <Plus :size="12" />
+              </button>
+              <button
+                v-if="!group.isRoot"
+                type="button"
+                class="row-action-btn row-action-btn--danger"
+                :title="t('workbench.deleteDirectory')"
+                @click="handleDeleteDir(group.dirPath)"
+              >
+                <Trash2 :size="12" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="!isDirCollapsed(group.dirPath || '__root__')"
+            class="dir-children"
+          >
+            <div
+              v-for="api in group.apis"
+              :key="computeApiKey(api)"
+              class="api-row"
+              :class="{ 'is-active': isApiActive(api) }"
+              :title="`${api.name || api.path}\n${api.method} ${api.path}`"
+              @click="handleSelectApi(api)"
+            >
+              <span
+                class="sm-proto-badge sm-proto-badge--sm"
+                :class="`sm-proto-badge--${protocolDisplayBadge(api.protocol, api.method).tone}`"
+              >
+                {{ protocolDisplayBadge(api.protocol, api.method).label }}
+              </span>
+
+              <div class="api-row-meta">
+                <div class="api-row-name truncate">{{ api.name || api.path }}</div>
+                <div class="api-row-path sm-mono truncate">{{ api.path }}</div>
+              </div>
+
+              <span
+                v-if="api.examples.length > 0"
+                class="stub-badge sm-mono"
+                :title="t('workbench.stubCount', { n: api.examples.length })"
+              >
+                {{ api.examples.length }}
+              </span>
+
+              <div class="row-actions" @click.stop>
+                <button
+                  type="button"
+                  class="row-action-btn"
+                  :title="t('workbench.duplicateApi')"
+                  @click="handleDuplicateApi(api)"
+                >
+                  <Copy :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="row-action-btn row-action-btn--danger"
+                  :title="t('workbench.deleteApi')"
+                  @click="handleDeleteApi(api)"
+                >
+                  <Trash2 :size="12" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Draggable Right Resize Handle -->
+    <div
+      class="sm-split-handle sm-split-handle--vertical sidebar-resizer"
+      :class="{ 'is-dragging': isResizing }"
+      @mousedown.prevent="onResizeStart"
+    />
+  </aside>
+</template>
+
+<style scoped>
+.collection-sidebar {
+  position: relative;
+  flex: 0 0 auto;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--sm-wb-panel);
+  border-right: 1px solid var(--sm-wb-border);
+  min-width: 210px;
+  max-width: 440px;
+  user-select: none;
+}
+
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.parse-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-bottom: 1px solid var(--sm-wb-danger-border);
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  transition: background var(--sm-wb-ease);
+}
+
+.parse-error-banner:hover {
+  background: var(--sm-wb-hover);
+}
+
+.parse-error-icon {
+  flex-shrink: 0;
+}
+
+.sidebar-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--sm-wb-border);
+}
+
+.search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--sm-wb-text-muted);
+  pointer-events: none;
+}
+
+.search-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 26px 0 28px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-input-bg);
+  color: var(--sm-wb-text);
+  font-size: 12px;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: var(--sm-wb-accent);
+}
+
+.search-clear {
+  position: absolute;
+  right: 6px;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-muted);
+}
+
+.search-clear:hover {
+  color: var(--sm-wb-text);
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.new-api-anchor {
+  position: relative;
+}
+
+.new-api-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: var(--sm-wb-z-popover);
+  min-width: 170px;
+  padding: 4px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.new-api-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--sm-wb-radius-sm);
+  background: transparent;
+  color: var(--sm-wb-text-regular);
+  font-size: 12px;
+  text-align: left;
+}
+
+.new-api-menu-item:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.new-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.new-dir-input {
+  flex: 1 1 auto;
+  height: 26px;
+  font-size: 12px;
+}
+
+.proto-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.proto-pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--sm-wb-radius-pill);
+  border: 1px solid var(--sm-wb-border);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  transition:
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease),
+    border-color var(--sm-wb-ease);
+}
+
+.proto-pill:hover:not(:disabled) {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.proto-pill.is-active {
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+  color: var(--sm-wb-accent);
+}
+
+.sidebar-tree {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 6px 6px 14px;
+}
+
+.empty-icon {
+  color: var(--sm-wb-text-muted);
+}
+
+.empty-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sm-wb-text-secondary);
+}
+
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.tree-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dir-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--sm-wb-radius-sm);
+  cursor: pointer;
+  color: var(--sm-wb-text-regular);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dir-row:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.dir-chevron,
+.dir-icon {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.dir-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dir-count {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.dir-children {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 10px;
+}
+
+.api-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 6px;
+  border-radius: var(--sm-wb-radius-sm);
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease);
+}
+
+.api-row:hover {
+  background: var(--sm-wb-hover);
+}
+
+.api-row.is-active {
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.api-row-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.api-row-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sm-wb-text);
+  line-height: 1.3;
+}
+
+.api-row-path {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  line-height: 1.25;
+}
+
+.stub-badge {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-bg);
+  border: 1px solid var(--sm-wb-border);
+  color: var(--sm-wb-text-muted);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.row-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.dir-row:hover .row-actions,
+.api-row:hover .row-actions {
+  display: inline-flex;
+}
+
+.dir-row:hover .dir-count,
+.api-row:hover .stub-badge {
+  display: none;
+}
+
+.row-action-btn {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-muted);
+}
+
+.row-action-btn:hover {
+  background: var(--sm-wb-active);
+  color: var(--sm-wb-text);
+}
+
+.row-action-btn--danger:hover {
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+}
+
+.truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

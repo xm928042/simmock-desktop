@@ -1,0 +1,785 @@
+/* ============================================================================
+ * SimMock Desktop Workbench Design System (Dark-First + High-Contrast Light)
+ * ============================================================================ */
+
+:root,
+:root[data-theme='dark'],
+html.dark {
+  color-scheme: dark;
+
+  /* Typography */
+  --sm-font-sans:
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Segoe UI',
+    'Microsoft YaHei UI',
+    'Noto Sans CJK SC',
+    sans-serif;
+  --sm-font-mono:
+    'JetBrains Mono',
+    ui-monospace,
+    'SFMono-Regular',
+    Menlo,
+    Consolas,
+    monospace;
+
+  /* Core IDE Surfaces (Dark Primary) */
+  --sm-wb-bg: #121418;
+  --sm-wb-panel: #181b21;
+  --sm-wb-panel-alt: #15181e;
+  --sm-wb-hover: #1f242d;
+  --sm-wb-active: #252b36;
+  --sm-wb-elevated: #222731;
+  --sm-wb-input-bg: #111419;
+  --sm-wb-border: #282e39;
+  --sm-wb-border-subtle: #20252f;
+  --sm-wb-border-strong: #374051;
+  --sm-wb-backdrop: rgba(8, 10, 14, 0.72);
+
+  /* Text Hierarchy */
+  --sm-wb-text: #eef1f6;
+  --sm-wb-text-regular: #cfd6e3;
+  --sm-wb-text-secondary: #98a3b6;
+  --sm-wb-text-muted: #6f7c91;
+
+  /* Brand & Accent */
+  --sm-wb-accent: #4c9aff;
+  --sm-wb-accent-hover: #6cb0ff;
+  --sm-wb-accent-active: #3584e8;
+  --sm-wb-accent-soft: rgba(76, 154, 255, 0.14);
+  --sm-wb-accent-border: rgba(76, 154, 255, 0.36);
+  --sm-wb-on-accent: #0c1220;
+
+  /* Semantic Status */
+  --sm-wb-success: #34d399;
+  --sm-wb-success-soft: rgba(52, 211, 153, 0.14);
+  --sm-wb-success-border: rgba(52, 211, 153, 0.36);
+
+  --sm-wb-warning: #fbbf24;
+  --sm-wb-warning-soft: rgba(251, 191, 36, 0.14);
+  --sm-wb-warning-border: rgba(251, 191, 36, 0.36);
+
+  --sm-wb-danger: #f87171;
+  --sm-wb-danger-soft: rgba(248, 113, 113, 0.14);
+  --sm-wb-danger-border: rgba(248, 113, 113, 0.38);
+
+  /* Dual-Track Environment Badges */
+  --sm-env-local-fg: #2dd4bf;
+  --sm-env-local-bg: rgba(45, 212, 191, 0.14);
+  --sm-env-local-border: rgba(45, 212, 191, 0.38);
+
+  --sm-env-server-fg: #e2b76e;
+  --sm-env-server-bg: rgba(167, 139, 250, 0.16);
+  --sm-env-server-border: rgba(196, 156, 255, 0.42);
+
+  /* Five-Protocol & HTTP Method Semantic Badges */
+  --sm-badge-get-fg: #34d399;
+  --sm-badge-get-bg: rgba(52, 211, 153, 0.14);
+
+  --sm-badge-post-fg: #fbbf24;
+  --sm-badge-post-bg: rgba(251, 191, 36, 0.15);
+
+  --sm-badge-put-fg: #38bdf8;
+  --sm-badge-put-bg: rgba(56, 189, 248, 0.15);
+
+  --sm-badge-patch-fg: #a78bfa;
+  --sm-badge-patch-bg: rgba(167, 139, 250, 0.16);
+
+  --sm-badge-delete-fg: #f87171;
+  --sm-badge-delete-bg: rgba(248, 113, 113, 0.15);
+
+  --sm-badge-head-fg: #94a3b8;
+  --sm-badge-head-bg: rgba(148, 163, 184, 0.15);
+
+  --sm-badge-options-fg: #94a3b8;
+  --sm-badge-options-bg: rgba(148, 163, 184, 0.15);
+
+  --sm-badge-graphql-fg: #e879f9;
+  --sm-badge-graphql-bg: rgba(232, 121, 249, 0.15);
+
+  --sm-badge-sse-fg: #2dd4bf;
+  --sm-badge-sse-bg: rgba(45, 212, 191, 0.15);
+
+  --sm-badge-websocket-fg: #818cf8;
+  --sm-badge-websocket-bg: rgba(129, 140, 248, 0.16);
+
+  --sm-badge-grpc-fg: #22d3ee;
+  --sm-badge-grpc-bg: rgba(34, 211, 238, 0.15);
+
+  --sm-badge-neutral-fg: #cbd5e1;
+  --sm-badge-neutral-bg: rgba(203, 213, 225, 0.12);
+
+  /* Shadows */
+  --sm-wb-shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.48);
+  --sm-wb-shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.62);
+
+  /* Layout Dimensions */
+  --sm-rail-w: 52px;
+  --sm-topbar-h: 46px;
+  --sm-tabstrip-h: 36px;
+  --sm-statusbar-h: 26px;
+
+  /* Radii */
+  --sm-wb-radius-xs: 3px;
+  --sm-wb-radius-sm: 5px;
+  --sm-wb-radius-md: 7px;
+  --sm-wb-radius-lg: 10px;
+  --sm-wb-radius-pill: 999px;
+
+  /* Z-index Ladder */
+  --sm-wb-z-base: 1;
+  --sm-wb-z-resizer: 20;
+  --sm-wb-z-drawer: 40;
+  --sm-wb-z-popover: 80;
+  --sm-wb-z-modal: 100;
+  --sm-wb-z-toast: 120;
+
+  /* Transitions */
+  --sm-wb-ease: 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --sm-wb-bg: #f6f8fa;
+  --sm-wb-panel: #ffffff;
+  --sm-wb-panel-alt: #f8fafc;
+  --sm-wb-hover: #eef2f7;
+  --sm-wb-active: #e4ebf5;
+  --sm-wb-elevated: #ffffff;
+  --sm-wb-input-bg: #ffffff;
+  --sm-wb-border: #e2e8f0;
+  --sm-wb-border-subtle: #edf2f7;
+  --sm-wb-border-strong: #cbd5e1;
+  --sm-wb-backdrop: rgba(15, 23, 42, 0.45);
+
+  --sm-wb-text: #0f172a;
+  --sm-wb-text-regular: #334155;
+  --sm-wb-text-secondary: #475569;
+  --sm-wb-text-muted: #64748b;
+
+  --sm-wb-accent: #1d6ce0;
+  --sm-wb-accent-hover: #1759bd;
+  --sm-wb-accent-active: #12489b;
+  --sm-wb-accent-soft: rgba(29, 108, 224, 0.1);
+  --sm-wb-accent-border: rgba(29, 108, 224, 0.34);
+  --sm-wb-on-accent: #ffffff;
+
+  --sm-wb-success: #047857;
+  --sm-wb-success-soft: #ecfdf5;
+  --sm-wb-success-border: #a7f3d0;
+
+  --sm-wb-warning: #b45309;
+  --sm-wb-warning-soft: #fffbeb;
+  --sm-wb-warning-border: #fde68a;
+
+  --sm-wb-danger: #b91c1c;
+  --sm-wb-danger-soft: #fef2f2;
+  --sm-wb-danger-border: #fecaca;
+
+  /* Dual-Track Environment Badges (Light High Contrast) */
+  --sm-env-local-fg: #0f766e;
+  --sm-env-local-bg: #f0fdfa;
+  --sm-env-local-border: #99f6e4;
+
+  --sm-env-server-fg: #6d28d9;
+  --sm-env-server-bg: #f5f3ff;
+  --sm-env-server-border: #ddd6fe;
+
+  /* Five-Protocol & HTTP Method Semantic Badges (Light High Contrast) */
+  --sm-badge-get-fg: #047857;
+  --sm-badge-get-bg: #d1fae5;
+
+  --sm-badge-post-fg: #b45309;
+  --sm-badge-post-bg: #fef3c7;
+
+  --sm-badge-put-fg: #0369a1;
+  --sm-badge-put-bg: #e0f2fe;
+
+  --sm-badge-patch-fg: #6d28d9;
+  --sm-badge-patch-bg: #ede9fe;
+
+  --sm-badge-delete-fg: #b91c1c;
+  --sm-badge-delete-bg: #fee2e2;
+
+  --sm-badge-head-fg: #475569;
+  --sm-badge-head-bg: #e2e8f0;
+
+  --sm-badge-options-fg: #475569;
+  --sm-badge-options-bg: #e2e8f0;
+
+  --sm-badge-graphql-fg: #a21caf;
+  --sm-badge-graphql-bg: #fae8ff;
+
+  --sm-badge-sse-fg: #0f766e;
+  --sm-badge-sse-bg: #ccfbf1;
+
+  --sm-badge-websocket-fg: #4338ca;
+  --sm-badge-websocket-bg: #e0e7ff;
+
+  --sm-badge-grpc-fg: #0e7490;
+  --sm-badge-grpc-bg: #cffafe;
+
+  --sm-badge-neutral-fg: #334155;
+  --sm-badge-neutral-bg: #e2e8f0;
+
+  --sm-wb-shadow-popover: 0 6px 20px rgba(15, 23, 42, 0.12);
+  --sm-wb-shadow-modal: 0 18px 44px rgba(15, 23, 42, 0.2);
+}
+
+/* ============================================================================
+ * Monospace & Tabular Numerals
+ * ============================================================================ */
+
+.sm-mono {
+  font-family: var(--sm-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.sm-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================================
+ * Five-Zone Workbench Frame Utilities
+ * ============================================================================ */
+
+.sm-workbench-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--sm-wb-bg);
+  color: var(--sm-wb-text);
+  font-family: var(--sm-font-sans);
+}
+
+.sm-workbench-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sm-workbench-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--sm-wb-bg);
+}
+
+/* Draggable Splitters */
+.sm-split-handle {
+  position: relative;
+  flex: 0 0 auto;
+  background: transparent;
+  transition: background var(--sm-wb-ease);
+  z-index: var(--sm-wb-z-resizer);
+}
+
+.sm-split-handle--vertical {
+  width: 5px;
+  cursor: col-resize;
+  margin-left: -2px;
+  margin-right: -3px;
+}
+
+.sm-split-handle--horizontal {
+  height: 5px;
+  cursor: row-resize;
+  margin-top: -2px;
+  margin-bottom: -3px;
+}
+
+.sm-split-handle:hover,
+.sm-split-handle.is-dragging {
+  background: var(--sm-wb-accent-soft);
+}
+
+.sm-split-handle::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  background: transparent;
+  transition: background var(--sm-wb-ease);
+}
+
+.sm-split-handle--vertical::after {
+  width: 2px;
+  height: 100%;
+}
+
+.sm-split-handle--horizontal::after {
+  height: 2px;
+  width: 100%;
+}
+
+.sm-split-handle:hover::after,
+.sm-split-handle.is-dragging::after {
+  background: var(--sm-wb-accent);
+}
+
+/* ============================================================================
+ * Semantic Protocol & Method Badges
+ * ============================================================================ */
+
+.sm-proto-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  font-family: var(--sm-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sm-proto-badge--sm {
+  min-width: 32px;
+  height: 16px;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+
+.sm-proto-badge--get {
+  color: var(--sm-badge-get-fg);
+  background: var(--sm-badge-get-bg);
+}
+
+.sm-proto-badge--post {
+  color: var(--sm-badge-post-fg);
+  background: var(--sm-badge-post-bg);
+}
+
+.sm-badge--put,
+.sm-proto-badge--put {
+  color: var(--sm-badge-put-fg);
+  background: var(--sm-badge-put-bg);
+}
+
+.sm-proto-badge--patch {
+  color: var(--sm-badge-patch-fg);
+  background: var(--sm-badge-patch-bg);
+}
+
+.sm-proto-badge--delete {
+  color: var(--sm-badge-delete-fg);
+  background: var(--sm-badge-delete-bg);
+}
+
+.sm-proto-badge--head {
+  color: var(--sm-badge-head-fg);
+  background: var(--sm-badge-head-bg);
+}
+
+.sm-proto-badge--options {
+  color: var(--sm-badge-options-fg);
+  background: var(--sm-badge-options-bg);
+}
+
+.sm-proto-badge--graphql {
+  color: var(--sm-badge-graphql-fg);
+  background: var(--sm-badge-graphql-bg);
+}
+
+.sm-proto-badge--sse {
+  color: var(--sm-badge-sse-fg);
+  background: var(--sm-badge-sse-bg);
+}
+
+.sm-proto-badge--websocket {
+  color: var(--sm-badge-websocket-fg);
+  background: var(--sm-badge-websocket-bg);
+}
+
+.sm-proto-badge--grpc {
+  color: var(--sm-badge-grpc-fg);
+  background: var(--sm-badge-grpc-bg);
+  text-transform: none;
+}
+
+.sm-proto-badge--neutral {
+  color: var(--sm-badge-neutral-fg);
+  background: var(--sm-badge-neutral-bg);
+}
+
+/* Dual-Track Environment Scope Pill */
+.sm-env-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  font-family: var(--sm-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.sm-env-pill--local {
+  color: var(--sm-env-local-fg);
+  background: var(--sm-env-local-bg);
+  border-color: var(--sm-env-local-border);
+}
+
+.sm-env-pill--server {
+  color: var(--sm-env-server-fg);
+  background: var(--sm-env-server-bg);
+  border-color: var(--sm-env-server-border);
+}
+
+/* ============================================================================
+ * Compact Controls: Buttons, Inputs, Keycaps, Pulse Indicators
+ * ============================================================================ */
+
+.sm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-regular);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background var(--sm-wb-ease),
+    border-color var(--sm-wb-ease),
+    color var(--sm-wb-ease);
+}
+
+.sm-btn:hover:not(:disabled) {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-border-strong);
+  color: var(--sm-wb-text);
+}
+
+.sm-btn--primary {
+  background: var(--sm-wb-accent);
+  border-color: var(--sm-wb-accent);
+  color: var(--sm-wb-on-accent);
+  font-weight: 600;
+}
+
+.sm-btn--primary:hover:not(:disabled) {
+  background: var(--sm-wb-accent-hover);
+  border-color: var(--sm-wb-accent-hover);
+  color: var(--sm-wb-on-accent);
+}
+
+.sm-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--sm-wb-text-secondary);
+}
+
+.sm-btn--ghost:hover:not(:disabled) {
+  background: var(--sm-wb-hover);
+  border-color: transparent;
+  color: var(--sm-wb-text);
+}
+
+.sm-btn--danger {
+  background: var(--sm-wb-danger-soft);
+  border-color: var(--sm-wb-danger-border);
+  color: var(--sm-wb-danger);
+}
+
+.sm-btn--danger:hover:not(:disabled) {
+  background: var(--sm-wb-danger);
+  border-color: var(--sm-wb-danger);
+  color: var(--sm-wb-on-accent);
+}
+
+.sm-btn--icon {
+  width: 28px;
+  padding: 0;
+}
+
+.sm-btn--sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.sm-input,
+.sm-select {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-input-bg);
+  color: var(--sm-wb-text);
+  font-size: 12.5px;
+  transition:
+    border-color var(--sm-wb-ease),
+    box-shadow var(--sm-wb-ease);
+}
+
+.sm-input::placeholder {
+  color: var(--sm-wb-text-muted);
+}
+
+.sm-input:focus,
+.sm-select:focus {
+  outline: none;
+  border-color: var(--sm-wb-accent);
+  box-shadow: 0 0 0 2px var(--sm-wb-accent-soft);
+}
+
+.sm-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-bg);
+  color: var(--sm-wb-text-muted);
+  font-family: var(--sm-font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+/* Status Pulse Dot */
+.sm-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.sm-status-dot--running {
+  background: var(--sm-wb-success);
+  box-shadow: 0 0 0 0 var(--sm-wb-success-border);
+  animation: sm-wb-pulse 2s infinite;
+}
+
+@keyframes sm-wb-pulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--sm-wb-success-border);
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+/* ============================================================================
+ * Compact Tables, Empty States, Modals & Drawers
+ * ============================================================================ */
+
+.sm-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.sm-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 6px 10px;
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-muted);
+  font-weight: 600;
+  font-size: 11px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  white-space: nowrap;
+}
+
+.sm-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+  color: var(--sm-wb-text-regular);
+  vertical-align: middle;
+}
+
+.sm-table tbody tr:hover {
+  background: var(--sm-wb-hover);
+}
+
+.sm-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--sm-wb-text-secondary);
+}
+
+.sm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--sm-wb-z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--sm-wb-backdrop);
+}
+
+.sm-modal-card {
+  width: 100%;
+  max-width: 520px;
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--sm-wb-radius-lg);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-modal);
+}
+
+.sm-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--sm-wb-border);
+}
+
+.sm-modal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sm-modal-body {
+  padding: 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sm-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+}
+
+.sm-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--sm-wb-z-modal);
+  display: flex;
+  justify-content: flex-end;
+  background: var(--sm-wb-backdrop);
+}
+
+.sm-drawer-panel {
+  width: 520px;
+  max-width: 92vw;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--sm-wb-panel);
+  border-left: 1px solid var(--sm-wb-border);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-modal);
+}
+
+.sm-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sm-alert--danger {
+  background: var(--sm-wb-danger-soft);
+  border-color: var(--sm-wb-danger-border);
+  color: var(--sm-wb-danger);
+}
+
+.sm-alert--warning {
+  background: var(--sm-wb-warning-soft);
+  border-color: var(--sm-wb-warning-border);
+  color: var(--sm-wb-warning);
+}
+
+.sm-alert--success {
+  background: var(--sm-wb-success-soft);
+  border-color: var(--sm-wb-success-border);
+  color: var(--sm-wb-success);
+}
+
+.sm-alert--info {
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+  color: var(--sm-wb-accent);
+}
+
+/* Custom subtle scrollbars */
+.sm-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sm-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sm-scroll::-webkit-scrollbar-thumb {
+  background: var(--sm-wb-border-strong);
+  border-radius: var(--sm-wb-radius-pill);
+}
+
+.sm-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--sm-wb-text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sm-status-dot--running {
+    animation: none;
+  }
+}
