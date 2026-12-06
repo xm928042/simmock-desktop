@@ -23,8 +23,8 @@ import {
   useWorkbenchStore,
 } from '../src/stores/workbench.ts'
 import { useWorkspaceStore } from '../src/stores/workspace.ts'
-import { PROJECT_FORMAT } from '../src/types/contracts.ts'
-import type { ImportReport, SseReceivedEvent, WsFrameMessage } from '../src/types/host.ts'
+import { PROJECT_FORMAT, type ImportReport } from '../src/types/contracts.ts'
+import type { DebugGraphQlRequest, SseReceivedEvent, WsFrameMessage } from '../src/types/host.ts'
 import { computeApiKey, createDefaultApiSpec, createKvRow } from '../src/utils/apiDraft.ts'
 
 test('workspace store handles CRUD, secret-leak protection on save, port_in_use conflict, and external reload draft protection', async () => {
@@ -528,4 +528,533 @@ test('debug store isolates per-tab state, dispatches all 5 protocols, and bounds
   // Dispose tab cleans up state cleanly
   debug.disposeTabState('tab-sse')
   assert.equal(debug.getTabState('tab-sse'), null)
+})
+
+function createDeferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (err: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (err: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('regression [P1-1]: handleExternalWorkspaceChanged protects draft edited while snapshot fetch is in flight', async () => {
+  setActivePinia(createPinia())
+  const demoTransport = createBrowserDemoTransport()
+  const pendingSnap = createDeferred<unknown>()
+  let interceptNextGetSnapshot = false
+
+  const client = new HostClient({
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.workspaceGetSnapshot && interceptNextGetSnapshot) {
+        interceptNextGetSnapshot = false
+        return (await pendingSnap.promise) as T
+      }
+      return demoTransport.invoke<T>(cmd, args)
+    },
+  })
+
+  const store = useWorkspaceStore()
+  store.setClient(client)
+  const list = await store.refreshWorkspaces()
+  const demoId = list[0].record.id
+  await store.selectWorkspace(demoId)
+  assert.equal(store.isDirty, false)
+
+  // Fetch baseline snapshot that disk would return later
+  const diskSnapshot = await demoTransport.invoke<{
+    project: { project: { name: string } }
+    record: { name: string }
+  }>(HOST_IPC_COMMANDS.workspaceGetSnapshot, { workspaceId: demoId })
+  diskSnapshot.project.project.name = 'Disk Updated While Editing'
+  diskSnapshot.record.name = 'Disk Updated While Editing'
+
+  // Trigger external reload while clean; pause its workspaceGetSnapshot response
+  interceptNextGetSnapshot = true
+  const reloadPromise = store.handleExternalWorkspaceChanged({
+    workspace_id: demoId,
+    root_path: '/demo/simmock-demo',
+    changed_relative_paths: ['simmock.project.json'],
+    parse_errors: [],
+    mock_reloaded: true,
+    reloaded_at_utc: '2026-12-07T02:00:00Z',
+  })
+
+  // User starts editing before async snapshot resolves
+  store.mutateDraftProject((proj) => {
+    proj.project.name = 'User Mid-Flight Edit'
+  })
+  assert.equal(store.isDirty, true)
+
+  // Now disk snapshot finishes arriving
+  pendingSnap.resolve(diskSnapshot)
+  await reloadPromise
+
+  // Draft MUST remain untouched and externalChangeConflict MUST be flagged
+  assert.equal(store.draftProject?.project.name, 'User Mid-Flight Edit')
+  assert.equal(store.isDirty, true)
+  assert.ok(store.externalChangeConflict !== null)
+  assert.deepEqual(store.externalChangeConflict.changed_relative_paths, ['simmock.project.json'])
+})
+
+test('regression [P1-2]: slow selectWorkspace A vs fast selectWorkspace B settles on B and saveWorkspace preserves mid-flight edits', async () => {
+  setActivePinia(createPinia())
+  const demoTransport = createBrowserDemoTransport()
+  const wsA = await demoTransport.invoke<{ record: { id: string } }>(
+    HOST_IPC_COMMANDS.workspaceCreate,
+    { rootPath: '/demo/ws-a', projectCode: 'ws-a', name: 'Workspace A', defaultPort: 9501 },
+  )
+  const wsB = await demoTransport.invoke<{ record: { id: string } }>(
+    HOST_IPC_COMMANDS.workspaceCreate,
+    { rootPath: '/demo/ws-b', projectCode: 'ws-b', name: 'Workspace B', defaultPort: 9502 },
+  )
+
+  const slowA = createDeferred<unknown>()
+  const pendingSave = createDeferred<unknown>()
+  let holdA = true
+  let holdSave = false
+
+  const client = new HostClient({
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.workspaceGetSnapshot && args?.workspaceId === wsA.record.id && holdA) {
+        holdA = false
+        return (await slowA.promise) as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.workspaceSave && holdSave) {
+        holdSave = false
+        return (await pendingSave.promise) as T
+      }
+      return demoTransport.invoke<T>(cmd, args)
+    },
+  })
+
+  const store = useWorkspaceStore()
+  store.setClient(client)
+  await store.refreshWorkspaces()
+
+  // Start slow select A, then immediately start fast select B
+  const pSelectA = store.selectWorkspace(wsA.record.id)
+  const pSelectB = store.selectWorkspace(wsB.record.id)
+
+  const resB = await pSelectB
+  assert.equal(resB?.record.id, wsB.record.id)
+  assert.equal(store.activeWorkspaceId, wsB.record.id)
+  assert.equal(store.loading, true, 'loading must remain true while select A is still pending')
+
+  // Late snapshot A finally arrives -> must be discarded without clobbering B
+  const snapA = await demoTransport.invoke(HOST_IPC_COMMANDS.workspaceGetSnapshot, {
+    workspaceId: wsA.record.id,
+  })
+  slowA.resolve(snapA)
+  const resA = await pSelectA
+  assert.equal(resA, null)
+  assert.equal(store.activeWorkspaceId, wsB.record.id)
+  assert.equal(store.draftProject?.project.name, 'Workspace B')
+  assert.equal(store.loading, false)
+
+  // Save concurrency guard: user edits again while saveWorkspace is in flight
+  store.mutateDraftProject((proj) => {
+    proj.project.name = 'Workspace B Saved V1'
+  })
+  const savedSnap = await demoTransport.invoke(HOST_IPC_COMMANDS.workspaceSave, {
+    workspaceId: wsB.record.id,
+    project: store.draftProject,
+  })
+  holdSave = true
+  const savePromise = store.saveWorkspace()
+  assert.equal(store.saving, true)
+
+  // User makes another edit before save finishes
+  store.mutateDraftProject((proj) => {
+    proj.project.name = 'Workspace B Newer Unsaved Edit'
+  })
+
+  pendingSave.resolve(savedSnap)
+  await savePromise
+
+  assert.equal(store.saving, false)
+  assert.equal(store.snapshot?.project.project.name, 'Workspace B Saved V1')
+  assert.equal(store.draftProject?.project.name, 'Workspace B Newer Unsaved Edit')
+  assert.equal(store.isDirty, true)
+
+  // Close workspace purges matching secretKeyCache entries
+  await store.setSecretValue(`env:${wsB.record.id}:local-mock`, 'TOKEN', 'secret-val')
+  await store.setSecretValue('env:other-ws:local-mock', 'OTHER', 'other-val')
+  assert.deepEqual(store.secretKeyCache[`env:${wsB.record.id}:local-mock`], ['TOKEN'])
+  await store.closeWorkspace(wsB.record.id)
+  assert.equal(store.secretKeyCache[`env:${wsB.record.id}:local-mock`], undefined)
+  assert.deepEqual(store.secretKeyCache['env:other-ws:local-mock'], ['OTHER'])
+})
+
+test('regression [P1-3] & [P2-6]: debug store drops stale concurrent HTTP/SSE responses & frames, applies GraphQL params, and guards gRPC/missing sync', async () => {
+  setActivePinia(createPinia())
+  const sseRun1 = createDeferred<unknown>()
+  const sseRun2 = createDeferred<unknown>()
+  const httpRun1 = createDeferred<unknown>()
+  const httpRun2 = createDeferred<unknown>()
+  let sseCallCount = 0
+  let httpCallCount = 0
+  let sseCh1: HostChannelHandle<SseReceivedEvent> | null = null
+  let sseCh2: HostChannelHandle<SseReceivedEvent> | null = null
+  const graphqlUrls: string[] = []
+
+  const client = new HostClient({
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.debugExecuteSse) {
+        sseCallCount += 1
+        const ch = args?.onEvent as HostChannelHandle<SseReceivedEvent>
+        if (sseCallCount === 1) {
+          sseCh1 = ch
+          return (await sseRun1.promise) as T
+        }
+        sseCh2 = ch
+        return (await sseRun2.promise) as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.debugExecuteHttp) {
+        httpCallCount += 1
+        if (httpCallCount === 1) {
+          return (await httpRun1.promise) as T
+        }
+        return (await httpRun2.promise) as T
+      }
+      if (cmd === HOST_IPC_COMMANDS.debugExecuteGraphQl) {
+        const req = args?.req as DebugGraphQlRequest
+        graphqlUrls.push(req.url)
+        return {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          data: { ok: true },
+          errors: [],
+          extensions: null,
+          raw_body: '{"data":{"ok":true}}',
+          timings: { dns_ms: 1, tcp_ms: 1, tls_ms: 0, ttfb_ms: 2, download_ms: 1, total_ms: 5 },
+        } as T
+      }
+      return {} as T
+    },
+    createChannel<T>(onmessage: (event: T) => void): HostChannelHandle<T> {
+      return { onmessage }
+    },
+  })
+
+  const debug = useDebugStore()
+  debug.setClient(client)
+
+  // 1) Concurrent SSE requests on same tab: old channel keeps emitting after run 2 starts
+  const sseState = debug.hydrateFromApi('tab-race-sse', createDefaultApiSpec('sse'), 'http://127.0.0.1:9000')
+  const pSse1 = debug.executeActiveProtocol('tab-race-sse', 'ws-1', 'local-mock')
+  await Promise.resolve()
+  sseCh1?.onmessage?.({ event: 'old', id: 'old-1', data: 'from-run-1', retry_ms: null })
+  assert.equal(sseState.sseEvents.length, 1)
+
+  const pSse2 = debug.executeActiveProtocol('tab-race-sse', 'ws-1', 'local-mock')
+  await Promise.resolve()
+  // Stale stream emits late event -> MUST be dropped
+  sseCh1?.onmessage?.({ event: 'old', id: 'old-2', data: 'stale-late-frame', retry_ms: null })
+  sseCh2?.onmessage?.({ event: 'new', id: 'new-1', data: 'from-run-2', retry_ms: null })
+  assert.deepEqual(
+    sseState.sseEvents.map((e) => e.data),
+    ['from-run-2'],
+  )
+
+  // Old run finishes first -> MUST NOT reset running=false or overwrite sseResult
+  sseRun1.resolve({
+    status: 500,
+    headers: {},
+    events: [{ event: 'old', id: 'old-3', data: 'stale-result', retry_ms: null }],
+    timed_out: false,
+    truncated_by_max_events: false,
+    total_ms: 99,
+  })
+  await pSse1
+  assert.equal(sseState.running, true)
+  assert.equal(sseState.sseResult, null)
+
+  // New run completes -> updates sseResult and clears running=false
+  sseRun2.resolve({
+    status: 200,
+    headers: {},
+    events: [{ event: 'new', id: 'new-1', data: 'from-run-2', retry_ms: null }],
+    timed_out: false,
+    truncated_by_max_events: false,
+    total_ms: 12,
+  })
+  await pSse2
+  assert.equal(sseState.running, false)
+  assert.equal(sseState.sseResult?.status, 200)
+  assert.deepEqual(
+    sseState.sseEvents.map((e) => e.data),
+    ['from-run-2'],
+  )
+
+  // 2) Concurrent HTTP requests: run 2 finishes fast, run 1 resolves late -> run 2 response preserved
+  const httpState = debug.hydrateFromApi('tab-race-http', createDefaultApiSpec('http'), 'http://127.0.0.1:9000')
+  const pHttp1 = debug.executeActiveProtocol('tab-race-http', 'ws-1', 'local-mock')
+  const pHttp2 = debug.executeActiveProtocol('tab-race-http', 'ws-1', 'local-mock')
+  httpRun2.resolve({
+    status: 201,
+    final_url: 'http://127.0.0.1:9000/new',
+    headers: {},
+    body_text: '{"run":2}',
+    body_json: { run: 2 },
+    body_size_bytes: 9,
+    timings: { dns_ms: 1, tcp_ms: 1, tls_ms: 0, ttfb_ms: 1, download_ms: 1, total_ms: 4 },
+    assertions: [],
+    assertions_passed: true,
+  })
+  await pHttp2
+  assert.equal(httpState.running, false)
+  assert.equal(httpState.httpResult?.status, 201)
+
+  httpRun1.resolve({
+    status: 503,
+    final_url: 'http://127.0.0.1:9000/old',
+    headers: {},
+    body_text: '{"run":1}',
+    body_json: { run: 1 },
+    body_size_bytes: 9,
+    timings: { dns_ms: 1, tcp_ms: 1, tls_ms: 0, ttfb_ms: 1, download_ms: 1, total_ms: 4 },
+    assertions: [],
+    assertions_passed: true,
+  })
+  await pHttp1
+  assert.equal(httpState.httpResult?.status, 201)
+  assert.deepEqual(httpState.httpResult?.body_json, { run: 2 })
+
+  // 3) GraphQL execute & introspect sync state.params into URL
+  const gqlState = debug.hydrateFromApi('tab-gql-params', createDefaultApiSpec('graphql'), 'http://127.0.0.1:9000')
+  gqlState.params.push(createKvRow('tenant', '${vars.tenant}', true))
+  gqlState.params.push(createKvRow('disabled', 'nope', false))
+  await debug.executeActiveProtocol('tab-gql-params', 'ws-1', 'local-mock')
+  await debug.introspectGraphQl('tab-gql-params', 'ws-1', 'local-mock')
+  assert.deepEqual(graphqlUrls, [
+    'http://127.0.0.1:9000/graphql?tenant=${vars.tenant}',
+    'http://127.0.0.1:9000/graphql?tenant=${vars.tenant}',
+  ])
+
+  // 4) P3: syncParamsFromUrl does not re-create missing tab; syncParamsFromUrl/syncUrlFromParams are no-ops for gRPC
+  debug.syncParamsFromUrl('non-existent-tab', 'http://127.0.0.1:9000/a?x=1')
+  assert.equal(debug.getTabState('non-existent-tab'), null)
+  const grpcState = debug.hydrateFromApi('tab-grpc-noop', createDefaultApiSpec('grpc'), 'http://127.0.0.1:9000')
+  grpcState.params.push(createKvRow('ignored', '1', true))
+  debug.syncUrlFromParams('tab-grpc-noop')
+  debug.syncParamsFromUrl('tab-grpc-noop', 'http://127.0.0.1:9999?foo=bar')
+  assert.equal(grpcState.url, 'http://127.0.0.1:9000')
+})
+
+test('regression [P2-4] & [P3]: mergeImportedProject merges bank, preserves local stubs/steps, avoids dual default envs, and tabs sync scopes by workspaceId', async () => {
+  setActivePinia(createPinia())
+  const store = useWorkspaceStore()
+  store.setClient(new HostClient(createBrowserDemoTransport()))
+  const list = await store.refreshWorkspaces()
+  await store.selectWorkspace(list[0].record.id)
+
+  // Add custom local stub, pre_step, and assertion onto existing GET:/api/orders
+  store.mutateDraftProject((proj) => {
+    proj.directories.push('/orders/') // unnormalized duplicate to verify normalization
+    const ordersApi = proj.apis.find((a) => computeApiKey(a) === 'http:GET:/api/orders')!
+    ordersApi.examples.push({
+      ...ordersApi.examples[0],
+      name: 'Local Custom Error Stub',
+      status_code: 500,
+      is_default: false,
+    })
+    ordersApi.pre_steps.push({
+      id: 'local-pre-1',
+      kind: 'set_var',
+      var_name: 'trace_id',
+      value: 'abc',
+      assertions: [],
+    })
+  })
+
+  const importedOrdersApi = createDefaultApiSpec('http', 'imported-orders')
+  importedOrdersApi.method = 'GET'
+  importedOrdersApi.path = '/api/orders'
+  importedOrdersApi.name = 'List Orders Imported'
+  importedOrdersApi.examples = [
+    {
+      ...importedOrdersApi.examples[0],
+      name: 'Default Orders', // collides with existing stub name -> must NOT overwrite local stub
+      status_code: 201,
+      is_default: true,
+    },
+    {
+      ...importedOrdersApi.examples[0],
+      name: 'Imported Empty Page',
+      status_code: 200,
+      is_default: true, // existing already has a default -> must be normalized to false
+    },
+  ]
+
+  const report: ImportReport = {
+    format: 'native',
+    project: {
+      format: PROJECT_FORMAT,
+      exported_at: '2026-12-07T02:00:00Z',
+      project: {
+        code: 'ext',
+        name: 'External',
+        description: '',
+        faker_locale: 'zh_CN',
+        base_path: '',
+        default_port: 9000,
+        global_headers: {},
+        upstream_proxy: null,
+      },
+      directories: ['orders', 'payments'],
+      environments: [
+        {
+          slug: 'imported-prod',
+          name: 'Imported Prod',
+          scope: 'local',
+          is_default: true, // workspace already has local-mock as default -> must become false
+          variables: [],
+        },
+      ],
+      apis: [importedOrdersApi],
+      bank: {
+        datasources: [
+          {
+            key: 'local_sqlite', // already exists -> skipped
+            name: 'Duplicate SQLite',
+            scope: 'local',
+            managed_by_server: false,
+            db_type: 'sqlite',
+            host: 'dup.db',
+            port: null,
+            database_name: 'dup',
+            username: '',
+            secret_ref: null,
+            is_enabled: true,
+          },
+          {
+            key: 'orders_pg',
+            name: 'Orders PG',
+            scope: 'local',
+            managed_by_server: false,
+            db_type: 'postgres',
+            host: '127.0.0.1',
+            port: 5432,
+            database_name: 'orders',
+            username: 'dev',
+            secret_ref: null,
+            is_enabled: true,
+          },
+        ],
+        variables: [
+          {
+            key: 'default_currency',
+            name: 'Dup Currency',
+            scope: 'global',
+            api_key: null,
+            value: 'USD',
+            is_secret: false,
+            source: 'manual',
+          },
+          {
+            key: 'tax_rate',
+            name: 'Tax Rate',
+            scope: 'global',
+            api_key: null,
+            value: '0.13',
+            is_secret: false,
+            source: 'manual',
+          },
+        ],
+        operations: [
+          {
+            key: 'count_orders', // already exists -> skipped
+            name: 'Dup Count',
+            op_type: 'db_query',
+            datasource_key: 'local_sqlite',
+            sql_text: 'SELECT 1',
+            timeout_ms: 1000,
+            is_write: false,
+            capture_rules: [],
+          },
+          {
+            key: 'fetch_latest_order',
+            name: 'Fetch Latest Order',
+            op_type: 'db_query',
+            datasource_key: 'orders_pg',
+            sql_text: 'SELECT * FROM orders LIMIT 1',
+            timeout_ms: 2000,
+            is_write: false,
+            capture_rules: [],
+          },
+        ],
+      },
+      scenarios: [],
+      load_plans: [],
+      assets_manifest: [],
+    },
+    diagnostics: [],
+    skipped_scripts: [],
+    stats: {
+      directories: 2,
+      apis: 1,
+      examples: 2,
+      environments: 1,
+      assets: 0,
+      skipped_items: 0,
+      skipped_scripts: 0,
+    },
+  }
+
+  const outcome = store.mergeImportedProject(report)
+  assert.equal(outcome.updatedApis, 1)
+  assert.equal(outcome.addedDirectories, 1) // only 'payments'; 'orders' was deduplicated
+  assert.equal(outcome.addedEnvironments, 1)
+  assert.equal(outcome.addedDataSources, 1)
+  assert.equal(outcome.addedBankVariables, 1)
+  assert.equal(outcome.addedBankOperations, 1)
+
+  const project = store.draftProject!
+  // Single default environment invariant preserved
+  assert.equal(project.environments.filter((e) => e.is_default).length, 1)
+  assert.equal(project.environments.find((e) => e.slug === 'imported-prod')?.is_default, false)
+
+  // Local Mock Stubs, pre_steps, assertions, and directory_path preserved; new imported stub appended
+  const mergedOrders = project.apis.find((a) => computeApiKey(a) === 'http:GET:/api/orders')!
+  assert.equal(mergedOrders.directory_path, 'orders')
+  assert.equal(mergedOrders.pre_steps.length, 1)
+  assert.equal(mergedOrders.assertions.length, 1)
+  assert.deepEqual(
+    mergedOrders.examples.map((e) => e.name),
+    ['Default Orders', 'Local Custom Error Stub', 'Imported Empty Page'],
+  )
+  assert.equal(mergedOrders.examples[0].status_code, 200)
+  assert.equal(mergedOrders.examples.filter((e) => e.is_default).length, 1)
+
+  // Bank merged without overwriting existing entries
+  assert.equal(project.bank.datasources.length, 2)
+  assert.equal(project.bank.variables.length, 2)
+  assert.equal(project.bank.operations.length, 2)
+  assert.equal(
+    project.bank.variables.find((v) => v.key === 'default_currency')?.value,
+    'CNY',
+  )
+
+  // P3: syncTabFromApi with workspaceId isolates same-path tabs across workspaces
+  const tabs = useTabsStore()
+  const sharedApi = createDefaultApiSpec('http', 'orders')
+  sharedApi.path = '/api/shared'
+  sharedApi.name = 'Shared'
+  const tabWs1 = tabs.openApiTab('ws-1', sharedApi)
+  const tabWs2 = tabs.openApiTab('ws-2', sharedApi)
+  tabs.syncTabFromApi(
+    'http:GET:/api/shared',
+    { ...sharedApi, name: 'WS1 Renamed', path: '/api/ws1-only' },
+    undefined,
+    'ws-1',
+  )
+  assert.equal(tabs.tabs.find((t) => t.id === tabWs1.id)?.title, 'WS1 Renamed')
+  assert.equal(tabs.tabs.find((t) => t.id === tabWs2.id)?.title, 'Shared')
 })

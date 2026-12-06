@@ -53,6 +53,10 @@ test('computeApiKey aligns with Rust protocol:METHOD:path semantics across all 5
   )
   assert.equal(
     computeApiKey({ protocol: 'sse', method: '', path: '/events/orders' }),
+    'sse::/events/orders',
+  )
+  assert.equal(
+    computeApiKey({ protocol: 'sse', method: 'get', path: '/events/orders' }),
     'sse:GET:/events/orders',
   )
   assert.equal(

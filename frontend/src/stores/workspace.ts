@@ -14,7 +14,7 @@ import type {
   WorkspaceSnapshot,
   WorkspaceSummary,
 } from '../types/host.ts'
-import { cloneValue, computeApiKey } from '../utils/apiDraft.ts'
+import { cloneValue, computeApiKey, defaultMethodForProtocol } from '../utils/apiDraft.ts'
 import { formatHostError, isPortInUseError, parseHostError } from '../utils/hostError.ts'
 
 export interface PortConflictState {
@@ -28,6 +28,9 @@ export interface MergeImportOutcome {
   updatedApis: number
   addedDirectories: number
   addedEnvironments: number
+  addedDataSources: number
+  addedBankVariables: number
+  addedBankOperations: number
 }
 
 function normalizeDirectoryPath(dirPath: string): string {
@@ -68,8 +71,30 @@ function buildUniqueCopyPath(existingKeys: Set<string>, api: ApiSpec): { path: s
   return { path: `${pathOnly}-copy-${Date.now()}${querySuffix}` }
 }
 
+function matchesWorkspaceSecretScope(scope: string, workspaceId: string, projectCode?: string): boolean {
+  if (scope === workspaceId) return true
+  if (scope.startsWith(`${workspaceId}:`) || scope.includes(`:${workspaceId}:`) || scope.endsWith(`:${workspaceId}`)) {
+    return true
+  }
+  if (projectCode) {
+    if (
+      scope === projectCode ||
+      scope.startsWith(`${projectCode}:`) ||
+      scope.includes(`:${projectCode}:`) ||
+      scope.endsWith(`:${projectCode}`)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   let client: HostClient = hostClient
+  let workspaceOpSeq = 0
+  let draftEditSeq = 0
+  let pendingLoads = 0
+  let pendingSaves = 0
 
   const workspaces = ref<WorkspaceSummary[]>([])
   const activeWorkspaceId = ref<string | null>(null)
@@ -129,6 +154,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     portConflict.value = null
   }
 
+  function beginLoad(): void {
+    pendingLoads += 1
+    loading.value = true
+  }
+
+  function endLoad(): void {
+    pendingLoads = Math.max(0, pendingLoads - 1)
+    loading.value = pendingLoads > 0
+  }
+
+  function beginSave(): void {
+    pendingSaves += 1
+    saving.value = true
+  }
+
+  function endSave(): void {
+    pendingSaves = Math.max(0, pendingSaves - 1)
+    saving.value = pendingSaves > 0
+  }
+
   function applySnapshot(nextSnapshot: WorkspaceSnapshot): void {
     activeWorkspaceId.value = nextSnapshot.record.id
     snapshot.value = cloneValue(nextSnapshot)
@@ -167,11 +212,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshWorkspaces(): Promise<WorkspaceSummary[]> {
-    loading.value = true
+    beginLoad()
+    const opSeqAtStart = workspaceOpSeq
     try {
       const list = await client.workspaceList()
       workspaces.value = list
       if (
+        opSeqAtStart === workspaceOpSeq &&
         activeWorkspaceId.value &&
         !list.some((item) => item.record.id === activeWorkspaceId.value)
       ) {
@@ -187,23 +234,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       lastError.value = parseHostError(err)
       return workspaces.value
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 
   async function openWorkspace(rootPath: string): Promise<WorkspaceSnapshot | null> {
-    loading.value = true
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
     lastError.value = null
     try {
       const snap = await client.workspaceOpen(rootPath)
+      if (opSeq !== workspaceOpSeq) {
+        return null
+      }
       applySnapshot(snap)
       await refreshWorkspaces()
       return snap
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return null
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 
@@ -213,40 +266,56 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     name: string,
     defaultPort?: number | null,
   ): Promise<WorkspaceSnapshot | null> {
-    loading.value = true
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
     lastError.value = null
     try {
       const snap = await client.workspaceCreate(rootPath, projectCode, name, defaultPort)
+      if (opSeq !== workspaceOpSeq) {
+        return null
+      }
       applySnapshot(snap)
       await refreshWorkspaces()
       return snap
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return null
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 
   async function selectWorkspace(workspaceId: string): Promise<WorkspaceSnapshot | null> {
-    loading.value = true
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
     lastError.value = null
     try {
       const snap = await client.workspaceGetSnapshot(workspaceId)
+      if (opSeq !== workspaceOpSeq) {
+        return null
+      }
       applySnapshot(snap)
       await refreshMockStatuses()
       return snap
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return null
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 
   async function closeWorkspace(workspaceId: string): Promise<boolean> {
-    loading.value = true
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
     lastError.value = null
+    const closingProjectCode =
+      workspaces.value.find((w) => w.record.id === workspaceId)?.record.project_code ??
+      (snapshot.value?.record.id === workspaceId ? snapshot.value.record.project_code : undefined)
     try {
       await client.workspaceClose(workspaceId)
       if (activeWorkspaceId.value === workspaceId) {
@@ -259,19 +328,29 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (portConflict.value?.workspaceId === workspaceId) {
         portConflict.value = null
       }
+      const nextCache: Record<string, string[]> = {}
+      for (const [scope, keys] of Object.entries(secretKeyCache.value)) {
+        if (!matchesWorkspaceSecretScope(scope, workspaceId, closingProjectCode)) {
+          nextCache[scope] = keys
+        }
+      }
+      secretKeyCache.value = nextCache
       await refreshWorkspaces()
       return true
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return false
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 
   function mutateDraftProject(mutator: (project: SimMockProjectEnvelope) => void): void {
     if (!draftProject.value) return
     mutator(draftProject.value)
+    draftEditSeq += 1
     triggerRef(draftProject)
     isDirty.value = true
   }
@@ -279,6 +358,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function upsertApi(api: ApiSpec, originalApiKey?: string): ApiSpec | null {
     if (!draftProject.value) return null
     const cloned = cloneValue(api)
+    cloned.method = cloned.method.trim().toUpperCase() || defaultMethodForProtocol(cloned.protocol)
     const normalizedDir = normalizeDirectoryPath(cloned.directory_path)
     cloned.directory_path = normalizedDir
     const targetKey = originalApiKey ?? computeApiKey(cloned)
@@ -367,41 +447,137 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       updatedApis: 0,
       addedDirectories: 0,
       addedEnvironments: 0,
+      addedDataSources: 0,
+      addedBankVariables: 0,
+      addedBankOperations: 0,
     }
     if (!draftProject.value) return outcome
 
     mutateDraftProject((project) => {
+      // Normalize existing directories first before deduplicating imported entries.
+      const normalizedExistingDirs: string[] = []
+      const existingDirSet = new Set<string>()
+      for (const rawDir of project.directories) {
+        const dir = normalizeDirectoryPath(rawDir)
+        if (dir && !existingDirSet.has(dir)) {
+          existingDirSet.add(dir)
+          normalizedExistingDirs.push(dir)
+        }
+      }
+      project.directories = normalizedExistingDirs
+
       for (const rawDir of report.project.directories) {
         const dir = normalizeDirectoryPath(rawDir)
-        if (dir && !project.directories.includes(dir)) {
+        if (dir && !existingDirSet.has(dir)) {
+          existingDirSet.add(dir)
           project.directories.push(dir)
           outcome.addedDirectories += 1
         }
       }
 
+      let hasDefaultEnv = project.environments.some((env) => env.is_default)
       for (const importedEnv of report.project.environments) {
         const exists = project.environments.some((env) => env.slug === importedEnv.slug)
         if (!exists) {
-          project.environments.push(cloneValue(importedEnv))
+          const clonedEnv = cloneValue(importedEnv)
+          if (hasDefaultEnv) {
+            clonedEnv.is_default = false
+          } else if (clonedEnv.is_default) {
+            hasDefaultEnv = true
+          }
+          project.environments.push(clonedEnv)
           outcome.addedEnvironments += 1
         }
       }
 
       for (const importedApi of report.project.apis) {
         const cloned = cloneValue(importedApi)
+        cloned.method = cloned.method.trim().toUpperCase() || defaultMethodForProtocol(cloned.protocol)
         cloned.directory_path = normalizeDirectoryPath(cloned.directory_path)
-        if (cloned.directory_path && !project.directories.includes(cloned.directory_path)) {
-          project.directories.push(cloned.directory_path)
-          outcome.addedDirectories += 1
-        }
         const key = computeApiKey(cloned)
         const idx = project.apis.findIndex((existing) => computeApiKey(existing) === key)
         if (idx >= 0) {
-          project.apis.splice(idx, 1, cloned)
+          const existing = project.apis[idx]
+          const preservedExamples = cloneValue(existing.examples)
+          const existingNames = new Set(preservedExamples.map((ex) => ex.name))
+          let hasDefaultExample = preservedExamples.some((ex) => ex.is_default)
+          for (const importedStub of cloned.examples) {
+            if (!existingNames.has(importedStub.name)) {
+              const stubCopy = cloneValue(importedStub)
+              if (hasDefaultExample) {
+                stubCopy.is_default = false
+              } else if (stubCopy.is_default) {
+                hasDefaultExample = true
+              }
+              preservedExamples.push(stubCopy)
+              existingNames.add(stubCopy.name)
+            }
+          }
+
+          const mergedDir = existing.directory_path
+            ? normalizeDirectoryPath(existing.directory_path)
+            : cloned.directory_path
+          if (mergedDir && !existingDirSet.has(mergedDir)) {
+            existingDirSet.add(mergedDir)
+            project.directories.push(mergedDir)
+            outcome.addedDirectories += 1
+          }
+
+          const mergedApi: ApiSpec = {
+            ...cloned,
+            directory_path: mergedDir,
+            name: cloned.name.trim() ? cloned.name : existing.name,
+            description: cloned.description.trim() ? cloned.description : existing.description,
+            pre_steps:
+              existing.pre_steps.length > 0 ? cloneValue(existing.pre_steps) : cloned.pre_steps,
+            post_steps:
+              existing.post_steps.length > 0 ? cloneValue(existing.post_steps) : cloned.post_steps,
+            assertions:
+              existing.assertions.length > 0 ? cloneValue(existing.assertions) : cloned.assertions,
+            grpc: cloned.grpc ?? cloneValue(existing.grpc ?? null),
+            examples: preservedExamples,
+          }
+          project.apis.splice(idx, 1, mergedApi)
           outcome.updatedApis += 1
         } else {
+          if (cloned.directory_path && !existingDirSet.has(cloned.directory_path)) {
+            existingDirSet.add(cloned.directory_path)
+            project.directories.push(cloned.directory_path)
+            outcome.addedDirectories += 1
+          }
           project.apis.push(cloned)
           outcome.addedApis += 1
+        }
+      }
+
+      // Incrementally merge Data Bank assets without duplicating existing entries.
+      const existingDsKeys = new Set(project.bank.datasources.map((ds) => ds.key))
+      for (const ds of report.project.bank.datasources) {
+        if (!existingDsKeys.has(ds.key)) {
+          existingDsKeys.add(ds.key)
+          project.bank.datasources.push(cloneValue(ds))
+          outcome.addedDataSources += 1
+        }
+      }
+
+      const bankVarKey = (v: { scope: string; api_key: string | null; key: string }): string =>
+        `${v.scope}\0${v.api_key ?? ''}\0${v.key}`
+      const existingVarKeys = new Set(project.bank.variables.map(bankVarKey))
+      for (const variable of report.project.bank.variables) {
+        const composite = bankVarKey(variable)
+        if (!existingVarKeys.has(composite)) {
+          existingVarKeys.add(composite)
+          project.bank.variables.push(cloneValue(variable))
+          outcome.addedBankVariables += 1
+        }
+      }
+
+      const existingOpKeys = new Set(project.bank.operations.map((op) => op.key))
+      for (const op of report.project.bank.operations) {
+        if (!existingOpKeys.has(op.key)) {
+          existingOpKeys.add(op.key)
+          project.bank.operations.push(cloneValue(op))
+          outcome.addedBankOperations += 1
         }
       }
 
@@ -429,26 +605,38 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function saveWorkspace(): Promise<WorkspaceSnapshot | null> {
     if (!activeWorkspaceId.value || !draftProject.value) return null
-    saving.value = true
+    const savingWorkspaceId = activeWorkspaceId.value
+    const savingEditSeq = draftEditSeq
+    const opSeqAtStart = workspaceOpSeq
+    beginSave()
     lastError.value = null
     try {
       const saved = await client.workspaceSave(
-        activeWorkspaceId.value,
+        savingWorkspaceId,
         cloneValue(draftProject.value),
       )
-      applySnapshot(saved)
       const summary = workspaces.value.find((w) => w.record.id === saved.record.id)
       if (summary) {
         summary.record = cloneValue(saved.record)
         summary.parse_error_count = saved.parse_errors.length
       }
+      if (activeWorkspaceId.value === savingWorkspaceId && opSeqAtStart === workspaceOpSeq) {
+        snapshot.value = cloneValue(saved)
+        if (draftEditSeq === savingEditSeq) {
+          draftProject.value = cloneValue(saved.project)
+          isDirty.value = false
+          externalChangeConflict.value = null
+        }
+      }
       return saved
     } catch (err: unknown) {
       // Preserve draftProject and isDirty intact on save failures (including secret_plaintext_forbidden).
-      lastError.value = parseHostError(err)
+      if (activeWorkspaceId.value === savingWorkspaceId && opSeqAtStart === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return null
     } finally {
-      saving.value = false
+      endSave()
     }
   }
 
@@ -559,12 +747,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
 
+    const opSeqAtStart = workspaceOpSeq
     try {
       const fresh = await client.workspaceGetSnapshot(notif.workspace_id)
+      if (opSeqAtStart !== workspaceOpSeq || activeWorkspaceId.value !== notif.workspace_id) {
+        return
+      }
+      if (isDirty.value) {
+        // User edited draft while snapshot fetch was in flight; never clobber draft.
+        externalChangeConflict.value = cloneValue(notif)
+        return
+      }
       applySnapshot(fresh)
       await refreshWorkspaces()
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeqAtStart === workspaceOpSeq && activeWorkspaceId.value === notif.workspace_id) {
+        lastError.value = parseHostError(err)
+      }
     }
   }
 
@@ -574,18 +773,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       externalChangeConflict.value = null
       return null
     }
-    loading.value = true
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
     lastError.value = null
     try {
       const fresh = await client.workspaceGetSnapshot(targetId)
+      if (opSeq !== workspaceOpSeq || activeWorkspaceId.value !== targetId) {
+        return null
+      }
       applySnapshot(fresh)
       await refreshWorkspaces()
       return fresh
     } catch (err: unknown) {
-      lastError.value = parseHostError(err)
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
       return null
     } finally {
-      loading.value = false
+      endLoad()
     }
   }
 

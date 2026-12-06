@@ -92,15 +92,13 @@ export function defaultMethodForProtocol(protocol: ProtocolKind): string {
 }
 
 /**
- * Canonical API key aligned with Rust `host_runtime.rs` `api_matches_key`
+ * Canonical API key aligned 1:1 with Rust `host_runtime.rs` `api_matches_key`
  * protocol-qualified form: `{protocol}:{METHOD}:{path}`.
  */
 export function computeApiKey(api: Pick<ApiSpec, 'protocol' | 'method' | 'path'>): string {
   const protocol = api.protocol
-  const rawMethod = api.method.trim().toUpperCase()
-  const method = rawMethod || defaultMethodForProtocol(protocol)
-  const path = api.path.trim()
-  return `${protocol}:${method}:${path}`
+  const method = api.method.trim().toUpperCase()
+  return `${protocol}:${method}:${api.path}`
 }
 
 const TEMPLATE_TOKEN_RE = /(\$\{[^}]*\}|\{\{[^}]*\}\})/g

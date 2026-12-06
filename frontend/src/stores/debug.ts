@@ -237,8 +237,19 @@ function extractActualJsonFromState(state: TabDebugState): JsonValue | null {
 
 export const useDebugStore = defineStore('debug', () => {
   let client: HostClient = hostClient
+  const requestSeqMap = new Map<string, number>()
 
   const tabStates = ref<Record<string, TabDebugState>>({})
+
+  function bumpRequestSeq(tabId: string): number {
+    const next = (requestSeqMap.get(tabId) ?? 0) + 1
+    requestSeqMap.set(tabId, next)
+    return next
+  }
+
+  function isCurrentRequest(tabId: string, state: TabDebugState, reqId: number): boolean {
+    return tabStates.value[tabId] === state && requestSeqMap.get(tabId) === reqId
+  }
 
   function setClient(customClient: HostClient): void {
     client = customClient
@@ -287,18 +298,20 @@ export const useDebugStore = defineStore('debug', () => {
         api.protocol === 'sse' || api.protocol === 'websocket' ? 'stream' : 'body',
     })
 
+    bumpRequestSeq(tabId)
     tabStates.value[tabId] = next
     return next
   }
 
   function syncUrlFromParams(tabId: string): void {
     const state = tabStates.value[tabId]
-    if (!state) return
+    if (!state || state.protocol === 'grpc') return
     state.url = applyQueryParamsToUrl(state.url, state.params)
   }
 
   function syncParamsFromUrl(tabId: string, nextUrl: string): void {
-    const state = ensureTabState(tabId)
+    const state = tabStates.value[tabId]
+    if (!state || state.protocol === 'grpc') return
     state.url = nextUrl
     state.params = parseQueryParamsFromUrl(nextUrl)
   }
@@ -310,6 +323,7 @@ export const useDebugStore = defineStore('debug', () => {
     assertions?: AssertionSpec[],
   ): Promise<void> {
     const state = ensureTabState(tabId)
+    const reqId = bumpRequestSeq(tabId)
     state.running = true
     state.lastError = null
 
@@ -330,12 +344,15 @@ export const useDebugStore = defineStore('debug', () => {
             body,
             assertions: assertions ?? [],
           })
+          if (!isCurrentRequest(tabId, state, reqId)) return
           state.httpResult = result
           state.activeResponseTab = 'body'
           break
         }
 
         case 'graphql': {
+          const effectiveUrl =
+            state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
           const trimmedVars = state.graphqlVariables.trim()
           const variables = trimmedVars
             ? parseJsonOrThrow(trimmedVars, 'GraphQL Variables', 'GraphQL Variables')
@@ -343,12 +360,13 @@ export const useDebugStore = defineStore('debug', () => {
           const result = await client.debugExecuteGraphQl({
             workspace_id: workspaceId,
             env_slug: envSlug,
-            url: state.url,
+            url: effectiveUrl,
             query: state.graphqlQuery,
             operation_name: state.graphqlOperationName.trim() || null,
             variables,
             headers,
           })
+          if (!isCurrentRequest(tabId, state, reqId)) return
           state.graphqlResult = result
           state.activeResponseTab = 'body'
           break
@@ -370,9 +388,11 @@ export const useDebugStore = defineStore('debug', () => {
               body: state.bodyMode === 'none' ? null : state.bodyText,
             },
             (ev) => {
+              if (!isCurrentRequest(tabId, state, reqId)) return
               appendBounded(state.sseEvents, ev, MAX_STREAM_ITEMS)
             },
           )
+          if (!isCurrentRequest(tabId, state, reqId)) return
           state.sseResult = result
           if (state.sseEvents.length === 0 && result.events.length > 0) {
             for (const ev of result.events) {
@@ -401,9 +421,11 @@ export const useDebugStore = defineStore('debug', () => {
               outbound_frames: outboundFrames,
             },
             (frame) => {
+              if (!isCurrentRequest(tabId, state, reqId)) return
               appendBounded(state.wsFrames, frame, MAX_STREAM_ITEMS)
             },
           )
+          if (!isCurrentRequest(tabId, state, reqId)) return
           state.wsResult = result
           if (state.wsFrames.length === 0 && result.received_frames.length > 0) {
             for (const frame of result.received_frames) {
@@ -433,15 +455,20 @@ export const useDebugStore = defineStore('debug', () => {
             },
             workspaceId,
           )
+          if (!isCurrentRequest(tabId, state, reqId)) return
           state.grpcResult = result
           state.activeResponseTab = 'body'
           break
         }
       }
     } catch (err: unknown) {
-      state.lastError = parseHostError(err)
+      if (isCurrentRequest(tabId, state, reqId)) {
+        state.lastError = parseHostError(err)
+      }
     } finally {
-      state.running = false
+      if (isCurrentRequest(tabId, state, reqId)) {
+        state.running = false
+      }
     }
   }
 
@@ -451,26 +478,34 @@ export const useDebugStore = defineStore('debug', () => {
     envSlug: string | null,
   ): Promise<JsonValue | null> {
     const state = ensureTabState(tabId)
+    const reqId = bumpRequestSeq(tabId)
     state.running = true
     state.lastError = null
     try {
+      const effectiveUrl =
+        state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
       const result = await client.debugExecuteGraphQl({
         workspace_id: workspaceId,
         env_slug: envSlug,
-        url: state.url,
+        url: effectiveUrl,
         query: GRAPHQL_INTROSPECTION_QUERY,
         operation_name: 'IntrospectionQuery',
         variables: null,
         headers: rowsToRecord(state.headers),
       })
+      if (!isCurrentRequest(tabId, state, reqId)) return null
       state.graphqlSchema = result.data
       state.activeResponseTab = 'schema'
       return result.data
     } catch (err: unknown) {
-      state.lastError = parseHostError(err)
+      if (isCurrentRequest(tabId, state, reqId)) {
+        state.lastError = parseHostError(err)
+      }
       return null
     } finally {
-      state.running = false
+      if (isCurrentRequest(tabId, state, reqId)) {
+        state.running = false
+      }
     }
   }
 
@@ -500,11 +535,14 @@ export const useDebugStore = defineStore('debug', () => {
         actual,
         options: { report_extra_fields: reportExtraFields },
       })
+      if (tabStates.value[tabId] !== state) return null
       state.schemaDiffResult = diff
       state.activeResponseTab = 'schema_diff'
       return diff
     } catch (err: unknown) {
-      state.lastError = parseHostError(err)
+      if (tabStates.value[tabId] === state) {
+        state.lastError = parseHostError(err)
+      }
       return null
     }
   }
@@ -523,10 +561,13 @@ export const useDebugStore = defineStore('debug', () => {
         return null
       }
       const templatized = await client.matcherTemplatize({ input: actual })
+      if (tabStates.value[tabId] !== state) return null
       state.templatizeResult = templatized
       return templatized
     } catch (err: unknown) {
-      state.lastError = parseHostError(err)
+      if (tabStates.value[tabId] === state) {
+        state.lastError = parseHostError(err)
+      }
       return null
     }
   }
@@ -540,6 +581,7 @@ export const useDebugStore = defineStore('debug', () => {
     state.lastError = null
     try {
       const services = await client.protoInspect(workspaceId, inlineProtoSources ?? null)
+      if (tabStates.value[tabId] !== state) return null
       state.protoInspect = services
       if (!state.grpcService && services.length > 0) {
         const firstSvc = services[0]
@@ -551,12 +593,15 @@ export const useDebugStore = defineStore('debug', () => {
       }
       return services
     } catch (err: unknown) {
-      state.lastError = parseHostError(err)
+      if (tabStates.value[tabId] === state) {
+        state.lastError = parseHostError(err)
+      }
       return null
     }
   }
 
   function disposeTabState(tabId: string): void {
+    requestSeqMap.delete(tabId)
     delete tabStates.value[tabId]
   }
 

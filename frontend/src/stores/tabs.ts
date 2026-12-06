@@ -116,17 +116,22 @@ export const useTabsStore = defineStore('tabs', () => {
     tab.pinned = !tab.pinned
   }
 
-  function syncTabFromApi(apiKey: string, updatedApi: ApiSpec, newApiKey?: string): void {
+  function syncTabFromApi(
+    apiKey: string,
+    updatedApi: ApiSpec,
+    newApiKey?: string,
+    workspaceId?: string,
+  ): void {
     const resolvedNewKey = newApiKey ?? computeApiKey(updatedApi)
     const method = (updatedApi.method || defaultMethodForProtocol(updatedApi.protocol)).toUpperCase()
     const title = updatedApi.name.trim() || updatedApi.path || resolvedNewKey
     for (const tab of tabs.value) {
-      if (tab.kind === 'api' && tab.apiKey === apiKey) {
-        tab.apiKey = resolvedNewKey
-        tab.protocol = updatedApi.protocol
-        tab.method = method
-        tab.title = title
-      }
+      if (tab.kind !== 'api' || tab.apiKey !== apiKey) continue
+      if (workspaceId !== undefined && tab.workspaceId !== workspaceId) continue
+      tab.apiKey = resolvedNewKey
+      tab.protocol = updatedApi.protocol
+      tab.method = method
+      tab.title = title
     }
   }
 
