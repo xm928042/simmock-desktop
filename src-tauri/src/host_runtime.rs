@@ -638,6 +638,7 @@ impl DesktopHostRuntime {
         &self,
         root_path: &Path,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        self.ensure_not_shutdown()?;
         if !root_path.exists() {
             return Err(DesktopHostError::not_found(
                 format!("工作区目录 `{}`", root_path.display()),
@@ -702,14 +703,19 @@ impl DesktopHostRuntime {
             },
         };
 
+        self.ensure_not_shutdown()?;
         let persisted = self.inner.db.upsert_workspace(&record).await?;
         self.inner
             .db
             .rebuild_search_index(&persisted.id, &load_result.project)
             .await?;
 
+        self.ensure_not_shutdown()?;
         {
             let mut guard = self.inner.open_workspaces.write().await;
+            if self.inner.is_shutdown.load(Ordering::SeqCst) {
+                return Err(runtime_shutdown_error());
+            }
             guard.insert(
                 persisted.id.clone(),
                 OpenWorkspaceState {
@@ -720,9 +726,22 @@ impl DesktopHostRuntime {
             );
         }
 
-        self.inner
+        if let Err(err) = self
+            .inner
             .watcher
-            .watch_workspace(&persisted.id, &canonical_root)?;
+            .watch_workspace(&persisted.id, &canonical_root)
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            guard.remove(&persisted.id);
+            return Err(err);
+        }
+
+        if self.inner.is_shutdown.load(Ordering::SeqCst) {
+            let _ = self.inner.watcher.unwatch_workspace(&persisted.id);
+            let mut guard = self.inner.open_workspaces.write().await;
+            guard.remove(&persisted.id);
+            return Err(runtime_shutdown_error());
+        }
 
         let mock_status = self.mock_status_for(&persisted.id);
         Ok(WorkspaceSnapshot {
@@ -743,6 +762,7 @@ impl DesktopHostRuntime {
         name: &str,
         default_port: u16,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        self.ensure_not_shutdown()?;
         if root_path.join("simmock.project.json").exists() {
             return Err(DesktopHostError::new(
                 "desktop.workspace_already_exists",
@@ -781,6 +801,7 @@ impl DesktopHostRuntime {
         workspace_id: &str,
         project: SimMockProjectEnvelope,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        self.ensure_not_shutdown()?;
         let (root_path, existing_record) = self.resolve_workspace_root_and_record(workspace_id).await?;
 
         let write_root = root_path.clone();
@@ -798,12 +819,15 @@ impl DesktopHostRuntime {
             )
         })??;
 
-        let mut updated_record = existing_record;
-        updated_record.project_code = load_result.project.project.code.clone();
-        updated_record.name = load_result.project.project.name.clone();
-        updated_record.updated_at = now_utc_rfc3339();
-
-        let persisted = self.inner.db.upsert_workspace(&updated_record).await?;
+        let persisted = self
+            .inner
+            .db
+            .update_workspace_project_meta(
+                &existing_record.id,
+                &load_result.project.project.code,
+                &load_result.project.project.name,
+            )
+            .await?;
         self.inner
             .db
             .rebuild_search_index(&persisted.id, &load_result.project)
@@ -811,14 +835,11 @@ impl DesktopHostRuntime {
 
         {
             let mut guard = self.inner.open_workspaces.write().await;
-            guard.insert(
-                persisted.id.clone(),
-                OpenWorkspaceState {
-                    record: persisted.clone(),
-                    root_path: root_path.clone(),
-                    load_result: load_result.clone(),
-                },
-            );
+            if let Some(open) = guard.get_mut(&persisted.id) {
+                open.record = persisted.clone();
+                open.root_path = root_path.clone();
+                open.load_result = load_result.clone();
+            }
         }
 
         // Hot-reload active mock server if one is running for this workspace.
@@ -1780,11 +1801,12 @@ impl DesktopHostRuntime {
         let executor = ScenarioExecutor::build(cfg)
             .await
             .map_err(DesktopHostError::from)?;
-        let report = executor
+        let run_res = executor
             .run_scenario(scenario_id)
             .await
-            .map_err(DesktopHostError::from)?;
+            .map_err(DesktopHostError::from);
         executor.bank_manager().close_all().await;
+        let report = run_res?;
 
         Ok(ScenarioExecutionBundle {
             report,
@@ -2208,6 +2230,12 @@ impl DesktopHostRuntime {
                 .db
                 .set_sync_hashes(&state.record.id, &updated_base_hashes)
                 .await?;
+            if let Ok(Some(fresh_record)) = self.inner.db.get_workspace(&state.record.id).await {
+                let mut guard = self.inner.open_workspaces.write().await;
+                if let Some(open) = guard.get_mut(&state.record.id) {
+                    open.record = fresh_record;
+                }
+            }
 
             Ok(SyncPushOutcome {
                 plan,
@@ -2500,13 +2528,23 @@ impl DesktopHostRuntime {
             }
         };
 
-        record.project_code = load_result.project.project.code.clone();
-        record.name = load_result.project.project.name.clone();
-        record.updated_at = now_utc_rfc3339();
-
-        let persisted = match self.inner.db.upsert_workspace(&record).await {
+        let persisted = match self
+            .inner
+            .db
+            .update_workspace_project_meta(
+                &record.id,
+                &load_result.project.project.code,
+                &load_result.project.project.name,
+            )
+            .await
+        {
             Ok(rec) => rec,
-            Err(_) => record,
+            Err(_) => {
+                record.project_code = load_result.project.project.code.clone();
+                record.name = load_result.project.project.name.clone();
+                record.updated_at = now_utc_rfc3339();
+                record
+            }
         };
         let _ = self
             .inner
@@ -4989,6 +5027,128 @@ service Greeter {
             .expect_err("starting mock after shutdown must fail");
         assert_eq!(err.code, "desktop.runtime_shutdown");
         assert!(runtime.list_mock_statuses().is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_and_external_reload_preserve_sync_hashes_and_workspace_settings() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("preserve-meta-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "preserve-meta", "Preserve Meta", 0)
+            .await
+            .expect("create workspace");
+
+        let seeded_hashes =
+            compute_project_entity_hashes(&snap.project, true).expect("seed hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &seeded_hashes)
+            .await
+            .expect("persist sync hashes");
+        runtime
+            .set_workspace_port_override(&snap.record.id, Some(18999))
+            .await
+            .expect("set port override");
+
+        // Save project changes — must NOT clobber persisted last_sync_hashes_json or port override.
+        let mut updated_project = snap.project.clone();
+        updated_project.project.name = "Preserve Meta Updated".to_string();
+        let after_save = runtime
+            .save_workspace_project(&snap.record.id, updated_project)
+            .await
+            .expect("save project");
+        assert_eq!(after_save.record.name, "Preserve Meta Updated");
+        assert_eq!(after_save.record.local_port_override, Some(18999));
+        let hashes_after_save = runtime
+            .db()
+            .get_sync_hashes(&snap.record.id)
+            .await
+            .expect("hashes after save");
+        assert_eq!(hashes_after_save, seeded_hashes);
+
+        // External file edit triggers watcher reload — must also preserve sync hashes & settings.
+        let mut reload_rx = runtime.subscribe_workspace_reloads();
+        let manifest_path = ws_dir.join("simmock.project.json");
+        let raw = fs::read_to_string(&manifest_path).expect("read manifest");
+        let modified = raw.replace("Preserve Meta Updated", "Preserve Meta External");
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        fs::write(&manifest_path, modified).expect("external write");
+
+        let notif = tokio::time::timeout(Duration::from_secs(5), reload_rx.recv())
+            .await
+            .expect("reload event timeout")
+            .expect("reload event");
+        assert_eq!(notif.workspace_id, snap.record.id);
+
+        let hashes_after_reload = runtime
+            .db()
+            .get_sync_hashes(&snap.record.id)
+            .await
+            .expect("hashes after reload");
+        assert_eq!(hashes_after_reload, seeded_hashes);
+
+        let reloaded_snap = runtime
+            .get_workspace_snapshot(&snap.record.id)
+            .await
+            .expect("snapshot after reload");
+        assert_eq!(reloaded_snap.record.name, "Preserve Meta External");
+        assert_eq!(reloaded_snap.record.local_port_override, Some(18999));
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_guards_open_create_save_and_save_does_not_resurrect_closed_workspace() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("close-guard-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "close-guard", "Close Guard", 0)
+            .await
+            .expect("create workspace");
+
+        // Close workspace, then save via workspace_id (resolves from RuntimeDb): must NOT resurrect
+        // the closed workspace into open_workspaces without a watcher.
+        runtime
+            .close_workspace(&snap.record.id)
+            .await
+            .expect("close workspace");
+        let mut edited = snap.project.clone();
+        edited.project.name = "Close Guard Saved".to_string();
+        let saved = runtime
+            .save_workspace_project(&snap.record.id, edited.clone())
+            .await
+            .expect("save closed workspace");
+        assert_eq!(saved.record.name, "Close Guard Saved");
+
+        let listed = runtime.list_workspaces().await.expect("list workspaces");
+        let entry = listed
+            .iter()
+            .find(|w| w.record.id == snap.record.id)
+            .expect("workspace listed");
+        assert!(
+            !entry.is_open,
+            "saving a closed workspace must not resurrect it into open_workspaces"
+        );
+
+        runtime.shutdown_all().await;
+
+        let err_open = runtime
+            .open_workspace(&ws_dir)
+            .await
+            .expect_err("open after shutdown must fail");
+        assert_eq!(err_open.code, "desktop.runtime_shutdown");
+
+        let err_create = runtime
+            .create_workspace(&temp.path().join("after-shutdown-ws"), "x", "X", 0)
+            .await
+            .expect_err("create after shutdown must fail");
+        assert_eq!(err_create.code, "desktop.runtime_shutdown");
+
+        let err_save = runtime
+            .save_workspace_project(&snap.record.id, edited)
+            .await
+            .expect_err("save after shutdown must fail");
+        assert_eq!(err_save.code, "desktop.runtime_shutdown");
     }
 
     fn find_first_template_file(dir: &Path) -> Option<PathBuf> {

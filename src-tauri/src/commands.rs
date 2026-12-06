@@ -341,11 +341,11 @@ pub async fn workspace_set_active_env(
     workspace_id: String,
     env_slug: Option<String>,
 ) -> Result<WorkspaceRecord, DesktopHostError> {
-    let record = runtime
+    let res = runtime
         .set_workspace_active_env(&workspace_id, env_slug)
-        .await?;
+        .await;
     refresh_tray_from_runtime(&app, &runtime, &tray);
-    Ok(record)
+    res
 }
 
 #[tauri::command]
@@ -432,11 +432,11 @@ pub async fn mock_start(
     workspace_id: String,
     port_override: Option<u16>,
 ) -> Result<MockServerStatus, DesktopHostError> {
-    let status = runtime
+    let res = runtime
         .start_mock_server(&workspace_id, port_override)
-        .await?;
+        .await;
     refresh_tray_from_runtime(&app, &runtime, &tray);
-    Ok(status)
+    res
 }
 
 #[tauri::command]

@@ -669,6 +669,65 @@ impl RuntimeDb {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Updates only the project manifest metadata (`project_code`, `name`, `updated_at`) for an
+    /// existing workspace without touching `local_port_override`, `active_env_slug`,
+    /// `last_sync_hashes_json`, or remote server bindings.
+    pub async fn update_workspace_project_meta(
+        &self,
+        workspace_id: &str,
+        project_code: &str,
+        name: &str,
+    ) -> Result<WorkspaceRecord, DesktopHostError> {
+        let project_code = project_code.trim().to_string();
+        let name = name.trim().to_string();
+        if project_code.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "工作区项目代码不能为空",
+                "Workspace project_code must not be empty",
+            ));
+        }
+        if name.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "工作区名称不能为空",
+                "Workspace name must not be empty",
+            ));
+        }
+
+        let updated_at = now_utc_rfc3339();
+        let result = sqlx::query(
+            "UPDATE workspaces
+             SET project_code = ?, name = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&project_code)
+        .bind(&name)
+        .bind(&updated_at)
+        .bind(workspace_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            db_error(
+                "更新工作区项目元数据失败",
+                "Failed to update workspace project metadata",
+                err,
+            )
+        })?;
+
+        if result.rows_affected() == 0 {
+            return Err(DesktopHostError::not_found(
+                format!("工作区 `{workspace_id}`"),
+                format!("Workspace `{workspace_id}`"),
+            ));
+        }
+
+        self.get_workspace(workspace_id).await?.ok_or_else(|| {
+            DesktopHostError::not_found(
+                format!("工作区 `{workspace_id}`"),
+                format!("Workspace `{workspace_id}`"),
+            )
+        })
+    }
+
     /// Updates the local mock port override for an existing workspace.
     pub async fn update_workspace_port_override(
         &self,
