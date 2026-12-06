@@ -19,12 +19,14 @@ use simmock_matcher::{
     schema_diff, templatize, SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
 };
 use simmock_protocol::{
-    canonical_sha256, compute_project_sync_plan, export_api_to_curl, export_native_json,
-    export_openapi_json, export_openapi_yaml, export_postman_collection, export_proto, import_auto,
-    import_curl, import_har, import_native_json, import_openapi, import_postman_collection,
-    import_proto, validate_project_json_secrets, validate_project_secrets, ApiSpec, AssertionSpec,
-    BankVariableScope, EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat,
-    ImportOptions, ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+    api_canonical_sha256, bank_canonical_sha256, canonical_sha256, compute_project_sync_plan,
+    environment_canonical_sha256, export_api_to_curl, export_native_json, export_openapi_json,
+    export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
+    import_har, import_native_json, import_openapi, import_postman_collection, import_proto,
+    load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
+    validate_project_secrets, ApiSpec, AssertionSpec, BankVariableScope, EnvironmentScope,
+    EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions, ImportReport, ProtocolKind,
+    SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
 };
 use simmock_runner::{
     detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
@@ -506,13 +508,15 @@ impl MockStatusMeta {
     }
 }
 
+type WorkspaceMockSlot = Arc<Mutex<Option<RunningMockEntry>>>;
+
 struct DesktopHostInner {
     db: RuntimeDb,
     vault: KeyringVault,
     watcher: WorkspaceWatcher,
     outbound_policy: Arc<DesktopLocalPolicy>,
     open_workspaces: RwLock<HashMap<String, OpenWorkspaceState>>,
-    running_mocks: Mutex<HashMap<String, RunningMockEntry>>,
+    running_mocks: StdRwLock<HashMap<String, WorkspaceMockSlot>>,
     mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
     traffic_tx: broadcast::Sender<WorkspaceTrafficNotification>,
     reload_tx: broadcast::Sender<WorkspaceReloadNotification>,
@@ -576,7 +580,7 @@ impl DesktopHostRuntime {
             watcher,
             outbound_policy: Arc::new(DesktopLocalPolicy::new()),
             open_workspaces: RwLock::new(HashMap::new()),
-            running_mocks: Mutex::new(HashMap::new()),
+            running_mocks: StdRwLock::new(HashMap::new()),
             mock_status_index: StdRwLock::new(HashMap::new()),
             traffic_tx,
             reload_tx,
@@ -840,6 +844,7 @@ impl DesktopHostRuntime {
     /// from the open in-memory cache.
     pub async fn close_workspace(&self, workspace_id: &str) -> Result<(), DesktopHostError> {
         self.stop_mock_server(workspace_id).await?;
+        self.prune_idle_mock_slot(workspace_id);
         let _ = self.inner.watcher.unwatch_workspace(workspace_id);
         let mut guard = self.inner.open_workspaces.write().await;
         guard.remove(workspace_id);
@@ -1017,10 +1022,29 @@ impl DesktopHostRuntime {
         workspace_id: &str,
         port_override: Option<u16>,
     ) -> Result<MockServerStatus, DesktopHostError> {
+        self.ensure_not_shutdown()?;
         let state = self.get_or_load_open_workspace(workspace_id).await?;
+        self.ensure_not_shutdown()?;
 
-        // Stop any existing running instance for this workspace before binding.
-        self.stop_mock_server(&state.record.id).await?;
+        let ws_slot = self.get_or_create_mock_slot(&state.record.id);
+        let mut slot_guard = ws_slot.lock().await;
+        self.ensure_not_shutdown()?;
+
+        // Stop any existing running instance for this workspace while holding its per-workspace slot
+        // so concurrent start/stop/reload calls for the same workspace serialize cleanly and never
+        // invert status index updates, without blocking unrelated workspaces.
+        if let Some(old_entry) = slot_guard.take() {
+            {
+                let mut idx = self
+                    .inner
+                    .mock_status_index
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                idx.remove(&state.record.id);
+            }
+            stop_mock_entry(old_entry).await;
+        }
+        self.ensure_not_shutdown()?;
 
         let target_port = port_override
             .or(state.record.local_port_override)
@@ -1064,6 +1088,16 @@ impl DesktopHostRuntime {
             traffic_rx,
         ));
 
+        let new_entry = RunningMockEntry {
+            handle,
+            traffic_task,
+        };
+
+        if self.inner.is_shutdown.load(Ordering::SeqCst) {
+            stop_mock_entry(new_entry).await;
+            return Err(runtime_shutdown_error());
+        }
+
         let status_meta = MockStatusMeta {
             workspace_id: state.record.id.clone(),
             project_code: state.load_result.project.project.code.clone(),
@@ -1075,16 +1109,7 @@ impl DesktopHostRuntime {
         };
         let status = status_meta.to_status();
 
-        let displaced = {
-            let mut mocks = self.inner.running_mocks.lock().await;
-            mocks.insert(
-                state.record.id.clone(),
-                RunningMockEntry {
-                    handle,
-                    traffic_task,
-                },
-            )
-        };
+        *slot_guard = Some(new_entry);
         {
             let mut idx = self
                 .inner
@@ -1093,19 +1118,24 @@ impl DesktopHostRuntime {
                 .unwrap_or_else(|p| p.into_inner());
             idx.insert(state.record.id, status_meta);
         }
-        if let Some(old_entry) = displaced {
-            stop_mock_entry(old_entry).await;
-        }
 
         Ok(status)
     }
 
     /// Gracefully stops the running mock server and flushes its traffic consumer for `workspace_id`.
     pub async fn stop_mock_server(&self, workspace_id: &str) -> Result<(), DesktopHostError> {
-        let removed = {
-            let mut mocks = self.inner.running_mocks.lock().await;
-            mocks.remove(workspace_id)
+        let Some(ws_slot) = self.find_mock_slot(workspace_id) else {
+            let mut idx = self
+                .inner
+                .mock_status_index
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            idx.remove(workspace_id);
+            return Ok(());
         };
+
+        let mut slot_guard = ws_slot.lock().await;
+        let removed = slot_guard.take();
         {
             let mut idx = self
                 .inner
@@ -1953,13 +1983,10 @@ impl DesktopHostRuntime {
         let secret_list = vec![token.clone()];
 
         let result = async {
-            let endpoint = format!(
-                "{}/api/projects/{clean_project_id}/sync/pull",
-                base_url.as_str().trim_end_matches('/')
-            );
+            let endpoint = build_sync_endpoint_url(&base_url, &clean_project_id, "pull")?;
             let client = build_sync_http_client()?;
             let resp = client
-                .get(&endpoint)
+                .get(endpoint)
                 .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
@@ -1973,13 +2000,13 @@ impl DesktopHostRuntime {
                 })?;
 
             let status = resp.status();
-            let body_bytes = resp.bytes().await.map_err(|err| {
-                DesktopHostError::io(
-                    "读取远端同步响应体失败",
-                    "Failed to read remote sync response body",
-                    err,
-                )
-            })?;
+            let body_bytes = read_bounded_sync_response(
+                resp,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                "读取远端同步响应体失败",
+                "Failed to read remote sync response body",
+            )
+            .await?;
 
             if !status.is_success() {
                 let preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(512)]);
@@ -2049,7 +2076,7 @@ impl DesktopHostRuntime {
             .compute_sync_plan(workspace_id, &remote_project, include_local_envs)
             .await?;
 
-        if plan.conflict_count > 0 {
+        if plan.conflict_count > 0 || plan.pull_count > 0 {
             let current_hashes = self.inner.db.get_sync_hashes(&state.record.id).await?;
             return Ok(SyncPushOutcome {
                 plan,
@@ -2075,13 +2102,33 @@ impl DesktopHostRuntime {
                 .environments
                 .retain(|env| env.scope != EnvironmentScope::Local);
         }
+        // Preserve remote server-managed preset datasources so a desktop push never strips or
+        // overwrites `managed_by_server == true` definitions on the Server.
+        let remote_managed_datasources: Vec<_> = remote_project
+            .bank
+            .datasources
+            .iter()
+            .filter(|ds| ds.managed_by_server)
+            .cloned()
+            .collect();
+        if !remote_managed_datasources.is_empty() {
+            let managed_keys: std::collections::HashSet<&str> = remote_managed_datasources
+                .iter()
+                .map(|ds| ds.key.as_str())
+                .collect();
+            push_project
+                .bank
+                .datasources
+                .retain(|ds| !managed_keys.contains(ds.key.as_str()));
+            push_project
+                .bank
+                .datasources
+                .extend(remote_managed_datasources);
+        }
         validate_project_secrets(&push_project).map_err(DesktopHostError::from)?;
 
         let result = async {
-            let endpoint = format!(
-                "{}/api/projects/{clean_project_id}/sync/push",
-                base_url.as_str().trim_end_matches('/')
-            );
+            let endpoint = build_sync_endpoint_url(&base_url, &clean_project_id, "push")?;
             let client = build_sync_http_client()?;
             let body = json!({
                 "project": push_project,
@@ -2090,7 +2137,7 @@ impl DesktopHostRuntime {
             });
 
             let resp = client
-                .post(&endpoint)
+                .post(endpoint)
                 .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(reqwest::header::ACCEPT, "application/json")
                 .json(&body)
@@ -2105,13 +2152,13 @@ impl DesktopHostRuntime {
                 })?;
 
             let status = resp.status();
-            let body_bytes = resp.bytes().await.map_err(|err| {
-                DesktopHostError::io(
-                    "读取远端推送响应体失败",
-                    "Failed to read remote push response body",
-                    err,
-                )
-            })?;
+            let body_bytes = read_bounded_sync_response(
+                resp,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                "读取远端推送响应体失败",
+                "Failed to read remote push response body",
+            )
+            .await?;
 
             if !status.is_success() {
                 let preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(512)]);
@@ -2132,7 +2179,31 @@ impl DesktopHostRuntime {
                 serde_json::from_slice::<Value>(&body_bytes).ok()
             };
 
-            let updated_base_hashes = compute_project_entity_hashes(&push_project, include_local_envs)?;
+            let existing_hashes = self.inner.db.get_sync_hashes(&state.record.id).await?;
+            let mut updated_base_hashes =
+                compute_project_entity_hashes(&push_project, include_local_envs)?;
+            if !include_local_envs {
+                for (key, hash) in existing_hashes {
+                    if let Some(slug) = key.strip_prefix("env:") {
+                        if updated_base_hashes.contains_key(&key) {
+                            continue;
+                        }
+                        let is_local_in_local = state
+                            .load_result
+                            .project
+                            .environments
+                            .iter()
+                            .any(|env| env.slug == slug && env.scope == EnvironmentScope::Local);
+                        let is_server_in_remote = remote_project
+                            .environments
+                            .iter()
+                            .any(|env| env.slug == slug && env.scope == EnvironmentScope::Server);
+                        if is_local_in_local || !is_server_in_remote {
+                            updated_base_hashes.insert(key, hash);
+                        }
+                    }
+                }
+            }
             self.inner
                 .db
                 .set_sync_hashes(&state.record.id, &updated_base_hashes)
@@ -2174,10 +2245,29 @@ impl DesktopHostRuntime {
             }
         }
 
-        let drained_mocks: Vec<RunningMockEntry> = {
-            let mut guard = self.inner.running_mocks.lock().await;
-            guard.drain().map(|(_, entry)| entry).collect()
+        let drained_slots: Vec<(String, WorkspaceMockSlot)> = {
+            let mut guard = self
+                .inner
+                .running_mocks
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.drain().collect()
         };
+        for (workspace_id, ws_slot) in drained_slots {
+            let mut slot_guard = ws_slot.lock().await;
+            let removed = slot_guard.take();
+            {
+                let mut idx = self
+                    .inner
+                    .mock_status_index
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                idx.remove(&workspace_id);
+            }
+            if let Some(entry) = removed {
+                stop_mock_entry(entry).await;
+            }
+        }
         {
             let mut idx = self
                 .inner
@@ -2185,9 +2275,6 @@ impl DesktopHostRuntime {
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
             idx.clear();
-        }
-        for entry in drained_mocks {
-            stop_mock_entry(entry).await;
         }
 
         {
@@ -2201,6 +2288,60 @@ impl DesktopHostRuntime {
     // =========================================================================
     // Internal Helpers
     // =========================================================================
+
+    fn ensure_not_shutdown(&self) -> Result<(), DesktopHostError> {
+        if self.inner.is_shutdown.load(Ordering::SeqCst) {
+            return Err(runtime_shutdown_error());
+        }
+        Ok(())
+    }
+
+    fn get_or_create_mock_slot(&self, workspace_id: &str) -> WorkspaceMockSlot {
+        {
+            let guard = self
+                .inner
+                .running_mocks
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = guard.get(workspace_id) {
+                return Arc::clone(slot);
+            }
+        }
+        let mut guard = self
+            .inner
+            .running_mocks
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(workspace_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    fn find_mock_slot(&self, workspace_id: &str) -> Option<WorkspaceMockSlot> {
+        let guard = self
+            .inner
+            .running_mocks
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.get(workspace_id).cloned()
+    }
+
+    fn prune_idle_mock_slot(&self, workspace_id: &str) {
+        let mut guard = self
+            .inner
+            .running_mocks
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let can_remove = guard.get(workspace_id).is_some_and(|slot| {
+            Arc::strong_count(slot) == 1
+                && slot.try_lock().is_ok_and(|inner| inner.is_none())
+        });
+        if can_remove {
+            guard.remove(workspace_id);
+        }
+    }
 
     fn mock_status_for(&self, workspace_id: &str) -> Option<MockServerStatus> {
         let guard = self
@@ -2283,8 +2424,11 @@ impl DesktopHostRuntime {
         project: &SimMockProjectEnvelope,
         proto_sources: &BTreeMap<String, String>,
     ) -> Result<bool, DesktopHostError> {
-        let mut mocks = self.inner.running_mocks.lock().await;
-        let Some(entry) = mocks.get_mut(workspace_id) else {
+        let Some(ws_slot) = self.find_mock_slot(workspace_id) else {
+            return Ok(false);
+        };
+        let mut slot_guard = ws_slot.lock().await;
+        let Some(entry) = slot_guard.as_mut() else {
             return Ok(false);
         };
 
@@ -2757,6 +2901,75 @@ fn extract_project_envelope_from_sync_json(
     ))
 }
 
+fn runtime_shutdown_error() -> DesktopHostError {
+    DesktopHostError::new(
+        "desktop.runtime_shutdown",
+        "桌面宿主运行时已关闭，拒绝启动新的 Mock 实例",
+        "Desktop host runtime has shut down; refusing to start a new mock instance",
+    )
+}
+
+fn build_sync_endpoint_url(
+    base_url: &Url,
+    clean_project_id: &str,
+    action: &str,
+) -> Result<Url, DesktopHostError> {
+    let mut url = base_url.clone();
+    {
+        let mut segments = url.path_segments_mut().map_err(|()| {
+            DesktopHostError::invalid_input(
+                "远端 SimMock Server 地址不支持路径段拼接",
+                "Remote SimMock Server URL does not support path segments",
+            )
+        })?;
+        segments.pop_if_empty();
+        segments.push("api");
+        segments.push("projects");
+        segments.push(clean_project_id);
+        segments.push("sync");
+        segments.push(action);
+    }
+    Ok(url)
+}
+
+async fn read_bounded_sync_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    zh_err_ctx: &str,
+    en_err_ctx: &str,
+) -> Result<Vec<u8>, DesktopHostError> {
+    if let Some(content_length) = resp.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(DesktopHostError::new(
+                "desktop.sync_response_too_large",
+                format!(
+                    "远端同步响应体过大（{content_length} 字节，超出上限 {max_bytes} 字节）"
+                ),
+                format!(
+                    "Remote sync response body exceeds maximum size ({content_length} bytes > {max_bytes} bytes)"
+                ),
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| DesktopHostError::io(zh_err_ctx, en_err_ctx, err))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DesktopHostError::new(
+                "desktop.sync_response_too_large",
+                format!("远端同步响应体超出最大允许体积（{max_bytes} 字节）"),
+                format!("Remote sync response body exceeded maximum allowed size ({max_bytes} bytes)"),
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn compute_project_entity_hashes(
     project: &SimMockProjectEnvelope,
     include_local_envs: bool,
@@ -2774,7 +2987,7 @@ fn compute_project_entity_hashes(
         }
         hashes.insert(
             format!("env:{}", env.slug),
-            canonical_sha256(env).map_err(DesktopHostError::from)?,
+            environment_canonical_sha256(env).map_err(DesktopHostError::from)?,
         );
     }
     if !(project.bank.datasources.is_empty()
@@ -2783,7 +2996,7 @@ fn compute_project_entity_hashes(
     {
         hashes.insert(
             "bank:bank".to_string(),
-            canonical_sha256(&project.bank).map_err(DesktopHostError::from)?,
+            bank_canonical_sha256(&project.bank).map_err(DesktopHostError::from)?,
         );
     }
     for api in &project.apis {
@@ -2793,18 +3006,21 @@ fn compute_project_entity_hashes(
             api.method,
             api.path
         );
-        hashes.insert(key, canonical_sha256(api).map_err(DesktopHostError::from)?);
+        hashes.insert(
+            key,
+            api_canonical_sha256(api).map_err(DesktopHostError::from)?,
+        );
     }
     for scenario in &project.scenarios {
         hashes.insert(
             format!("scenario:{}", scenario.id),
-            canonical_sha256(scenario).map_err(DesktopHostError::from)?,
+            scenario_canonical_sha256(scenario).map_err(DesktopHostError::from)?,
         );
     }
     for plan in &project.load_plans {
         hashes.insert(
             format!("load_plan:{}", plan.id),
-            canonical_sha256(plan).map_err(DesktopHostError::from)?,
+            load_plan_canonical_sha256(plan).map_err(DesktopHostError::from)?,
         );
     }
     for asset in &project.assets_manifest {
@@ -4484,6 +4700,295 @@ service Greeter {
         );
 
         runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_pull_rejects_oversized_response_body_and_percent_encodes_project_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("oversized-sync-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "oversized-sync", "Oversized Sync", 0)
+            .await
+            .expect("create workspace");
+        runtime
+            .vault()
+            .set_secret("server-sync", "token", "smp_oversize_token_123")
+            .expect("set token");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub server");
+        let server_addr = listener.local_addr().expect("addr");
+        let oversize_len = DEFAULT_MAX_RESPONSE_BYTES + 1024;
+        let seen_path = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let seen_path_clone = Arc::clone(&seen_path);
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if let Some(first_line) = req_str.lines().next() {
+                    *seen_path_clone.lock().await = first_line.to_string();
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversize_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let err = runtime
+            .sync_pull_from_server(
+                &snap.record.id,
+                &format!("http://{server_addr}"),
+                "proj 1",
+                "server-sync/token",
+            )
+            .await
+            .expect_err("oversized sync body must fail");
+        assert_eq!(err.code, "desktop.sync_response_too_large");
+
+        server_task.await.expect("stub server finished");
+        let req_line = seen_path.lock().await.clone();
+        assert!(
+            req_line.starts_with("GET /api/projects/proj%201/sync/pull "),
+            "project_id was not percent-encoded: {req_line}"
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_push_blocks_remote_modified_and_preserves_managed_datasources_and_local_env_hashes(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("safe-push-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "safe-push", "Safe Push", 0)
+            .await
+            .expect("create workspace");
+        runtime
+            .vault()
+            .set_secret("server-sync", "token", "smp_push_guard_token_456")
+            .expect("set token");
+
+        // Case 1: Remote has a RemoteModified item (pull_count > 0, conflict_count == 0) -> MUST NOT push.
+        let mut remote_ahead = snap.project.clone();
+        remote_ahead.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/remote-only".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Remote Only".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"remote":true}"#)],
+        });
+        let base_hashes = compute_project_entity_hashes(&snap.project, true).expect("base hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &base_hashes)
+            .await
+            .expect("seed base hashes");
+
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub1");
+        let addr1 = listener1.local_addr().expect("addr1");
+        let remote_ahead_json = serde_json::to_string(&remote_ahead).expect("serialize remote");
+        let push_called = Arc::new(AtomicBool::new(false));
+        let push_called_c = Arc::clone(&push_called);
+        let server1 = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener1.accept().await {
+                let mut buf = vec![0u8; 65_536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.contains("/sync/push") {
+                    push_called_c.store(true, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    remote_ahead_json.len(),
+                    remote_ahead_json
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let blocked_outcome = runtime
+            .sync_push_to_server(
+                &snap.record.id,
+                &format!("http://{addr1}"),
+                "proj-safe",
+                "server-sync/token",
+                false,
+            )
+            .await
+            .expect("sync push check succeeds");
+        assert!(!blocked_outcome.pushed, "must not push when pull_count > 0");
+        assert_eq!(blocked_outcome.plan.pull_count, 1);
+        assert!(!push_called.load(Ordering::SeqCst));
+        server1.await.expect("server1 finished");
+
+        // Case 2: Server has managed_by_server datasource and local has local-mock base hash.
+        // Local adds an API and pushes with include_local_envs=false.
+        let mut remote_managed = snap.project.clone();
+        remote_managed.bank.datasources.push(DataSourceSpec {
+            key: "server_preset_pg".to_string(),
+            name: "Server Preset PG".to_string(),
+            scope: EnvironmentScope::Server,
+            managed_by_server: true,
+            db_type: DataSourceType::Postgres,
+            host: "pg.internal".to_string(),
+            port: Some(5432),
+            database_name: "prod_ro".to_string(),
+            username: "readonly".to_string(),
+            secret_ref: Some("server-preset://bank/server_preset_pg".to_string()),
+            is_enabled: true,
+        });
+        let mut local_updated = remote_managed.clone();
+        // Simulate local edit that strips the server-managed preset while base matches remote,
+        // so `bank:bank` is LocalModified (pull_count == 0) and push MUST re-preserve it.
+        local_updated.bank.datasources.clear();
+        let mut seeded_hashes =
+            compute_project_entity_hashes(&remote_managed, true).expect("seeded hashes");
+        assert!(seeded_hashes.contains_key("env:local-mock"));
+        let prior_local_env_hash = seeded_hashes
+            .get("env:local-mock")
+            .cloned()
+            .expect("prior local env hash");
+        // Keep bank matching remote in base so pull_count == 0, while local adds an API.
+        local_updated.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "POST".to_string(),
+            path: "/local-added".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "Local Added".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 201, r#"{"created":true}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, local_updated)
+            .await
+            .expect("save updated local");
+        seeded_hashes.insert("env:local-mock".to_string(), prior_local_env_hash.clone());
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &seeded_hashes)
+            .await
+            .expect("set seeded hashes");
+
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub2");
+        let addr2 = listener2.local_addr().expect("addr2");
+        let remote_managed_json = serde_json::to_string(&remote_managed).expect("serialize remote");
+        let captured_push_body = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let captured_push_body_c = Arc::clone(&captured_push_body);
+
+        let server2 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 131_072];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp_body = if req_str.starts_with("GET /api/projects/proj-safe/sync/pull") {
+                    remote_managed_json.clone()
+                } else {
+                    if let Some((_, body)) = req_str.split_once("\r\n\r\n") {
+                        *captured_push_body_c.lock().await = body.to_string();
+                    }
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let pushed = runtime
+            .sync_push_to_server(
+                &snap.record.id,
+                &format!("http://{addr2}"),
+                "proj-safe",
+                "server-sync/token",
+                false,
+            )
+            .await
+            .expect("sync push succeeds");
+        assert!(pushed.pushed);
+        assert_eq!(
+            pushed.updated_base_hashes.get("env:local-mock"),
+            Some(&prior_local_env_hash),
+            "prior local env base hash must be preserved when include_local_envs=false"
+        );
+        server2.await.expect("server2 finished");
+
+        let pushed_json: Value =
+            serde_json::from_str(&captured_push_body.lock().await).expect("parse push body");
+        let pushed_datasources = pushed_json["project"]["bank"]["datasources"]
+            .as_array()
+            .expect("datasources array");
+        assert!(
+            pushed_datasources.iter().any(|ds| {
+                ds["key"] == "server_preset_pg" && ds["managed_by_server"] == Value::Bool(true)
+            }),
+            "server-managed datasource must be preserved in push payload: {pushed_json}"
+        );
+        let pushed_envs = pushed_json["project"]["environments"]
+            .as_array()
+            .expect("environments array");
+        assert!(
+            !pushed_envs.iter().any(|e| e["scope"] == "local"),
+            "local envs must be excluded when include_local_envs=false"
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn start_mock_server_rejected_after_shutdown() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("shutdown-guard-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "shutdown-guard", "Shutdown Guard", 0)
+            .await
+            .expect("create workspace");
+
+        runtime.shutdown_all().await;
+
+        let err = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect_err("starting mock after shutdown must fail");
+        assert_eq!(err.code, "desktop.runtime_shutdown");
+        assert!(runtime.list_mock_statuses().is_empty());
     }
 
     fn find_first_template_file(dir: &Path) -> Option<PathBuf> {
