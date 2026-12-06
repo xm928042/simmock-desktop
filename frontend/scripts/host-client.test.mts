@@ -1,0 +1,552 @@
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import {
+  LOAD_REPORT_FORMAT,
+  PROJECT_FORMAT,
+  type ExampleStub,
+  type SimMockProjectEnvelope,
+} from '../src/types/contracts.ts'
+import {
+  EVENT_MOCK_TRAFFIC,
+  EVENT_WORKSPACE_CHANGED,
+  type LoadStreamEvent,
+  type SseReceivedEvent,
+  type WorkspaceReloadNotification,
+  type WorkspaceTrafficNotification,
+  type WsFrameMessage,
+} from '../src/types/host.ts'
+import {
+  formatHostError,
+  isHostErrorCode,
+  isPortInUseError,
+  isSecretLeakError,
+  parseHostError,
+} from '../src/utils/hostError.ts'
+import {
+  HOST_IPC_COMMANDS,
+  HostClient,
+  isTauriRuntime,
+  type HostChannelHandle,
+  type HostTransport,
+} from '../src/services/hostClient.ts'
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url))
+const FRONTEND_DIR = resolve(THIS_DIR, '..')
+const DESKTOP_ROOT = resolve(FRONTEND_DIR, '..')
+const WORKSPACE_ROOT = resolve(DESKTOP_ROOT, '..')
+
+function makeSampleStub(name = 'Default'): ExampleStub {
+  return {
+    name,
+    match_headers: {},
+    match_query: {},
+    match_body: {},
+    match_mode: 'all',
+    match_path_params: {},
+    pre_steps: [],
+    status_code: 200,
+    response_headers: { 'content-type': 'application/json' },
+    response_body: '{"ok":true}',
+    response_format: 'json',
+    response_delay: 0,
+    delay_strategy: 'fixed',
+    delay_min: 0,
+    delay_max: 0,
+    asset_delivery: 'inline',
+    is_recorded: false,
+    sort_order: 1,
+    is_default: true,
+    sse_events: null,
+    ws_rules: null,
+  }
+}
+
+function makeSampleProject(): SimMockProjectEnvelope {
+  return {
+    format: PROJECT_FORMAT,
+    exported_at: '2026-12-07T00:00:00Z',
+    project: {
+      code: 'sample',
+      name: 'Sample',
+      description: '',
+      faker_locale: 'zh_CN',
+      base_path: '',
+      default_port: 9000,
+      global_headers: {},
+      upstream_proxy: null,
+    },
+    directories: [],
+    environments: [],
+    apis: [],
+    bank: { datasources: [], variables: [], operations: [] },
+    scenarios: [],
+    load_plans: [],
+    assets_manifest: [],
+  }
+}
+
+test('contracts.ts stays synchronized with simmock-core generated contracts and constants', () => {
+  assert.equal(PROJECT_FORMAT, 'simmock-project')
+  assert.equal(LOAD_REPORT_FORMAT, 'simmock-load-report')
+
+  const localContractsPath = resolve(FRONTEND_DIR, 'src/types/contracts.ts')
+  const coreContractsPath = resolve(WORKSPACE_ROOT, 'simmock-core/schemas/generated/contracts.ts')
+
+  assert.ok(existsSync(localContractsPath), 'desktop contracts.ts must exist')
+  const localContent = readFileSync(localContractsPath, 'utf8')
+  assert.ok(localContent.includes('export interface SimMockProjectEnvelope'))
+  assert.ok(localContent.includes('export interface LoadReportEnvelope'))
+  assert.ok(localContent.includes('export interface SyncPlan'))
+
+  if (existsSync(coreContractsPath)) {
+    const coreContent = readFileSync(coreContractsPath, 'utf8')
+    assert.equal(
+      localContent,
+      coreContent,
+      'frontend/src/types/contracts.ts must match simmock-core/schemas/generated/contracts.ts',
+    )
+  }
+})
+
+test('all 53 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+  const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
+  const libRs = readFileSync(libRsPath, 'utf8')
+  const commands = Object.values(HOST_IPC_COMMANDS)
+  assert.equal(commands.length, 53)
+  for (const cmd of commands) {
+    assert.ok(
+      libRs.includes(`commands::${cmd},`),
+      `Command "${cmd}" must be registered in src-tauri/src/lib.rs`,
+    )
+  }
+})
+
+test('HostClient maps all 53 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
+  const subscribed = new Map<string, (payload: unknown) => void>()
+  let unlistened = 0
+
+  const transport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      recorded.push({ cmd, args })
+      if (cmd === 'debug_execute_sse') {
+        const channel = args?.onEvent as HostChannelHandle<SseReceivedEvent>
+        channel.onmessage?.({ event: 'tick', id: '1', data: 'hello', retry_ms: null })
+      }
+      if (cmd === 'debug_execute_ws') {
+        const channel = args?.onEvent as HostChannelHandle<WsFrameMessage>
+        channel.onmessage?.({ frame_type: 'text', payload: 'pong' })
+      }
+      if (cmd === 'load_start') {
+        const channel = args?.onEvent as HostChannelHandle<LoadStreamEvent>
+        channel.onmessage?.({
+          type: 'started',
+          run_id: 'r1',
+          slice_id: 's1',
+          main_bank_ops_warning: [],
+          started_at_utc: '2026-12-07T00:00:00Z',
+        })
+      }
+      return {} as T
+    },
+    createChannel<T>(onmessage: (event: T) => void): HostChannelHandle<T> {
+      return { onmessage }
+    },
+    async listen<T>(eventName: string, handler: (payload: T) => void) {
+      subscribed.set(eventName, (payload) => handler(payload as T))
+      return () => {
+        unlistened += 1
+        subscribed.delete(eventName)
+      }
+    },
+  }
+
+  const client = new HostClient(transport)
+  const sampleProject = makeSampleProject()
+  const sampleStub = makeSampleStub()
+
+  // Workspace (11)
+  await client.workspaceList()
+  await client.workspaceOpen('/tmp/ws')
+  await client.workspaceCreate('/tmp/ws-new', 'demo', 'Demo', 9100)
+  await client.workspaceSave('ws-1', sampleProject)
+  await client.workspaceClose('ws-1')
+  await client.workspaceGetSnapshot('ws-1')
+  await client.workspaceSetActiveEnv('ws-1', 'local-mock')
+  await client.workspaceSetPortOverride('ws-1', 9200)
+  await client.workspaceSearch('ws-1', 'orders', 'http', 20)
+  await client.workspaceExportBundle('ws-1', 'native_json', 'GET:/orders')
+  await client.workspaceImportContent('ws-1', '{}', 'native', { default_port: 9000 })
+
+  // Mock & Snapshots (8)
+  await client.mockStart('ws-1', 9300)
+  await client.mockStop('ws-1')
+  await client.mockStatusList()
+  await client.mockLogsQuery({ workspace_id: 'ws-1', protocol: 'http', limit: 25 })
+  await client.mockLogsClear('ws-1')
+  await client.exampleVersionsList('ws-1', 'GET:/orders', 'Default', 10)
+  await client.exampleVersionSnapshot('ws-1', 'GET:/orders', sampleStub, 'before edit')
+  await client.exampleVersionRollback('ws-1', 42)
+
+  // Debug & Helpers (9)
+  await client.debugExecuteHttp({ method: 'GET', url: 'http://127.0.0.1:9000/orders' })
+  await client.debugExecuteGraphQl({ url: 'http://127.0.0.1:9000/graphql', query: '{ ping }' })
+  const sseEvents: SseReceivedEvent[] = []
+  await client.debugExecuteSse({ url: 'http://127.0.0.1:9000/sse' }, (ev) => sseEvents.push(ev))
+  const wsFrames: WsFrameMessage[] = []
+  await client.debugExecuteWs({ url: 'ws://127.0.0.1:9000/ws' }, (frame) => wsFrames.push(frame))
+  await client.debugExecuteGrpc(
+    { endpoint: 'http://127.0.0.1:9000', service: 'demo.Greeter', method_name: 'SayHello' },
+    'ws-1',
+  )
+  await client.protoInspect('ws-1', { 'demo.proto': 'syntax = "proto3";' })
+  await client.templatePreview({ template_source: '{"id":"${faker.uuid()}"}', context: {} })
+  await client.matcherTemplatize({ input: { email: 'a@b.com' } })
+  await client.matcherSchemaDiff({ expected: { a: 1 }, actual: { a: '1' } })
+
+  // Data Bank & Scenario (3)
+  await client.bankTestDatasource('ws-1', 'local_sqlite')
+  await client.bankExecuteOperation({ workspace_id: 'ws-1', operation_key: 'count_orders' })
+  await client.scenarioExecute({ workspace_id: 'ws-1', scenario_id: 'order-smoke' })
+
+  // Load & Reports (7)
+  const loadEvents: LoadStreamEvent[] = []
+  await client.loadStart({ workspace_id: 'ws-1', plan_id: 'plan-1' }, (ev) => loadEvents.push(ev))
+  await client.loadStop('r1')
+  await client.loadActiveRuns()
+  await client.loadReportsList('ws-1', 'plan-1', 15)
+  await client.loadReportGet('ws-1', 'rep-1')
+  await client.loadReportDelete('ws-1', 'rep-1')
+  await client.loadReportsCompare('ws-1', 'rep-1', 'rep-2')
+
+  // Sync (3)
+  await client.syncComputePlan('ws-1', sampleProject, true)
+  await client.syncPull('ws-1', 'https://server.local', 'proj-1', 'keychain://sync/tok')
+  await client.syncPush('ws-1', 'https://server.local', 'proj-1', 'keychain://sync/tok', false)
+
+  // Credentials (4)
+  await client.secretSet('ws-1', 'API_KEY', 'secret-val')
+  await client.secretDelete('ws-1', 'API_KEY')
+  await client.secretListKeys('ws-1')
+  await client.secretHas('ws-1', 'API_KEY')
+
+  // Platform, Dialog & Tray (8)
+  await client.getPlatformInfo()
+  await client.setWindowThemeBg('dark')
+  await client.openLogsDir()
+  await client.pickFolder()
+  await client.pickFile([{ name: 'JSON', extensions: ['json'] }])
+  await client.saveFile('export.json')
+  await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
+  await client.setCloseBehavior(true)
+
+  assert.equal(recorded.length, 53)
+  const calledCmds = new Set(recorded.map((r) => r.cmd))
+  for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
+    assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
+  }
+
+  // Verify Tauri v2 camelCase parameter keys on critical commands
+  const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(Object.keys(byCmd('workspace_create')).sort(), [
+    'defaultPort',
+    'name',
+    'projectCode',
+    'rootPath',
+  ])
+  assert.deepEqual(byCmd('workspace_set_active_env'), {
+    workspaceId: 'ws-1',
+    envSlug: 'local-mock',
+  })
+  assert.deepEqual(byCmd('workspace_set_port_override'), {
+    workspaceId: 'ws-1',
+    portOverride: 9200,
+  })
+  assert.deepEqual(byCmd('mock_start'), { workspaceId: 'ws-1', portOverride: 9300 })
+  assert.deepEqual(Object.keys(byCmd('sync_compute_plan')).sort(), [
+    'includeLocalEnvs',
+    'remoteProject',
+    'workspaceId',
+  ])
+  assert.deepEqual(Object.keys(byCmd('sync_push')).sort(), [
+    'includeLocalEnvs',
+    'projectId',
+    'serverUrl',
+    'tokenSecretRef',
+    'workspaceId',
+  ])
+  assert.deepEqual(byCmd('load_reports_compare'), {
+    workspaceId: 'ws-1',
+    baselineReportId: 'rep-1',
+    candidateReportId: 'rep-2',
+  })
+  assert.deepEqual(byCmd('set_close_behavior'), { minimizeToTray: true })
+  assert.deepEqual(byCmd('save_file'), { defaultName: 'export.json' })
+  assert.deepEqual(Object.keys(byCmd('proto_inspect')).sort(), [
+    'inlineProtoSources',
+    'workspaceId',
+  ])
+
+  // Verify streaming Channel callbacks delivered events
+  assert.equal(sseEvents.length, 1)
+  assert.equal(sseEvents[0].data, 'hello')
+  assert.equal(wsFrames.length, 1)
+  assert.equal(wsFrames[0].payload, 'pong')
+  assert.equal(loadEvents.length, 1)
+  assert.equal(loadEvents[0].type, 'started')
+
+  // Verify Tauri event subscriptions & unlisten cleanup
+  const trafficReceived: WorkspaceTrafficNotification[] = []
+  const reloadReceived: WorkspaceReloadNotification[] = []
+  const unlistenTraffic = await client.onMockTraffic((n) => trafficReceived.push(n))
+  const unlistenReload = await client.onWorkspaceChanged((n) => reloadReceived.push(n))
+
+  subscribed.get(EVENT_MOCK_TRAFFIC)?.({
+    workspace_id: 'ws-1',
+    request_count: 1,
+    event: {
+      id: 'ev-1',
+      port: 9000,
+      protocol: 'http',
+      method: 'GET',
+      path: '/orders',
+      status_code: 200,
+      latency_ms: 4,
+      match_source: 'stub',
+      matched_api_key: 'GET:/orders',
+      matched_example_name: 'Default',
+      request_headers: {},
+      response_headers: {},
+      request_preview: '',
+      response_preview: '{}',
+      timestamp_utc: '2026-12-07T00:00:00Z',
+    },
+  })
+  subscribed.get(EVENT_WORKSPACE_CHANGED)?.({
+    workspace_id: 'ws-1',
+    root_path: '/tmp/ws',
+    changed_relative_paths: ['apis/orders.api.json'],
+    parse_errors: [],
+    mock_reloaded: true,
+    reloaded_at_utc: '2026-12-07T00:00:00Z',
+  })
+
+  assert.equal(trafficReceived.length, 1)
+  assert.equal(reloadReceived.length, 1)
+  unlistenTraffic()
+  unlistenReload()
+  assert.equal(unlistened, 2)
+})
+
+test('hostError parses DesktopHostError, BilingualError, Error/JSON strings, port conflicts, and secret leaks', () => {
+  const hostErr = {
+    code: 'desktop.port_in_use',
+    message_zh: '本地端口 8787 已被占用，请在工作区设置中更换端口后重试',
+    message_en: 'Local port 8787 is already in use; choose another port',
+  }
+  assert.equal(parseHostError(hostErr).code, 'desktop.port_in_use')
+  assert.equal(formatHostError(hostErr, 'zh-CN'), hostErr.message_zh)
+  assert.equal(formatHostError(hostErr, 'en-US'), hostErr.message_en)
+  assert.equal(isHostErrorCode(hostErr, 'desktop.port_in_use'), true)
+  assert.deepEqual(isPortInUseError(hostErr), { port: 8787 })
+  assert.equal(isSecretLeakError(hostErr), false)
+
+  // Port extraction from Chinese-only port message & fallback null port
+  assert.deepEqual(
+    isPortInUseError({
+      code: 'desktop.port_in_use',
+      message_zh: '端口 18080 已被占用',
+      message_en: 'Port unavailable',
+    }),
+    { port: 18080 },
+  )
+  assert.deepEqual(
+    isPortInUseError({
+      code: 'desktop.port_in_use',
+      message_zh: '端口占用',
+      message_en: 'Already in use',
+    }),
+    { port: null },
+  )
+  assert.equal(isPortInUseError(new Error('some unrelated error')), null)
+
+  // BilingualError conversion
+  const bilingual = {
+    code: 'protocol.secret_plaintext_forbidden',
+    zh: '检测到明文密钥',
+    en: 'Plaintext secret forbidden',
+  }
+  const parsedBilingual = parseHostError(bilingual)
+  assert.equal(parsedBilingual.code, 'protocol.secret_plaintext_forbidden')
+  assert.equal(formatHostError(bilingual, 'zh-CN'), '检测到明文密钥')
+  assert.equal(formatHostError(bilingual, 'en-US'), 'Plaintext secret forbidden')
+  assert.equal(isSecretLeakError(bilingual), true)
+  assert.equal(
+    isSecretLeakError({
+      code: 'protocol.secret_leak_detected',
+      message_zh: '泄露',
+      message_en: 'Leak',
+    }),
+    true,
+  )
+
+  // JSON-encoded Error message and details formatting
+  const jsonWrapped = new Error(
+    JSON.stringify({
+      code: 'desktop.io_error',
+      message_zh: '写入失败',
+      message_en: 'Write failed',
+      details: 'EACCES',
+    }),
+  )
+  assert.equal(parseHostError(jsonWrapped).code, 'desktop.io_error')
+  assert.equal(formatHostError(jsonWrapped, 'en-US'), 'Write failed (EACCES)')
+
+  // Plain string & unknown object fallback
+  assert.equal(parseHostError('plain failure').code, 'desktop.unknown_error')
+  assert.equal(formatHostError('plain failure', 'zh-CN'), 'plain failure')
+  assert.equal(parseHostError(null).message_en, 'Unknown error')
+})
+
+test('browser demo fallback adapter supports full workflow without Tauri internals and zero Web Storage secret leaks', async () => {
+  assert.equal(isTauriRuntime(), false)
+
+  const storageWrites: string[] = []
+  const origLocal = (globalThis as Record<string, unknown>).localStorage
+  const origSession = (globalThis as Record<string, unknown>).sessionStorage
+  ;(globalThis as Record<string, unknown>).localStorage = {
+    setItem: (k: string) => storageWrites.push(`local:${k}`),
+    getItem: () => null,
+    removeItem: () => {},
+  }
+  ;(globalThis as Record<string, unknown>).sessionStorage = {
+    setItem: (k: string) => storageWrites.push(`session:${k}`),
+    getItem: () => null,
+    removeItem: () => {},
+  }
+
+  try {
+    const client = new HostClient()
+
+    // Initial demo workspace exists with 5 protocols
+    const initialList = await client.workspaceList()
+    assert.equal(initialList.length, 1)
+    const demoId = initialList[0].record.id
+    const demoSnap = await client.workspaceGetSnapshot(demoId)
+    const protocols = new Set(demoSnap.project.apis.map((a) => a.protocol))
+    assert.deepEqual(
+      Array.from(protocols).sort(),
+      ['graphql', 'grpc', 'http', 'sse', 'websocket'],
+    )
+
+    // Create, open, update env, save, and search a new workspace
+    const created = await client.workspaceCreate('/demo/payments', 'payments', 'Payments', 9091)
+    assert.equal(created.record.project_code, 'payments')
+    const reopened = await client.workspaceOpen('/demo/payments')
+    assert.equal(reopened.record.id, created.record.id)
+
+    await client.workspaceSetActiveEnv(created.record.id, 'local-mock')
+    const updatedProject = structuredClone(created.project)
+    updatedProject.project.name = 'Payments Updated'
+    const saved = await client.workspaceSave(created.record.id, updatedProject)
+    assert.equal(saved.record.name, 'Payments Updated')
+
+    // Secret hygiene hard-gate rejects plaintext secret default_value on save
+    const leakyProject = structuredClone(created.project)
+    leakyProject.environments[0].variables.push({
+      key: 'LEAKED_KEY',
+      default_value: 'plaintext-nope',
+      is_secret: true,
+      description: '',
+    })
+    await assert.rejects(
+      () => client.workspaceSave(created.record.id, leakyProject),
+      (err: unknown) => isSecretLeakError(err),
+    )
+
+    // Mock start / port conflict detection / stop
+    const status1 = await client.mockStart(demoId, 9555)
+    assert.equal(status1.running, true)
+    assert.equal(status1.port, 9555)
+    await assert.rejects(
+      () => client.mockStart(created.record.id, 9555),
+      (err: unknown) => isPortInUseError(err)?.port === 9555,
+    )
+    await client.mockStop(demoId)
+    assert.equal((await client.mockStatusList()).length, 0)
+
+    // Search & template preview & templatize & schema diff
+    const searchHits = await client.workspaceSearch(demoId, 'order', 'http', 10)
+    assert.ok(searchHits.length >= 1)
+    const rendered = await client.templatePreview({
+      template_source: '{"customer":"${faker.name()}","env":"${vars.env}"}',
+      context: { env: 'local' },
+    })
+    assert.deepEqual(rendered, { customer: '张演示', env: 'local' })
+    const templatized = await client.matcherTemplatize({
+      input: { email: 'alice@example.com' },
+    })
+    assert.deepEqual(templatized, { email: '${faker.email()}' })
+    const diff = await client.matcherSchemaDiff({
+      expected: { id: 1, name: 'ok' },
+      actual: { id: 'wrong' },
+    })
+    assert.equal(diff.clean, false)
+    assert.equal(diff.diff_count, 2)
+
+    // Streaming SSE, WS, and Load callbacks in browser preview
+    const sseEvents: SseReceivedEvent[] = []
+    const sseResult = await client.debugExecuteSse({ url: 'http://127.0.0.1:9000/events' }, (e) =>
+      sseEvents.push(e),
+    )
+    assert.equal(sseEvents.length, sseResult.events.length)
+    assert.ok(sseEvents.length >= 2)
+
+    const wsFrames: WsFrameMessage[] = []
+    const wsResult = await client.debugExecuteWs(
+      {
+        url: 'ws://127.0.0.1:9000/ws',
+        outbound_frames: [{ frame_type: 'text', payload: 'ping' }],
+      },
+      (f) => wsFrames.push(f),
+    )
+    assert.equal(wsFrames.length, wsResult.received_frames.length)
+
+    const loadEvents: LoadStreamEvent[] = []
+    const receipt = await client.loadStart(
+      { workspace_id: demoId, plan_id: 'order-baseline' },
+      (ev) => loadEvents.push(ev),
+    )
+    assert.ok(receipt.run_id.length > 0)
+    assert.deepEqual(
+      loadEvents.map((e) => e.type),
+      ['started', 'tick', 'completed'],
+    )
+
+    // Memory-only credential vault: zero Web Storage writes, zero plaintext returned
+    assert.equal(await client.secretHas('demo-scope', 'API_TOKEN'), false)
+    await client.secretSet('demo-scope', 'API_TOKEN', 'super-secret-value-123')
+    assert.equal(await client.secretHas('demo-scope', 'API_TOKEN'), true)
+    assert.deepEqual(await client.secretListKeys('demo-scope'), ['API_TOKEN'])
+    await client.secretDelete('demo-scope', 'API_TOKEN')
+    assert.equal(await client.secretHas('demo-scope', 'API_TOKEN'), false)
+    assert.equal(storageWrites.length, 0, 'Secrets must never be persisted into Web Storage')
+  } finally {
+    ;(globalThis as Record<string, unknown>).localStorage = origLocal
+    ;(globalThis as Record<string, unknown>).sessionStorage = origSession
+  }
+})
+
+test('dev-desktop.sh and dev-web.sh contain zero legacy Python sidecar paths or env vars', () => {
+  const devDesktop = readFileSync(resolve(DESKTOP_ROOT, 'scripts/dev-desktop.sh'), 'utf8')
+  const devWeb = readFileSync(resolve(DESKTOP_ROOT, 'scripts/dev-web.sh'), 'utf8')
+  const forbidden = ['sidecar', 'packages/simmock-engine', 'uvicorn', 'VITE_SIDECAR', 'SIMMOCK_SIDECAR']
+  for (const token of forbidden) {
+    assert.ok(!devDesktop.includes(token), `dev-desktop.sh must not reference "${token}"`)
+    assert.ok(!devWeb.includes(token), `dev-web.sh must not reference "${token}"`)
+  }
+})

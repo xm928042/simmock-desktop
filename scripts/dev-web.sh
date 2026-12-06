@@ -2,17 +2,18 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SIDECAR_PYTHON="$ROOT_DIR/sidecar/.venv/bin/python"
 FRONTEND_DIR="$ROOT_DIR/frontend"
 VITE_BIN="$FRONTEND_DIR/node_modules/.bin/vite"
-DATA_DIR="${SIMMOCK_DATA_DIR:-$ROOT_DIR/.dev-data}"
-SIDECAR_LOG="${SIMMOCK_DEV_SIDECAR_LOG:-$DATA_DIR/dev-sidecar.log}"
-VITE_LOG="${SIMMOCK_DEV_VITE_LOG:-$DATA_DIR/dev-vite.log}"
 
-if [[ ! -x "$SIDECAR_PYTHON" ]]; then
-  echo "[dev-web] Missing sidecar virtualenv python: $SIDECAR_PYTHON" >&2
-  exit 1
-fi
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      echo "Usage: ./scripts/dev-web.sh [vite args...]"
+      echo "Starts the Vite HMR frontend preview server at http://127.0.0.1:5173 (browser demo adapter)."
+      exit 0
+      ;;
+  esac
+done
 
 if [[ ! -d "$FRONTEND_DIR/node_modules" || ! -x "$VITE_BIN" ]]; then
   echo "[dev-web] Installing frontend dependencies..."
@@ -25,67 +26,6 @@ if lsof -nP -iTCP:5173 -sTCP:LISTEN >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$DATA_DIR"
-
-SIDECAR_PORT="${SIMMOCK_DEV_SIDECAR_PORT:-$("$SIDECAR_PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')}"
-SIDECAR_TOKEN="${SIMMOCK_DEV_SIDECAR_TOKEN:-$("$SIDECAR_PYTHON" -c 'import secrets; print(secrets.token_hex(32))')}"
-
-SIDECAR_PID=""
-VITE_PID=""
-cleanup() {
-  if [[ -n "$VITE_PID" ]] && kill -0 "$VITE_PID" >/dev/null 2>&1; then
-    kill "$VITE_PID" >/dev/null 2>&1 || true
-    wait "$VITE_PID" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "$SIDECAR_PID" ]] && kill -0 "$SIDECAR_PID" >/dev/null 2>&1; then
-    kill "$SIDECAR_PID" >/dev/null 2>&1 || true
-    wait "$SIDECAR_PID" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup EXIT INT TERM
-
-echo "[dev-web] Starting Python Sidecar with live auto-reload on 127.0.0.1:$SIDECAR_PORT (data_dir: $DATA_DIR)"
-(
-  cd "$ROOT_DIR/sidecar"
-  exec env PYTHONPATH="$ROOT_DIR/packages/simmock-engine:$ROOT_DIR/sidecar" \
-    SIMMOCK_DATA_DIR="$DATA_DIR" \
-    SIMMOCK_SIDECAR_TOKEN="$SIDECAR_TOKEN" \
-    "$SIDECAR_PYTHON" -m uvicorn app.main:create_dev_app \
-      --factory \
-      --host 127.0.0.1 \
-      --port "$SIDECAR_PORT" \
-      --reload \
-      --reload-dir "$ROOT_DIR/sidecar/app" \
-      --reload-dir "$ROOT_DIR/packages/simmock-engine/simmock_engine" \
-      --log-level info
-) >"$SIDECAR_LOG" 2>&1 &
-SIDECAR_PID=$!
-
-for _ in $(seq 1 80); do
-  if ! kill -0 "$SIDECAR_PID" >/dev/null 2>&1; then
-    echo "[dev-web] Sidecar exited unexpectedly. Log:" >&2
-    tail -n 40 "$SIDECAR_LOG" >&2 || true
-    exit 1
-  fi
-  if curl -fsS "http://127.0.0.1:$SIDECAR_PORT/health" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.25
-done
-
-if ! curl -fsS "http://127.0.0.1:$SIDECAR_PORT/health" >/dev/null 2>&1; then
-  echo "[dev-web] Sidecar health check timed out on port $SIDECAR_PORT. Log:" >&2
-  tail -n 40 "$SIDECAR_LOG" >&2 || true
-  exit 1
-fi
-
-echo "[dev-web] Starting Vite HMR dev server at http://127.0.0.1:5173 (Ctrl+C to stop)"
-(
-  cd "$FRONTEND_DIR"
-  exec env VITE_SIDECAR_PORT="$SIDECAR_PORT" \
-    VITE_SIDECAR_TOKEN="$SIDECAR_TOKEN" \
-    "$VITE_BIN" --host 127.0.0.1 --port 5173 --strictPort
-) >"$VITE_LOG" 2>&1 &
-VITE_PID=$!
-
-wait "$VITE_PID"
+echo "[dev-web] Starting Vite HMR preview server at http://127.0.0.1:5173 (Ctrl+C to stop)"
+cd "$FRONTEND_DIR"
+exec "$VITE_BIN" --host 127.0.0.1 --port 5173 --strictPort "$@"

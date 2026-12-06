@@ -1,0 +1,2466 @@
+import {
+  LOAD_REPORT_FORMAT,
+  PROJECT_FORMAT,
+  type ApiSpec,
+  type ExampleStub,
+  type ImportFormat,
+  type ImportReport,
+  type JsonValue,
+  type LoadReportEnvelope,
+  type SimMockProjectEnvelope,
+  type SyncItemDiff,
+  type SyncPlan,
+} from '../types/contracts.ts'
+import {
+  EVENT_MOCK_TRAFFIC,
+  EVENT_WORKSPACE_CHANGED,
+  type ActiveLoadRunSummary,
+  type BankOperationExecuteRequest,
+  type BankOperationResult,
+  type DataSourceHealthReport,
+  type DebugGraphQlRequest,
+  type DebugGraphQlResult,
+  type DebugGrpcCommandRequest,
+  type DebugGrpcResult,
+  type DebugHttpRequest,
+  type DebugHttpResult,
+  type DebugSseRequest,
+  type DebugWsRequest,
+  type DesktopHostError,
+  type ExampleVersionRecord,
+  type ExampleVersionSummary,
+  type ExportFormatInput,
+  type FileFilterArg,
+  type ImportOptions,
+  type LoadReportComparison,
+  type LoadReportSummaryRow,
+  type LoadStartReceipt,
+  type LoadStartRequest,
+  type LoadStreamEvent,
+  type MetricDelta,
+  type MockServerStatus,
+  type PlatformInfo,
+  type PlatformOs,
+  type ProtoInspectResult,
+  type RequestLogQuery,
+  type RequestLogRecord,
+  type ScenarioExecuteRequest,
+  type ScenarioExecutionBundle,
+  type SchemaDiffEntry,
+  type SchemaDiffRequest,
+  type SchemaDiffResult,
+  type SearchIndexEntry,
+  type SseReceivedEvent,
+  type SseStreamResult,
+  type SyncPushOutcome,
+  type TemplatePreviewRequest,
+  type TemplatePreviewResult,
+  type TemplatizeRequest,
+  type TemplatizeResult,
+  type TrayServiceSummary,
+  type UnlistenFn,
+  type WorkspaceRecord,
+  type WorkspaceReloadNotification,
+  type WorkspaceSnapshot,
+  type WorkspaceSummary,
+  type WorkspaceTrafficNotification,
+  type WsFrameMessage,
+  type WsSessionResult,
+} from '../types/host.ts'
+
+// =============================================================================
+// Canonical IPC Command Registry (53 canonical + 4 secret aliases = 57 in Rust)
+// =============================================================================
+
+export const HOST_IPC_COMMANDS = {
+  // Workspace Management (11)
+  workspaceList: 'workspace_list',
+  workspaceOpen: 'workspace_open',
+  workspaceCreate: 'workspace_create',
+  workspaceSave: 'workspace_save',
+  workspaceClose: 'workspace_close',
+  workspaceGetSnapshot: 'workspace_get_snapshot',
+  workspaceSetActiveEnv: 'workspace_set_active_env',
+  workspaceSetPortOverride: 'workspace_set_port_override',
+  workspaceSearch: 'workspace_search',
+  workspaceExportBundle: 'workspace_export_bundle',
+  workspaceImportContent: 'workspace_import_content',
+  // Mock Server & Example Snapshots (8)
+  mockStart: 'mock_start',
+  mockStop: 'mock_stop',
+  mockStatusList: 'mock_status_list',
+  mockLogsQuery: 'mock_logs_query',
+  mockLogsClear: 'mock_logs_clear',
+  exampleVersionsList: 'example_versions_list',
+  exampleVersionSnapshot: 'example_version_snapshot',
+  exampleVersionRollback: 'example_version_rollback',
+  // Multi-Protocol Debug & Helpers (9)
+  debugExecuteHttp: 'debug_execute_http',
+  debugExecuteGraphQl: 'debug_execute_graphql',
+  debugExecuteSse: 'debug_execute_sse',
+  debugExecuteWs: 'debug_execute_ws',
+  debugExecuteGrpc: 'debug_execute_grpc',
+  protoInspect: 'proto_inspect',
+  templatePreview: 'template_preview',
+  matcherTemplatize: 'matcher_templatize',
+  matcherSchemaDiff: 'matcher_schema_diff',
+  // Data Bank & Scenario (3)
+  bankTestDatasource: 'bank_test_datasource',
+  bankExecuteOperation: 'bank_execute_operation',
+  scenarioExecute: 'scenario_execute',
+  // Isolated Load Testing & Reports (7)
+  loadStart: 'load_start',
+  loadStop: 'load_stop',
+  loadActiveRuns: 'load_active_runs',
+  loadReportsList: 'load_reports_list',
+  loadReportGet: 'load_report_get',
+  loadReportDelete: 'load_report_delete',
+  loadReportsCompare: 'load_reports_compare',
+  // Dual-Track Three-Way Sync (3)
+  syncComputePlan: 'sync_compute_plan',
+  syncPull: 'sync_pull',
+  syncPush: 'sync_push',
+  // Credentials (4 canonical)
+  secretSet: 'secret_set',
+  secretDelete: 'secret_delete',
+  secretListKeys: 'secret_list_keys',
+  secretHas: 'secret_has',
+  // Platform, Window, Dialog & Tray (8)
+  getPlatformInfo: 'get_platform_info',
+  setWindowThemeBg: 'set_window_theme_bg',
+  openLogsDir: 'open_logs_dir',
+  pickFolder: 'pick_folder',
+  pickFile: 'pick_file',
+  saveFile: 'save_file',
+  updateTrayServices: 'update_tray_services',
+  setCloseBehavior: 'set_close_behavior',
+} as const
+
+export interface HostChannelHandle<T> {
+  onmessage: ((event: T) => void) | null
+}
+
+export interface HostTransport {
+  invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>
+  createChannel?<T>(onmessage: (event: T) => void): Promise<unknown> | unknown
+  listen?<T>(eventName: string, handler: (payload: T) => void): Promise<UnlistenFn>
+}
+
+export function isTauriRuntime(): boolean {
+  const g = globalThis as {
+    window?: unknown
+    isTauri?: unknown
+    __TAURI_INTERNALS__?: unknown
+  }
+  return (
+    typeof g.window !== 'undefined' &&
+    (Boolean(g.isTauri) || typeof g.__TAURI_INTERNALS__ !== 'undefined')
+  )
+}
+
+function createTauriTransport(): HostTransport {
+  return {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      const mod = await import('@tauri-apps/api/core')
+      return mod.invoke<T>(cmd, args)
+    },
+    async createChannel<T>(onmessage: (event: T) => void): Promise<unknown> {
+      const mod = await import('@tauri-apps/api/core')
+      return new mod.Channel<T>(onmessage)
+    },
+    async listen<T>(eventName: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+      const mod = await import('@tauri-apps/api/event')
+      return mod.listen<T>(eventName, (event) => {
+        handler(event.payload)
+      })
+    },
+  }
+}
+
+// =============================================================================
+// Browser Preview In-Memory Demo Transport (Zero Secret Storage in Web Storage)
+// =============================================================================
+
+function cloneDeep<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function nowUtcIso(): string {
+  return new Date().toISOString()
+}
+
+function hostError(
+  code: string,
+  message_zh: string,
+  message_en: string,
+  details?: string,
+): DesktopHostError {
+  return details ? { code, message_zh, message_en, details } : { code, message_zh, message_en }
+}
+
+function detectPlatformOs(): PlatformOs {
+  const nav = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : ''
+  if (nav.includes('mac')) return 'macos'
+  if (nav.includes('win')) return 'windows'
+  const proc = (globalThis as { process?: { platform?: string } }).process
+  if (proc?.platform === 'darwin') return 'macos'
+  if (proc?.platform === 'win32') return 'windows'
+  return 'linux'
+}
+
+function canonicalApiKey(api: Pick<ApiSpec, 'method' | 'path'>): string {
+  return `${api.method.toUpperCase()}:${api.path}`
+}
+
+function buildDemoProtoSource(): string {
+  return [
+    'syntax = "proto3";',
+    'package demo;',
+    '',
+    'service Greeter {',
+    '  rpc SayHello (HelloRequest) returns (HelloReply);',
+    '  rpc StreamGreetings (HelloRequest) returns (stream HelloReply);',
+    '}',
+    '',
+    'message HelloRequest {',
+    '  string name = 1;',
+    '}',
+    '',
+    'message HelloReply {',
+    '  string message = 1;',
+    '}',
+  ].join('\n')
+}
+
+function buildDemoProject(): SimMockProjectEnvelope {
+  const exportedAt = nowUtcIso()
+  return {
+    format: PROJECT_FORMAT,
+    exported_at: exportedAt,
+    project: {
+      code: 'demo-commerce',
+      name: 'SimMock Demo Commerce',
+      description: 'In-memory browser preview workspace covering HTTP, GraphQL, SSE, WebSocket, and gRPC.',
+      faker_locale: 'zh_CN',
+      base_path: '',
+      default_port: 9000,
+      global_headers: {
+        'X-Powered-By': 'SimMock',
+      },
+      upstream_proxy: null,
+    },
+    directories: ['orders', 'graphql', 'realtime', 'grpc'],
+    environments: [
+      {
+        slug: 'local-mock',
+        name: 'Local Mock',
+        scope: 'local',
+        is_default: true,
+        variables: [
+          {
+            key: 'BASE_URL',
+            default_value: 'http://127.0.0.1:9000',
+            is_secret: false,
+            description: 'Local multi-protocol mock base URL',
+          },
+          {
+            key: 'API_TOKEN',
+            default_value: null,
+            is_secret: true,
+            description: 'Stored strictly in OS keyring / memory vault',
+          },
+        ],
+      },
+      {
+        slug: 'staging',
+        name: 'Staging (Server)',
+        scope: 'server',
+        is_default: false,
+        variables: [
+          {
+            key: 'BASE_URL',
+            default_value: 'https://staging.simmock.internal',
+            is_secret: false,
+            description: 'Shared team staging environment',
+          },
+        ],
+      },
+    ],
+    apis: [
+      {
+        protocol: 'http',
+        directory_path: 'orders',
+        method: 'GET',
+        path: '/api/orders',
+        match_type: 'exact',
+        priority: 10,
+        name: 'List Orders',
+        description: 'Returns paginated mock orders',
+        sort_order: 1,
+        pre_steps: [],
+        post_steps: [],
+        grpc: null,
+        assertions: [
+          {
+            target: 'status',
+            operator: 'equalTo',
+            expected: 200,
+          },
+        ],
+        examples: [
+          {
+            name: 'Default Orders',
+            match_headers: {},
+            match_query: {},
+            match_body: {},
+            match_mode: 'all',
+            match_path_params: {},
+            pre_steps: [],
+            status_code: 200,
+            response_headers: { 'content-type': 'application/json' },
+            response_body: JSON.stringify(
+              {
+                code: 0,
+                items: [
+                  {
+                    id: 'ORD-1001',
+                    customer: '${faker.name()}',
+                    amount: 199.5,
+                    status: 'PAID',
+                  },
+                ],
+              },
+              null,
+              2,
+            ),
+            response_format: 'json',
+            response_delay: 12,
+            delay_strategy: 'fixed',
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: 'inline',
+            is_recorded: false,
+            sort_order: 1,
+            is_default: true,
+            sse_events: null,
+            ws_rules: null,
+          },
+        ],
+      },
+      {
+        protocol: 'graphql',
+        directory_path: 'graphql',
+        method: 'POST',
+        path: '/graphql',
+        match_type: 'exact',
+        priority: 10,
+        name: 'Order GraphQL Query',
+        description: 'GraphQL query endpoint for order lookup',
+        sort_order: 2,
+        pre_steps: [],
+        post_steps: [],
+        grpc: null,
+        assertions: [],
+        examples: [
+          {
+            name: 'GetOrderById',
+            match_headers: {},
+            match_query: {},
+            match_body: {},
+            match_mode: 'all',
+            match_path_params: {},
+            pre_steps: [],
+            status_code: 200,
+            response_headers: { 'content-type': 'application/json' },
+            response_body: JSON.stringify(
+              { data: { order: { id: 'ORD-1001', total: 199.5 } } },
+              null,
+              2,
+            ),
+            response_format: 'json',
+            response_delay: 8,
+            delay_strategy: 'fixed',
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: 'inline',
+            is_recorded: false,
+            sort_order: 1,
+            is_default: true,
+            sse_events: null,
+            ws_rules: null,
+          },
+        ],
+      },
+      {
+        protocol: 'sse',
+        directory_path: 'realtime',
+        method: 'GET',
+        path: '/events/orders',
+        match_type: 'exact',
+        priority: 10,
+        name: 'Order Status Stream',
+        description: 'Server-Sent Events stream for order updates',
+        sort_order: 3,
+        pre_steps: [],
+        post_steps: [],
+        grpc: null,
+        assertions: [],
+        examples: [
+          {
+            name: 'Order Progress Events',
+            match_headers: {},
+            match_query: {},
+            match_body: {},
+            match_mode: 'all',
+            match_path_params: {},
+            pre_steps: [],
+            status_code: 200,
+            response_headers: { 'content-type': 'text/event-stream' },
+            response_body: '',
+            response_format: 'text',
+            response_delay: 0,
+            delay_strategy: 'fixed',
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: 'inline',
+            is_recorded: false,
+            sort_order: 1,
+            is_default: true,
+            sse_events: [
+              { event: 'order.created', id: '1', delay_ms: 10, data: '{"order_id":"ORD-1001"}' },
+              { event: 'order.paid', id: '2', delay_ms: 10, data: '{"order_id":"ORD-1001","paid":true}' },
+            ],
+            ws_rules: null,
+          },
+        ],
+      },
+      {
+        protocol: 'websocket',
+        directory_path: 'realtime',
+        method: 'GET',
+        path: '/ws/notifications',
+        match_type: 'exact',
+        priority: 10,
+        name: 'Notification Socket',
+        description: 'Bidirectional WebSocket notification stream',
+        sort_order: 4,
+        pre_steps: [],
+        post_steps: [],
+        grpc: null,
+        assertions: [],
+        examples: [
+          {
+            name: 'Echo Ping/Pong',
+            match_headers: {},
+            match_query: {},
+            match_body: {},
+            match_mode: 'all',
+            match_path_params: {},
+            pre_steps: [],
+            status_code: 101,
+            response_headers: {},
+            response_body: '',
+            response_format: 'text',
+            response_delay: 0,
+            delay_strategy: 'fixed',
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: 'inline',
+            is_recorded: false,
+            sort_order: 1,
+            is_default: true,
+            sse_events: null,
+            ws_rules: {
+              on_connect: [{ frame_type: 'text', payload: '{"event":"connected"}' }],
+              on_message: [
+                {
+                  match_operator: 'contains',
+                  match_value: 'ping',
+                  reply_delay_ms: 5,
+                  replies: [{ frame_type: 'text', payload: '{"event":"pong"}' }],
+                },
+              ],
+              interval_push: null,
+            },
+          },
+        ],
+      },
+      {
+        protocol: 'grpc',
+        directory_path: 'grpc',
+        method: 'POST',
+        path: '/demo.Greeter/SayHello',
+        match_type: 'exact',
+        priority: 10,
+        name: 'Greeter SayHello',
+        description: 'Unary gRPC greeting service',
+        sort_order: 5,
+        pre_steps: [],
+        post_steps: [],
+        grpc: {
+          proto_asset_key: 'protos/greeter.proto',
+          service: 'demo.Greeter',
+          method_name: 'SayHello',
+          call_type: 'unary',
+          use_reflection: false,
+        },
+        assertions: [],
+        examples: [
+          {
+            name: 'Unary Greeting',
+            match_headers: {},
+            match_query: {},
+            match_body: {},
+            match_mode: 'all',
+            match_path_params: {},
+            pre_steps: [],
+            status_code: 200,
+            response_headers: { 'content-type': 'application/grpc' },
+            response_body: JSON.stringify({ message: 'Hello from SimMock gRPC!' }, null, 2),
+            response_format: 'json',
+            response_delay: 5,
+            delay_strategy: 'fixed',
+            delay_min: 0,
+            delay_max: 0,
+            asset_delivery: 'inline',
+            is_recorded: false,
+            sort_order: 1,
+            is_default: true,
+            sse_events: null,
+            ws_rules: null,
+          },
+        ],
+      },
+    ],
+    bank: {
+      datasources: [
+        {
+          key: 'local_sqlite',
+          name: 'Demo SQLite',
+          scope: 'local',
+          managed_by_server: false,
+          db_type: 'sqlite',
+          host: 'demo.db',
+          port: null,
+          database_name: 'demo',
+          username: '',
+          secret_ref: null,
+          is_enabled: true,
+        },
+      ],
+      variables: [
+        {
+          key: 'default_currency',
+          name: 'Default Currency',
+          scope: 'global',
+          api_key: null,
+          value: 'CNY',
+          is_secret: false,
+          source: 'manual',
+        },
+      ],
+      operations: [
+        {
+          key: 'count_orders',
+          name: 'Count Orders',
+          op_type: 'db_query',
+          datasource_key: 'local_sqlite',
+          sql_text: 'SELECT 42 AS order_count',
+          redis_command: null,
+          redis_args: null,
+          timeout_ms: 3000,
+          max_rows: 100,
+          is_write: false,
+          capture_rules: [{ var: 'order_count', path: '$.rows[0].order_count' }],
+        },
+      ],
+    },
+    scenarios: [
+      {
+        id: 'order-smoke',
+        name: 'Order Smoke Scenario',
+        description: 'Verify order list and status assertion',
+        variables: {},
+        setup_steps: [],
+        main_steps: [
+          {
+            id: 'step-list-orders',
+            kind: 'api_call',
+            api_key: 'GET:/api/orders',
+            operation_key: null,
+            override_body: null,
+            var_name: null,
+            value: null,
+            delay_ms: null,
+            extract: [],
+            assertions: [{ target: 'status', operator: 'equalTo', expected: 200 }],
+          },
+        ],
+        teardown_steps: [],
+      },
+    ],
+    load_plans: [
+      {
+        id: 'order-baseline',
+        name: 'Order List Baseline',
+        scenario_id: 'order-smoke',
+        target_env_slug: 'local-mock',
+        profile: {
+          mode: 'fixed_vu',
+          max_vus: 10,
+          target_rps: 100,
+          duration_sec: 10,
+          stages: [],
+        },
+        datasets: [],
+        sla_rules: [
+          { metric: 'p99_ms', operator: 'lte', threshold: 200, abort_on_breach: false },
+        ],
+        push_report_to_server: false,
+      },
+    ],
+    assets_manifest: [
+      {
+        asset_key: 'protos/greeter.proto',
+        kind: 'proto',
+        relative_path: 'protos/greeter.proto',
+        sha256: 'demo-proto-sha256',
+        size_bytes: 256,
+        mime_type: 'text/plain',
+      },
+    ],
+  }
+}
+
+function validateProjectSecretsInMemory(project: SimMockProjectEnvelope): void {
+  for (const env of project.environments) {
+    for (const variable of env.variables) {
+      if (variable.is_secret && variable.default_value !== null && variable.default_value !== '') {
+        throw hostError(
+          'protocol.secret_plaintext_forbidden',
+          `环境变量 \`${env.slug}.${variable.key}\` 标记为密钥，禁止包含明文 default_value`,
+          `Environment variable \`${env.slug}.${variable.key}\` is marked as secret and must not carry a plaintext default_value`,
+        )
+      }
+    }
+  }
+  for (const variable of project.bank.variables) {
+    if (variable.is_secret && variable.value !== null && variable.value !== '') {
+      throw hostError(
+        'protocol.secret_plaintext_forbidden',
+        `数据银行变量 \`${variable.key}\` 标记为密钥，禁止包含明文 value`,
+        `Data Bank variable \`${variable.key}\` is marked as secret and must not carry a plaintext value`,
+      )
+    }
+  }
+}
+
+function createMetricDelta(baseline: number, candidate: number): MetricDelta {
+  const delta = candidate - baseline
+  const delta_pct = Math.abs(baseline) <= Number.EPSILON ? null : (delta / baseline) * 100
+  return { baseline, candidate, delta, delta_pct }
+}
+
+function templatizeValueInMemory(input: JsonValue): JsonValue {
+  if (typeof input === 'string') {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input)) {
+      return '${faker.uuid()}'
+    }
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input)) {
+      return '${faker.email()}'
+    }
+    if (/^1[3-9]\d{9}$/.test(input)) {
+      return '${faker.phone()}'
+    }
+    return input
+  }
+  if (Array.isArray(input)) {
+    return input.map((item) => templatizeValueInMemory(item))
+  }
+  if (input && typeof input === 'object') {
+    const out: Record<string, JsonValue> = {}
+    for (const [k, v] of Object.entries(input)) {
+      out[k] = templatizeValueInMemory(v)
+    }
+    return out
+  }
+  return input
+}
+
+function jsonTypeName(val: JsonValue): string {
+  if (val === null) return 'null'
+  if (Array.isArray(val)) return 'array'
+  return typeof val
+}
+
+function computeSchemaDiffInMemory(
+  expected: JsonValue,
+  actual: JsonValue,
+  reportExtraFields: boolean,
+  path = '$',
+  diffs: SchemaDiffEntry[] = [],
+): SchemaDiffEntry[] {
+  const expType = jsonTypeName(expected)
+  const actType = jsonTypeName(actual)
+  if (expType !== actType) {
+    diffs.push({
+      path,
+      kind: 'type_mismatch',
+      expected: expType,
+      actual: actType,
+      message_zh: `路径 ${path} 类型不匹配：期望 ${expType}，实际为 ${actType}`,
+      message_en: `Type mismatch at ${path}: expected ${expType}, got ${actType}`,
+    })
+    return diffs
+  }
+  if (
+    expected &&
+    actual &&
+    typeof expected === 'object' &&
+    typeof actual === 'object' &&
+    !Array.isArray(expected) &&
+    !Array.isArray(actual)
+  ) {
+    for (const [key, expVal] of Object.entries(expected)) {
+      const childPath = `${path}.${key}`
+      if (!(key in actual)) {
+        diffs.push({
+          path: childPath,
+          kind: 'missing_field',
+          expected: jsonTypeName(expVal),
+          actual: 'absent',
+          message_zh: `缺少字段 ${childPath}`,
+          message_en: `Missing field ${childPath}`,
+        })
+      } else {
+        computeSchemaDiffInMemory(expVal, actual[key], reportExtraFields, childPath, diffs)
+      }
+    }
+    if (reportExtraFields) {
+      for (const [key, actVal] of Object.entries(actual)) {
+        if (!(key in expected)) {
+          const childPath = `${path}.${key}`
+          diffs.push({
+            path: childPath,
+            kind: 'extra_field',
+            expected: 'absent',
+            actual: jsonTypeName(actVal),
+            message_zh: `存在多余字段 ${childPath}`,
+            message_en: `Unexpected extra field ${childPath}`,
+          })
+        }
+      }
+    }
+  }
+  return diffs
+}
+
+function previewTemplateInMemory(source: string, context: JsonValue): JsonValue {
+  const vars =
+    context && typeof context === 'object' && !Array.isArray(context)
+      ? (context as Record<string, JsonValue>)
+      : {}
+  const rendered = source
+    .replace(/\$\{faker\.uuid\(\)\}/g, '00000000-0000-4000-8000-000000000001')
+    .replace(/\$\{faker\.name\(\)\}/g, '张演示')
+    .replace(/\$\{faker\.email\(\)\}/g, 'demo@simmock.dev')
+    .replace(/\$\{faker\.phone\(\)\}/g, '13800138000')
+    .replace(/\$\{vars\.([a-zA-Z0-9_]+)\}/g, (_m, key: string) => {
+      const val = vars[key]
+      return val === undefined || val === null ? '' : String(val)
+    })
+  const trimmed = rendered.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed) as JsonValue
+    } catch {
+      return rendered
+    }
+  }
+  return rendered
+}
+
+interface DemoWorkspaceEntry {
+  snapshot: WorkspaceSnapshot
+  isOpen: boolean
+  logs: RequestLogRecord[]
+  versions: ExampleVersionRecord[]
+  reports: LoadReportEnvelope[]
+}
+
+export function createBrowserDemoTransport(): HostTransport {
+  const workspaces = new Map<string, DemoWorkspaceEntry>()
+  const activeMocks = new Map<string, MockServerStatus>()
+  const activeRuns = new Map<string, ActiveLoadRunSummary>()
+  const secretsVault = new Map<string, Map<string, string>>()
+  const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  let versionSeq = 1
+  let wsSeq = 1
+  let runSeq = 1
+
+  const demoProject = buildDemoProject()
+  const demoUpdatedAt = nowUtcIso()
+  const demoRecord: WorkspaceRecord = {
+    id: 'demo-workspace',
+    root_path: '/demo/simmock-demo',
+    project_code: demoProject.project.code,
+    name: demoProject.project.name,
+    local_port_override: null,
+    active_env_slug: 'local-mock',
+    last_sync_hashes_json: '{}',
+    remote_server_url: null,
+    remote_project_id: null,
+    updated_at: demoUpdatedAt,
+  }
+  workspaces.set(demoRecord.id, {
+    snapshot: {
+      record: demoRecord,
+      project: demoProject,
+      parse_errors: [],
+      proto_sources: { 'protos/greeter.proto': buildDemoProtoSource() },
+      layout: 'split_directory',
+      mock_status: null,
+    },
+    isOpen: true,
+    logs: [],
+    versions: [],
+    reports: [],
+  })
+
+  function requireWorkspace(workspaceId: string): DemoWorkspaceEntry {
+    const entry = workspaces.get(workspaceId)
+    if (!entry) {
+      throw hostError(
+        'desktop.not_found',
+        `未找到工作区 \`${workspaceId}\``,
+        `Workspace \`${workspaceId}\` not found`,
+      )
+    }
+    return entry
+  }
+
+  function emitEvent(eventName: string, payload: unknown): void {
+    const set = listeners.get(eventName)
+    if (!set) return
+    for (const fn of set) {
+      fn(payload)
+    }
+  }
+
+  function notifyChannel<T>(channelObj: unknown, event: T): void {
+    if (channelObj && typeof channelObj === 'object' && 'onmessage' in channelObj) {
+      const handler = (channelObj as HostChannelHandle<T>).onmessage
+      if (typeof handler === 'function') {
+        handler(event)
+      }
+    }
+  }
+
+  function buildSearchIndex(entry: DemoWorkspaceEntry): SearchIndexEntry[] {
+    const wsId = entry.snapshot.record.id
+    const updatedAt = entry.snapshot.record.updated_at
+    const items: SearchIndexEntry[] = []
+    for (const api of entry.snapshot.project.apis) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'api',
+        entity_key: canonicalApiKey(api),
+        title: api.name || `${api.method} ${api.path}`,
+        subtitle: `${api.method} ${api.path}`,
+        protocol: api.protocol,
+        updated_at: updatedAt,
+      })
+      for (const stub of api.examples) {
+        items.push({
+          workspace_id: wsId,
+          entity_kind: 'stub',
+          entity_key: `${canonicalApiKey(api)}#${stub.name}`,
+          title: stub.name,
+          subtitle: `${api.method} ${api.path}`,
+          protocol: api.protocol,
+          updated_at: updatedAt,
+        })
+      }
+    }
+    for (const env of entry.snapshot.project.environments) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'environment',
+        entity_key: env.slug,
+        title: env.name,
+        subtitle: env.scope,
+        protocol: null,
+        updated_at: updatedAt,
+      })
+    }
+    for (const scenario of entry.snapshot.project.scenarios) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'scenario',
+        entity_key: scenario.id,
+        title: scenario.name,
+        subtitle: scenario.description,
+        protocol: null,
+        updated_at: updatedAt,
+      })
+    }
+    for (const plan of entry.snapshot.project.load_plans) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'load_plan',
+        entity_key: plan.id,
+        title: plan.name,
+        subtitle: plan.scenario_id,
+        protocol: null,
+        updated_at: updatedAt,
+      })
+    }
+    for (const ds of entry.snapshot.project.bank.datasources) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'datasource',
+        entity_key: ds.key,
+        title: ds.name,
+        subtitle: ds.db_type,
+        protocol: null,
+        updated_at: updatedAt,
+      })
+    }
+    for (const op of entry.snapshot.project.bank.operations) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'bank_operation',
+        entity_key: op.key,
+        title: op.name,
+        subtitle: op.op_type,
+        protocol: null,
+        updated_at: updatedAt,
+      })
+    }
+    return items
+  }
+
+  async function dispatch(cmd: string, args: Record<string, unknown>): Promise<unknown> {
+    switch (cmd) {
+      case HOST_IPC_COMMANDS.workspaceList: {
+        const summaries: WorkspaceSummary[] = []
+        for (const [id, entry] of workspaces.entries()) {
+          const mock = activeMocks.get(id) ?? null
+          summaries.push({
+            record: cloneDeep(entry.snapshot.record),
+            is_open: entry.isOpen,
+            mock_running: Boolean(mock?.running),
+            mock_port: mock?.running ? mock.port : null,
+            parse_error_count: entry.snapshot.parse_errors.length,
+          })
+        }
+        return summaries
+      }
+
+      case HOST_IPC_COMMANDS.workspaceOpen: {
+        const rootPath = String(args.rootPath ?? '').trim()
+        if (!rootPath) {
+          throw hostError('desktop.invalid_input', '工作区路径不能为空', 'root_path must not be empty')
+        }
+        for (const entry of workspaces.values()) {
+          if (entry.snapshot.record.root_path === rootPath) {
+            entry.isOpen = true
+            entry.snapshot.mock_status = activeMocks.get(entry.snapshot.record.id) ?? null
+            return cloneDeep(entry.snapshot)
+          }
+        }
+        throw hostError(
+          'desktop.not_found',
+          `未找到工作区目录 \`${rootPath}\``,
+          `Workspace directory \`${rootPath}\` not found`,
+        )
+      }
+
+      case HOST_IPC_COMMANDS.workspaceCreate: {
+        const rootPath = String(args.rootPath ?? '').trim()
+        const projectCode = String(args.projectCode ?? '').trim() || 'simmock-project'
+        const name = String(args.name ?? '').trim() || projectCode
+        const defaultPort = typeof args.defaultPort === 'number' ? args.defaultPort : 9000
+        if (!rootPath) {
+          throw hostError('desktop.invalid_input', '工作区路径不能为空', 'root_path must not be empty')
+        }
+        for (const entry of workspaces.values()) {
+          if (entry.snapshot.record.root_path === rootPath) {
+            throw hostError(
+              'desktop.workspace_already_exists',
+              `目录 \`${rootPath}\` 已存在 \`simmock.project.json\`，请改用打开工作区`,
+              `Directory \`${rootPath}\` already contains \`simmock.project.json\`; open it instead`,
+            )
+          }
+        }
+        const id = `demo-ws-${++wsSeq}`
+        const now = nowUtcIso()
+        const project: SimMockProjectEnvelope = {
+          format: PROJECT_FORMAT,
+          exported_at: now,
+          project: {
+            code: projectCode,
+            name,
+            description: '',
+            faker_locale: 'zh_CN',
+            base_path: '',
+            default_port: defaultPort,
+            global_headers: {},
+            upstream_proxy: null,
+          },
+          directories: [],
+          environments: [
+            {
+              slug: 'local-mock',
+              name: 'Local Mock',
+              scope: 'local',
+              is_default: true,
+              variables: [
+                {
+                  key: 'BASE_URL',
+                  default_value: `http://127.0.0.1:${defaultPort}`,
+                  is_secret: false,
+                  description: 'Local mock server base URL',
+                },
+              ],
+            },
+          ],
+          apis: [],
+          bank: { datasources: [], variables: [], operations: [] },
+          scenarios: [],
+          load_plans: [],
+          assets_manifest: [],
+        }
+        const record: WorkspaceRecord = {
+          id,
+          root_path: rootPath,
+          project_code: projectCode,
+          name,
+          local_port_override: null,
+          active_env_slug: 'local-mock',
+          last_sync_hashes_json: '{}',
+          remote_server_url: null,
+          remote_project_id: null,
+          updated_at: now,
+        }
+        const snapshot: WorkspaceSnapshot = {
+          record,
+          project,
+          parse_errors: [],
+          proto_sources: {},
+          layout: 'split_directory',
+          mock_status: null,
+        }
+        workspaces.set(id, {
+          snapshot,
+          isOpen: true,
+          logs: [],
+          versions: [],
+          reports: [],
+        })
+        return cloneDeep(snapshot)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSave: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const project = args.project as SimMockProjectEnvelope
+        const entry = requireWorkspace(workspaceId)
+        validateProjectSecretsInMemory(project)
+        const updatedAt = nowUtcIso()
+        entry.snapshot.project = cloneDeep(project)
+        entry.snapshot.record = {
+          ...entry.snapshot.record,
+          project_code: project.project.code,
+          name: project.project.name,
+          updated_at: updatedAt,
+        }
+        const running = activeMocks.get(workspaceId)
+        if (running) {
+          running.project_code = project.project.code
+          running.name = project.project.name
+          entry.snapshot.mock_status = cloneDeep(running)
+        }
+        return cloneDeep(entry.snapshot)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceClose: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        entry.isOpen = false
+        activeMocks.delete(workspaceId)
+        entry.snapshot.mock_status = null
+        return undefined
+      }
+
+      case HOST_IPC_COMMANDS.workspaceGetSnapshot: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        entry.snapshot.mock_status = activeMocks.has(workspaceId)
+          ? cloneDeep(activeMocks.get(workspaceId)!)
+          : null
+        return cloneDeep(entry.snapshot)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSetActiveEnv: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const envSlug = typeof args.envSlug === 'string' && args.envSlug.trim() ? args.envSlug.trim() : null
+        const entry = requireWorkspace(workspaceId)
+        entry.snapshot.record.active_env_slug = envSlug
+        entry.snapshot.record.updated_at = nowUtcIso()
+        const running = activeMocks.get(workspaceId)
+        if (running) {
+          running.active_env_slug = envSlug
+          entry.snapshot.mock_status = cloneDeep(running)
+        }
+        return cloneDeep(entry.snapshot.record)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSetPortOverride: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const portOverride = typeof args.portOverride === 'number' ? args.portOverride : null
+        const entry = requireWorkspace(workspaceId)
+        entry.snapshot.record.local_port_override = portOverride
+        entry.snapshot.record.updated_at = nowUtcIso()
+        return cloneDeep(entry.snapshot.record)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSearch: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const query = String(args.query ?? '').trim().toLowerCase()
+        const protocol = typeof args.protocol === 'string' && args.protocol.trim()
+          ? args.protocol.trim().toLowerCase()
+          : null
+        const limit = typeof args.limit === 'number' && args.limit > 0 ? args.limit : 50
+        const entry = requireWorkspace(workspaceId)
+        const all = buildSearchIndex(entry)
+        const filtered = all.filter((item) => {
+          if (protocol && item.protocol !== protocol) return false
+          if (!query) return true
+          return (
+            item.title.toLowerCase().includes(query) ||
+            item.subtitle.toLowerCase().includes(query) ||
+            item.entity_key.toLowerCase().includes(query)
+          )
+        })
+        return filtered.slice(0, limit)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceExportBundle: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const format = String(args.format ?? 'native_json').toLowerCase()
+        const entry = requireWorkspace(workspaceId)
+        if (format === 'curl') {
+          const api = entry.snapshot.project.apis[0]
+          if (!api) return '# No APIs available'
+          return `curl -X ${api.method} 'http://127.0.0.1:${entry.snapshot.project.project.default_port}${api.path}'`
+        }
+        if (format === 'proto') {
+          return Object.values(entry.snapshot.proto_sources).join('\n\n') || buildDemoProtoSource()
+        }
+        return JSON.stringify(entry.snapshot.project, null, 2)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceImportContent: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const content = String(args.content ?? '')
+        const format = (typeof args.format === 'string' ? args.format : 'native') as ImportFormat
+        const entry = workspaces.get(workspaceId)
+        let importedProject = entry ? cloneDeep(entry.snapshot.project) : buildDemoProject()
+        if (format === 'native') {
+          try {
+            const parsed = JSON.parse(content) as SimMockProjectEnvelope
+            if (parsed && parsed.format === PROJECT_FORMAT) {
+              importedProject = parsed
+            }
+          } catch {
+            // Keep baseline project in browser preview mode.
+          }
+        }
+        const report: ImportReport = {
+          format,
+          project: importedProject,
+          diagnostics: [],
+          skipped_scripts: [],
+          stats: {
+            directories: importedProject.directories.length,
+            apis: importedProject.apis.length,
+            examples: importedProject.apis.reduce((acc, a) => acc + a.examples.length, 0),
+            environments: importedProject.environments.length,
+            assets: importedProject.assets_manifest.length,
+            skipped_items: 0,
+            skipped_scripts: 0,
+          },
+        }
+        return report
+      }
+
+      case HOST_IPC_COMMANDS.mockStart: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const port =
+          typeof args.portOverride === 'number'
+            ? args.portOverride
+            : entry.snapshot.record.local_port_override ?? entry.snapshot.project.project.default_port
+
+        for (const [otherId, otherStatus] of activeMocks.entries()) {
+          if (otherId !== workspaceId && otherStatus.running && otherStatus.port === port) {
+            throw hostError(
+              'desktop.port_in_use',
+              `本地端口 ${port} 已被占用，请在工作区设置中更换端口或停止占用进程后重试`,
+              `Local port ${port} is already in use; choose another port in workspace settings or stop the conflicting process`,
+            )
+          }
+        }
+
+        const status: MockServerStatus = {
+          workspace_id: workspaceId,
+          project_code: entry.snapshot.record.project_code,
+          name: entry.snapshot.record.name,
+          port,
+          running: true,
+          active_env_slug: entry.snapshot.record.active_env_slug,
+          request_count: activeMocks.get(workspaceId)?.request_count ?? 0,
+          started_at_utc: nowUtcIso(),
+        }
+        activeMocks.set(workspaceId, status)
+        entry.snapshot.mock_status = cloneDeep(status)
+        return cloneDeep(status)
+      }
+
+      case HOST_IPC_COMMANDS.mockStop: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        activeMocks.delete(workspaceId)
+        entry.snapshot.mock_status = null
+        return undefined
+      }
+
+      case HOST_IPC_COMMANDS.mockStatusList: {
+        return Array.from(activeMocks.values()).map((s) => cloneDeep(s))
+      }
+
+      case HOST_IPC_COMMANDS.mockLogsQuery: {
+        const query = args.query as RequestLogQuery
+        const entry = requireWorkspace(query.workspace_id)
+        const limit = query.limit ?? 100
+        const offset = query.offset ?? 0
+        const filtered = entry.logs.filter((row) => {
+          if (query.protocol && row.protocol.toLowerCase() !== query.protocol.toLowerCase()) return false
+          if (query.match_source && row.match_source !== query.match_source) return false
+          if (typeof query.status_min === 'number' && row.status_code < query.status_min) return false
+          if (typeof query.status_max === 'number' && row.status_code > query.status_max) return false
+          if (query.search) {
+            const needle = query.search.toLowerCase()
+            const hay = `${row.method} ${row.path} ${row.request_preview} ${row.response_preview}`.toLowerCase()
+            if (!hay.includes(needle)) return false
+          }
+          return true
+        })
+        return cloneDeep(filtered.slice(offset, offset + limit))
+      }
+
+      case HOST_IPC_COMMANDS.mockLogsClear: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const count = entry.logs.length
+        entry.logs = []
+        return count
+      }
+
+      case HOST_IPC_COMMANDS.exampleVersionsList: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const apiKey = String(args.apiKey ?? '')
+        const exampleName = String(args.exampleName ?? '')
+        const limit = typeof args.limit === 'number' ? args.limit : undefined
+        const entry = requireWorkspace(workspaceId)
+        const matches = entry.versions
+          .filter((v) => v.api_key === apiKey && v.example_name === exampleName)
+          .sort((a, b) => b.id - a.id)
+          .map<ExampleVersionSummary>((v) => ({
+            id: v.id,
+            workspace_id: v.workspace_id,
+            api_key: v.api_key,
+            example_name: v.example_name,
+            note: v.note,
+            created_at: v.created_at,
+          }))
+        return typeof limit === 'number' ? matches.slice(0, limit) : matches
+      }
+
+      case HOST_IPC_COMMANDS.exampleVersionSnapshot: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const apiKey = String(args.apiKey ?? '')
+        const stub = args.stub as ExampleStub
+        const note = typeof args.note === 'string' ? args.note : ''
+        const entry = requireWorkspace(workspaceId)
+        const record: ExampleVersionRecord = {
+          id: versionSeq++,
+          workspace_id: workspaceId,
+          api_key: apiKey,
+          example_name: stub.name,
+          stub: cloneDeep(stub),
+          note,
+          created_at: nowUtcIso(),
+        }
+        entry.versions.push(record)
+        const summary: ExampleVersionSummary = {
+          id: record.id,
+          workspace_id: record.workspace_id,
+          api_key: record.api_key,
+          example_name: record.example_name,
+          note: record.note,
+          created_at: record.created_at,
+        }
+        return summary
+      }
+
+      case HOST_IPC_COMMANDS.exampleVersionRollback: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const versionId = Number(args.versionId)
+        const entry = requireWorkspace(workspaceId)
+        const found = entry.versions.find((v) => v.id === versionId)
+        if (!found) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到示例快照 #${versionId}`,
+            `Example version #${versionId} not found`,
+          )
+        }
+        const targetApi = entry.snapshot.project.apis.find(
+          (api) => canonicalApiKey(api) === found.api_key,
+        )
+        if (targetApi) {
+          const idx = targetApi.examples.findIndex((ex) => ex.name === found.example_name)
+          if (idx >= 0) {
+            targetApi.examples[idx] = cloneDeep(found.stub)
+          } else {
+            targetApi.examples.push(cloneDeep(found.stub))
+          }
+        }
+        return cloneDeep(entry.snapshot)
+      }
+
+      case HOST_IPC_COMMANDS.debugExecuteHttp: {
+        const req = args.req as DebugHttpRequest
+        const bodyObj: JsonValue = {
+          preview: true,
+          method: req.method.toUpperCase(),
+          url: req.url,
+          timestamp: nowUtcIso(),
+        }
+        const bodyText = JSON.stringify(bodyObj, null, 2)
+        const status = 200
+        const assertions = (req.assertions ?? []).map((spec) => {
+          const passed =
+            spec.target === 'status' && spec.operator === 'equalTo'
+              ? Number(spec.expected) === status
+              : true
+          return {
+            target: spec.target,
+            operator: spec.operator,
+            expected: spec.expected ?? null,
+            actual: spec.target === 'status' ? status : bodyObj,
+            passed,
+            message_zh: passed ? '断言通过' : '断言失败',
+            message_en: passed ? 'Assertion passed' : 'Assertion failed',
+          }
+        })
+        const result: DebugHttpResult = {
+          status,
+          final_url: req.url,
+          headers: { 'content-type': 'application/json', 'x-simmock-preview': 'browser-demo' },
+          body_text: bodyText,
+          body_json: bodyObj,
+          body_size_bytes: bodyText.length,
+          timings: { dns_ms: 1.2, tcp_ms: 2.1, tls_ms: 0, ttfb_ms: 6.4, download_ms: 1.1, total_ms: 10.8 },
+          assertions,
+          assertions_passed: assertions.every((a) => a.passed),
+        }
+        if (req.workspace_id && activeMocks.has(req.workspace_id)) {
+          const mockStatus = activeMocks.get(req.workspace_id)!
+          mockStatus.request_count += 1
+          const entry = workspaces.get(req.workspace_id)
+          const logRow: RequestLogRecord = {
+            id: `demo-log-${Date.now()}`,
+            workspace_id: req.workspace_id,
+            port: mockStatus.port,
+            protocol: 'http',
+            method: req.method.toUpperCase(),
+            path: req.url,
+            status_code: status,
+            latency_ms: result.timings.total_ms,
+            match_source: 'stub',
+            matched_api_key: null,
+            matched_example_name: 'Browser Preview',
+            request_headers: req.headers ?? {},
+            response_headers: result.headers,
+            request_preview: req.body ?? '',
+            response_preview: bodyText,
+            timestamp_utc: nowUtcIso(),
+          }
+          entry?.logs.unshift(logRow)
+          emitEvent(EVENT_MOCK_TRAFFIC, {
+            workspace_id: req.workspace_id,
+            request_count: mockStatus.request_count,
+            event: {
+              id: logRow.id,
+              port: logRow.port,
+              protocol: 'http',
+              method: logRow.method,
+              path: logRow.path,
+              status_code: logRow.status_code,
+              latency_ms: logRow.latency_ms,
+              match_source: 'stub',
+              matched_api_key: logRow.matched_api_key,
+              matched_example_name: logRow.matched_example_name,
+              request_headers: logRow.request_headers,
+              response_headers: logRow.response_headers,
+              request_preview: logRow.request_preview,
+              response_preview: logRow.response_preview,
+              timestamp_utc: logRow.timestamp_utc,
+            },
+          } satisfies WorkspaceTrafficNotification)
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.debugExecuteGraphQl: {
+        const req = args.req as DebugGraphQlRequest
+        const data: JsonValue = {
+          preview: true,
+          operationName: req.operation_name ?? null,
+        }
+        const rawBody = JSON.stringify({ data }, null, 2)
+        const result: DebugGraphQlResult = {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          data,
+          errors: [],
+          extensions: null,
+          raw_body: rawBody,
+          timings: { dns_ms: 1, tcp_ms: 1.5, tls_ms: 0, ttfb_ms: 5, download_ms: 0.8, total_ms: 8.3 },
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.debugExecuteSse: {
+        const events: SseReceivedEvent[] = [
+          { event: 'message', id: '1', data: '{"step":1,"preview":true}', retry_ms: null },
+          { event: 'done', id: '2', data: '{"step":2,"completed":true}', retry_ms: null },
+        ]
+        for (const ev of events) {
+          notifyChannel(args.onEvent, ev)
+        }
+        const result: SseStreamResult = {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+          events,
+          timed_out: false,
+          truncated_by_max_events: false,
+          total_ms: 14.2,
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.debugExecuteWs: {
+        const req = args.req as DebugWsRequest
+        const received: WsFrameMessage[] = [
+          { frame_type: 'text', payload: '{"event":"connected","preview":true}' },
+          ...(req.outbound_frames ?? []).map((frame) => ({
+            frame_type: frame.frame_type || 'text',
+            payload: `echo:${frame.payload}`,
+          })),
+        ]
+        for (const frame of received) {
+          notifyChannel(args.onEvent, frame)
+        }
+        const result: WsSessionResult = {
+          status_code: 101,
+          negotiated_subprotocol: req.subprotocols?.[0] ?? null,
+          response_headers: { upgrade: 'websocket' },
+          received_frames: received,
+          closed_cleanly: true,
+          timed_out: false,
+          total_ms: 12.6,
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.debugExecuteGrpc: {
+        const req = args.req as DebugGrpcCommandRequest
+        const result: DebugGrpcResult = {
+          http_status: 200,
+          grpc_status: 0,
+          grpc_status_name: 'OK',
+          grpc_message: null,
+          response_headers: { 'content-type': 'application/grpc' },
+          response_trailers: { 'grpc-status': '0' },
+          response_messages: [
+            {
+              message: `Hello from ${req.service}/${req.method_name} (browser preview)`,
+            },
+          ],
+          total_ms: 9.4,
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.protoInspect: {
+        const result: ProtoInspectResult = [
+          {
+            full_name: 'demo.Greeter',
+            name: 'Greeter',
+            methods: [
+              {
+                name: 'SayHello',
+                full_name: '/demo.Greeter/SayHello',
+                input_type: 'demo.HelloRequest',
+                output_type: 'demo.HelloReply',
+                call_type: 'unary',
+              },
+              {
+                name: 'StreamGreetings',
+                full_name: '/demo.Greeter/StreamGreetings',
+                input_type: 'demo.HelloRequest',
+                output_type: 'demo.HelloReply',
+                call_type: 'server_streaming',
+              },
+            ],
+          },
+        ]
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.templatePreview: {
+        const req = args.req as TemplatePreviewRequest
+        return previewTemplateInMemory(req.template_source, req.context ?? {})
+      }
+
+      case HOST_IPC_COMMANDS.matcherTemplatize: {
+        const req = args.req as TemplatizeRequest
+        return templatizeValueInMemory(req.input)
+      }
+
+      case HOST_IPC_COMMANDS.matcherSchemaDiff: {
+        const req = args.req as SchemaDiffRequest
+        const diffs = computeSchemaDiffInMemory(
+          req.expected,
+          req.actual,
+          Boolean(req.options?.report_extra_fields),
+        )
+        const report: SchemaDiffResult = {
+          clean: diffs.length === 0,
+          diff_count: diffs.length,
+          diffs,
+        }
+        return report
+      }
+
+      case HOST_IPC_COMMANDS.bankTestDatasource: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const datasourceKey = String(args.datasourceKey ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const ds = entry.snapshot.project.bank.datasources.find((d) => d.key === datasourceKey)
+        if (!ds) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到数据源 \`${datasourceKey}\``,
+            `Datasource \`${datasourceKey}\` not found`,
+          )
+        }
+        const health: DataSourceHealthReport = {
+          datasource_key: ds.key,
+          db_type: ds.db_type,
+          ok: true,
+          latency_ms: 4.5,
+        }
+        return health
+      }
+
+      case HOST_IPC_COMMANDS.bankExecuteOperation: {
+        const req = args.req as BankOperationExecuteRequest
+        const entry = requireWorkspace(req.workspace_id)
+        const op = entry.snapshot.project.bank.operations.find((o) => o.key === req.operation_key)
+        if (!op) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到数据银行操作 \`${req.operation_key}\``,
+            `Data Bank operation \`${req.operation_key}\` not found`,
+          )
+        }
+        const result: BankOperationResult = {
+          operation_key: op.key,
+          datasource_key: op.datasource_key,
+          op_type: op.op_type,
+          sql:
+            op.op_type === 'db_query'
+              ? {
+                  dialect: 'sqlite',
+                  columns: ['order_count'],
+                  rows: [{ order_count: 42 }],
+                  row_count: 1,
+                  truncated: false,
+                  affected_rows: 0,
+                  last_insert_id: null,
+                  duration_ms: 3.2,
+                }
+              : null,
+          redis:
+            op.op_type === 'redis_cmd'
+              ? { command: op.redis_command ?? 'PING', value: 'PONG', duration_ms: 1.4 }
+              : null,
+          result_json: op.op_type === 'db_query' ? { rows: [{ order_count: 42 }] } : 'PONG',
+          captured_vars: {},
+          duration_ms: 3.5,
+        }
+        return result
+      }
+
+      case HOST_IPC_COMMANDS.scenarioExecute: {
+        const req = args.req as ScenarioExecuteRequest
+        const entry = requireWorkspace(req.workspace_id)
+        const scenario = entry.snapshot.project.scenarios.find((s) => s.id === req.scenario_id)
+        if (!scenario) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到场景 \`${req.scenario_id}\``,
+            `Scenario \`${req.scenario_id}\` not found`,
+          )
+        }
+        const bundle: ScenarioExecutionBundle = {
+          report: {
+            scenario_id: scenario.id,
+            scenario_name: scenario.name,
+            env_slug: req.env_slug ?? entry.snapshot.record.active_env_slug ?? 'local-mock',
+            passed: true,
+            duration_ms: 15.6,
+            setup_results: [],
+            main_results: scenario.main_steps.map((step) => ({
+              step_id: step.id,
+              phase: 'main',
+              kind: step.kind,
+              target: step.api_key ?? step.operation_key ?? step.var_name ?? 'delay',
+              passed: true,
+              duration_ms: 10.2,
+              status_code: step.kind === 'api_call' ? 200 : null,
+              grpc_status: null,
+              bytes_sent: 64,
+              bytes_received: 256,
+              assertions: [],
+              extracted_vars: {},
+              error: null,
+            })),
+            teardown_results: [],
+            final_vars: { ...(req.override_vars ?? {}) },
+            failed_assertions: 0,
+            error: null,
+            main_bank_ops: [],
+          },
+          main_bank_op_warnings: [],
+        }
+        return bundle
+      }
+
+      case HOST_IPC_COMMANDS.loadStart: {
+        const req = args.req as LoadStartRequest
+        const entry = requireWorkspace(req.workspace_id)
+        const plan = entry.snapshot.project.load_plans.find((p) => p.id === req.plan_id)
+        if (!plan) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到压测方案 \`${req.plan_id}\``,
+            `Load plan \`${req.plan_id}\` not found`,
+          )
+        }
+        const runId = `demo-run-${runSeq++}`
+        const sliceId = `slice-${runId}`
+        const startedAt = nowUtcIso()
+        const receipt: LoadStartReceipt = {
+          run_id: runId,
+          slice_id: sliceId,
+          workspace_id: req.workspace_id,
+          plan_id: plan.id,
+          scenario_id: plan.scenario_id,
+          main_bank_ops_warning: [],
+          started_at_utc: startedAt,
+        }
+        const report: LoadReportEnvelope = {
+          format: LOAD_REPORT_FORMAT,
+          report_id: `report-${runId}`,
+          project_code: entry.snapshot.project.project.code,
+          plan_id: plan.id,
+          scenario_id: plan.scenario_id,
+          source: 'desktop',
+          started_at: startedAt,
+          ended_at: nowUtcIso(),
+          summary: {
+            total_requests: 100,
+            success_requests: 100,
+            failed_requests: 0,
+            avg_rps: 100,
+            peak_rps: 120,
+            latency_ms: { min: 2, avg: 8, p50: 7, p90: 12, p95: 15, p99: 21, p999: 28, max: 32 },
+            error_breakdown: {},
+          },
+          sla_passed: true,
+          sla_results: [],
+          timeseries_1s: [{ second: 1, rps: 100, active_vus: plan.profile.max_vus, errors: 0, p99_ms: 21 }],
+          hdr_histogram_b64: null,
+        }
+        entry.reports.unshift(report)
+        notifyChannel<LoadStreamEvent>(args.onEvent, {
+          type: 'started',
+          run_id: runId,
+          slice_id: sliceId,
+          main_bank_ops_warning: [],
+          started_at_utc: startedAt,
+        })
+        notifyChannel<LoadStreamEvent>(args.onEvent, {
+          type: 'tick',
+          run_id: runId,
+          tick: {
+            slice_id: sliceId,
+            elapsed_ms: 1000,
+            active_vus: plan.profile.max_vus,
+            requests_total: 100,
+            requests_failed: 0,
+            rps: 100,
+            p50_ms: 7,
+            p90_ms: 12,
+            p95_ms: 15,
+            p99_ms: 21,
+            bytes_sent: 6400,
+            bytes_received: 25600,
+          },
+        })
+        notifyChannel<LoadStreamEvent>(args.onEvent, {
+          type: 'completed',
+          run_id: runId,
+          report,
+          main_bank_ops_warning: [],
+        })
+        return receipt
+      }
+
+      case HOST_IPC_COMMANDS.loadStop: {
+        const runId = String(args.runId ?? '')
+        return activeRuns.delete(runId)
+      }
+
+      case HOST_IPC_COMMANDS.loadActiveRuns: {
+        return Array.from(activeRuns.values()).map((r) => cloneDeep(r))
+      }
+
+      case HOST_IPC_COMMANDS.loadReportsList: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const planId = typeof args.planId === 'string' ? args.planId : null
+        const limit = typeof args.limit === 'number' ? args.limit : 50
+        const entry = requireWorkspace(workspaceId)
+        const rows: LoadReportSummaryRow[] = entry.reports
+          .filter((r) => !planId || r.plan_id === planId)
+          .slice(0, limit)
+          .map((r) => ({
+            report_id: r.report_id,
+            workspace_id: workspaceId,
+            project_code: r.project_code,
+            plan_id: r.plan_id,
+            scenario_id: r.scenario_id,
+            source: r.source,
+            sla_passed: r.sla_passed,
+            avg_rps: r.summary.avg_rps,
+            peak_rps: r.summary.peak_rps,
+            p99_ms: r.summary.latency_ms.p99,
+            error_rate:
+              r.summary.total_requests > 0
+                ? r.summary.failed_requests / r.summary.total_requests
+                : 0,
+            started_at: r.started_at,
+            ended_at: r.ended_at,
+          }))
+        return rows
+      }
+
+      case HOST_IPC_COMMANDS.loadReportGet: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const reportId = String(args.reportId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const found = entry.reports.find((r) => r.report_id === reportId)
+        if (!found) {
+          throw hostError('desktop.not_found', `未找到压测报告 \`${reportId}\``, `Load report \`${reportId}\` not found`)
+        }
+        return cloneDeep(found)
+      }
+
+      case HOST_IPC_COMMANDS.loadReportDelete: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const reportId = String(args.reportId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const idx = entry.reports.findIndex((r) => r.report_id === reportId)
+        if (idx < 0) return false
+        entry.reports.splice(idx, 1)
+        return true
+      }
+
+      case HOST_IPC_COMMANDS.loadReportsCompare: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const baselineId = String(args.baselineReportId ?? '')
+        const candidateId = String(args.candidateReportId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        const base = entry.reports.find((r) => r.report_id === baselineId)
+        const cand = entry.reports.find((r) => r.report_id === candidateId)
+        if (!base || !cand) {
+          throw hostError('desktop.not_found', '对比的压测报告不存在', 'Load report for comparison not found')
+        }
+        const baseErr =
+          base.summary.total_requests > 0
+            ? base.summary.failed_requests / base.summary.total_requests
+            : 0
+        const candErr =
+          cand.summary.total_requests > 0
+            ? cand.summary.failed_requests / cand.summary.total_requests
+            : 0
+        const comparison: LoadReportComparison = {
+          baseline_report_id: base.report_id,
+          candidate_report_id: cand.report_id,
+          baseline_sla_passed: base.sla_passed,
+          candidate_sla_passed: cand.sla_passed,
+          avg_rps: createMetricDelta(base.summary.avg_rps, cand.summary.avg_rps),
+          peak_rps: createMetricDelta(base.summary.peak_rps, cand.summary.peak_rps),
+          latency_avg_ms: createMetricDelta(base.summary.latency_ms.avg, cand.summary.latency_ms.avg),
+          p50_ms: createMetricDelta(base.summary.latency_ms.p50, cand.summary.latency_ms.p50),
+          p90_ms: createMetricDelta(base.summary.latency_ms.p90, cand.summary.latency_ms.p90),
+          p95_ms: createMetricDelta(base.summary.latency_ms.p95, cand.summary.latency_ms.p95),
+          p99_ms: createMetricDelta(base.summary.latency_ms.p99, cand.summary.latency_ms.p99),
+          p999_ms: createMetricDelta(base.summary.latency_ms.p999, cand.summary.latency_ms.p999),
+          error_rate: createMetricDelta(baseErr, candErr),
+        }
+        return comparison
+      }
+
+      case HOST_IPC_COMMANDS.syncComputePlan: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const includeLocalEnvs = Boolean(args.includeLocalEnvs)
+        const entry = requireWorkspace(workspaceId)
+        const skippedLocalEnvs = includeLocalEnvs
+          ? []
+          : entry.snapshot.project.environments
+              .filter((e) => e.scope === 'local')
+              .map((e) => e.slug)
+        const items: SyncItemDiff[] = []
+        const plan: SyncPlan = {
+          items,
+          unchanged_count: entry.snapshot.project.apis.length,
+          push_count: 0,
+          pull_count: 0,
+          converged_count: 0,
+          conflict_count: 0,
+          skipped_local_envs: skippedLocalEnvs,
+        }
+        return plan
+      }
+
+      case HOST_IPC_COMMANDS.syncPull: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const entry = requireWorkspace(workspaceId)
+        return cloneDeep(entry.snapshot.project)
+      }
+
+      case HOST_IPC_COMMANDS.syncPush: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const includeLocalEnvs = Boolean(args.includeLocalEnvs)
+        const entry = requireWorkspace(workspaceId)
+        const skippedLocalEnvs = includeLocalEnvs
+          ? []
+          : entry.snapshot.project.environments
+              .filter((e) => e.scope === 'local')
+              .map((e) => e.slug)
+        const outcome: SyncPushOutcome = {
+          plan: {
+            items: [],
+            unchanged_count: entry.snapshot.project.apis.length,
+            push_count: 0,
+            pull_count: 0,
+            converged_count: 0,
+            conflict_count: 0,
+            skipped_local_envs: skippedLocalEnvs,
+          },
+          pushed: true,
+          updated_base_hashes: {},
+          server_response: { ok: true, preview: true },
+        }
+        return outcome
+      }
+
+      case HOST_IPC_COMMANDS.secretSet:
+      case 'set_secret': {
+        const scope = String(args.scope ?? '').trim()
+        const key = String(args.key ?? '').trim()
+        const value = String(args.value ?? '')
+        if (!scope || !key) {
+          throw hostError('desktop.invalid_input', '凭据作用域与键名不能为空', 'Secret scope and key must not be empty')
+        }
+        let bucket = secretsVault.get(scope)
+        if (!bucket) {
+          bucket = new Map<string, string>()
+          secretsVault.set(scope, bucket)
+        }
+        bucket.set(key, value)
+        return false
+      }
+
+      case HOST_IPC_COMMANDS.secretDelete:
+      case 'delete_secret': {
+        const scope = String(args.scope ?? '').trim()
+        const key = String(args.key ?? '').trim()
+        secretsVault.get(scope)?.delete(key)
+        return undefined
+      }
+
+      case HOST_IPC_COMMANDS.secretListKeys:
+      case 'list_secret_keys': {
+        const scope = String(args.scope ?? '').trim()
+        const bucket = secretsVault.get(scope)
+        return bucket ? Array.from(bucket.keys()).sort() : []
+      }
+
+      case HOST_IPC_COMMANDS.secretHas:
+      case 'has_secret': {
+        const scope = String(args.scope ?? '').trim()
+        const key = String(args.key ?? '').trim()
+        return Boolean(secretsVault.get(scope)?.has(key))
+      }
+
+      case HOST_IPC_COMMANDS.getPlatformInfo: {
+        const info: PlatformInfo = {
+          os: detectPlatformOs(),
+          keyring_fallback_active: true,
+        }
+        return info
+      }
+
+      case HOST_IPC_COMMANDS.setWindowThemeBg:
+      case HOST_IPC_COMMANDS.openLogsDir:
+      case HOST_IPC_COMMANDS.updateTrayServices:
+      case HOST_IPC_COMMANDS.setCloseBehavior:
+        return undefined
+
+      case HOST_IPC_COMMANDS.pickFolder:
+      case HOST_IPC_COMMANDS.pickFile:
+      case HOST_IPC_COMMANDS.saveFile:
+        return null
+
+      default:
+        throw hostError(
+          'desktop.not_found',
+          `未知的宿主命令：\`${cmd}\``,
+          `Unknown host command: \`${cmd}\``,
+        )
+    }
+  }
+
+  return {
+    async invoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+      const result = await dispatch(cmd, args)
+      return result as T
+    },
+    createChannel<T>(onmessage: (event: T) => void): HostChannelHandle<T> {
+      return { onmessage }
+    },
+    async listen<T>(eventName: string, handler: (payload: T) => void): Promise<UnlistenFn> {
+      let set = listeners.get(eventName)
+      if (!set) {
+        set = new Set()
+        listeners.set(eventName, set)
+      }
+      const wrapped = (payload: unknown): void => {
+        handler(payload as T)
+      }
+      set.add(wrapped)
+      return () => {
+        set?.delete(wrapped)
+      }
+    },
+  }
+}
+
+// =============================================================================
+// Strongly-Typed Native HostClient
+// =============================================================================
+
+export class HostClient {
+  private readonly customTransport: HostTransport | null
+  private cachedDemoTransport: HostTransport | null = null
+  private cachedTauriTransport: HostTransport | null = null
+
+  constructor(transport?: HostTransport) {
+    this.customTransport = transport ?? null
+  }
+
+  private resolveTransport(): HostTransport {
+    if (this.customTransport) {
+      return this.customTransport
+    }
+    if (isTauriRuntime()) {
+      if (!this.cachedTauriTransport) {
+        this.cachedTauriTransport = createTauriTransport()
+      }
+      return this.cachedTauriTransport
+    }
+    if (!this.cachedDemoTransport) {
+      this.cachedDemoTransport = createBrowserDemoTransport()
+    }
+    return this.cachedDemoTransport
+  }
+
+  private async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+    return this.resolveTransport().invoke<T>(cmd, args)
+  }
+
+  private async createChannel<T>(onmessage?: (event: T) => void): Promise<unknown> {
+    const handler = onmessage ?? (() => {})
+    const transport = this.resolveTransport()
+    if (transport.createChannel) {
+      return transport.createChannel<T>(handler)
+    }
+    const fallback: HostChannelHandle<T> = { onmessage: handler }
+    return fallback
+  }
+
+  // ---------------------------------------------------------------------------
+  // Workspace Management (11 commands)
+  // ---------------------------------------------------------------------------
+
+  workspaceList(): Promise<WorkspaceSummary[]> {
+    return this.invoke<WorkspaceSummary[]>(HOST_IPC_COMMANDS.workspaceList)
+  }
+
+  workspaceOpen(rootPath: string): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceOpen, { rootPath })
+  }
+
+  workspaceCreate(
+    rootPath: string,
+    projectCode: string,
+    name: string,
+    defaultPort?: number | null,
+  ): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceCreate, {
+      rootPath,
+      projectCode,
+      name,
+      defaultPort: defaultPort ?? null,
+    })
+  }
+
+  workspaceSave(workspaceId: string, project: SimMockProjectEnvelope): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceSave, {
+      workspaceId,
+      project,
+    })
+  }
+
+  workspaceClose(workspaceId: string): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.workspaceClose, { workspaceId })
+  }
+
+  workspaceGetSnapshot(workspaceId: string): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceGetSnapshot, { workspaceId })
+  }
+
+  workspaceSetActiveEnv(workspaceId: string, envSlug: string | null): Promise<WorkspaceRecord> {
+    return this.invoke<WorkspaceRecord>(HOST_IPC_COMMANDS.workspaceSetActiveEnv, {
+      workspaceId,
+      envSlug,
+    })
+  }
+
+  workspaceSetPortOverride(
+    workspaceId: string,
+    portOverride: number | null,
+  ): Promise<WorkspaceRecord> {
+    return this.invoke<WorkspaceRecord>(HOST_IPC_COMMANDS.workspaceSetPortOverride, {
+      workspaceId,
+      portOverride,
+    })
+  }
+
+  workspaceSearch(
+    workspaceId: string,
+    query: string,
+    protocol?: string | null,
+    limit?: number | null,
+  ): Promise<SearchIndexEntry[]> {
+    return this.invoke<SearchIndexEntry[]>(HOST_IPC_COMMANDS.workspaceSearch, {
+      workspaceId,
+      query,
+      protocol: protocol ?? null,
+      limit: limit ?? null,
+    })
+  }
+
+  workspaceExportBundle(
+    workspaceId: string,
+    format: ExportFormatInput,
+    apiKey?: string | null,
+  ): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.workspaceExportBundle, {
+      workspaceId,
+      format,
+      apiKey: apiKey ?? null,
+    })
+  }
+
+  workspaceImportContent(
+    workspaceId: string,
+    content: string,
+    format?: ImportFormat | null,
+    options?: ImportOptions | null,
+  ): Promise<ImportReport> {
+    return this.invoke<ImportReport>(HOST_IPC_COMMANDS.workspaceImportContent, {
+      workspaceId,
+      format: format ?? null,
+      content,
+      options: options ?? null,
+    })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mock Server & Example Snapshots (8 commands)
+  // ---------------------------------------------------------------------------
+
+  mockStart(workspaceId: string, portOverride?: number | null): Promise<MockServerStatus> {
+    return this.invoke<MockServerStatus>(HOST_IPC_COMMANDS.mockStart, {
+      workspaceId,
+      portOverride: portOverride ?? null,
+    })
+  }
+
+  mockStop(workspaceId: string): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.mockStop, { workspaceId })
+  }
+
+  mockStatusList(): Promise<MockServerStatus[]> {
+    return this.invoke<MockServerStatus[]>(HOST_IPC_COMMANDS.mockStatusList)
+  }
+
+  mockLogsQuery(query: RequestLogQuery): Promise<RequestLogRecord[]> {
+    return this.invoke<RequestLogRecord[]>(HOST_IPC_COMMANDS.mockLogsQuery, { query })
+  }
+
+  mockLogsClear(workspaceId: string): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.mockLogsClear, { workspaceId })
+  }
+
+  exampleVersionsList(
+    workspaceId: string,
+    apiKey: string,
+    exampleName: string,
+    limit?: number | null,
+  ): Promise<ExampleVersionSummary[]> {
+    return this.invoke<ExampleVersionSummary[]>(HOST_IPC_COMMANDS.exampleVersionsList, {
+      workspaceId,
+      apiKey,
+      exampleName,
+      limit: limit ?? null,
+    })
+  }
+
+  exampleVersionSnapshot(
+    workspaceId: string,
+    apiKey: string,
+    stub: ExampleStub,
+    note?: string | null,
+  ): Promise<ExampleVersionSummary> {
+    return this.invoke<ExampleVersionSummary>(HOST_IPC_COMMANDS.exampleVersionSnapshot, {
+      workspaceId,
+      apiKey,
+      stub,
+      note: note ?? null,
+    })
+  }
+
+  exampleVersionRollback(workspaceId: string, versionId: number): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.exampleVersionRollback, {
+      workspaceId,
+      versionId,
+    })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Multi-Protocol Debug & Helpers (9 commands)
+  // ---------------------------------------------------------------------------
+
+  debugExecuteHttp(req: DebugHttpRequest): Promise<DebugHttpResult> {
+    return this.invoke<DebugHttpResult>(HOST_IPC_COMMANDS.debugExecuteHttp, { req })
+  }
+
+  debugExecuteGraphQl(req: DebugGraphQlRequest): Promise<DebugGraphQlResult> {
+    return this.invoke<DebugGraphQlResult>(HOST_IPC_COMMANDS.debugExecuteGraphQl, { req })
+  }
+
+  async debugExecuteSse(
+    req: DebugSseRequest,
+    onEvent?: (event: SseReceivedEvent) => void,
+  ): Promise<SseStreamResult> {
+    const channel = await this.createChannel<SseReceivedEvent>(onEvent)
+    return this.invoke<SseStreamResult>(HOST_IPC_COMMANDS.debugExecuteSse, {
+      req,
+      onEvent: channel,
+    })
+  }
+
+  async debugExecuteWs(
+    req: DebugWsRequest,
+    onEvent?: (frame: WsFrameMessage) => void,
+  ): Promise<WsSessionResult> {
+    const channel = await this.createChannel<WsFrameMessage>(onEvent)
+    return this.invoke<WsSessionResult>(HOST_IPC_COMMANDS.debugExecuteWs, {
+      req,
+      onEvent: channel,
+    })
+  }
+
+  debugExecuteGrpc(
+    req: DebugGrpcCommandRequest,
+    workspaceId?: string | null,
+  ): Promise<DebugGrpcResult> {
+    return this.invoke<DebugGrpcResult>(HOST_IPC_COMMANDS.debugExecuteGrpc, {
+      workspaceId: workspaceId ?? req.workspace_id ?? null,
+      req,
+    })
+  }
+
+  protoInspect(
+    workspaceId?: string | null,
+    inlineProtoSources?: Record<string, string> | null,
+  ): Promise<ProtoInspectResult> {
+    return this.invoke<ProtoInspectResult>(HOST_IPC_COMMANDS.protoInspect, {
+      workspaceId: workspaceId ?? null,
+      inlineProtoSources: inlineProtoSources ?? null,
+    })
+  }
+
+  templatePreview(req: TemplatePreviewRequest): Promise<TemplatePreviewResult> {
+    return this.invoke<TemplatePreviewResult>(HOST_IPC_COMMANDS.templatePreview, { req })
+  }
+
+  matcherTemplatize(req: TemplatizeRequest): Promise<TemplatizeResult> {
+    return this.invoke<TemplatizeResult>(HOST_IPC_COMMANDS.matcherTemplatize, { req })
+  }
+
+  matcherSchemaDiff(req: SchemaDiffRequest): Promise<SchemaDiffResult> {
+    return this.invoke<SchemaDiffResult>(HOST_IPC_COMMANDS.matcherSchemaDiff, { req })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Data Bank & Scenario (3 commands)
+  // ---------------------------------------------------------------------------
+
+  bankTestDatasource(workspaceId: string, datasourceKey: string): Promise<DataSourceHealthReport> {
+    return this.invoke<DataSourceHealthReport>(HOST_IPC_COMMANDS.bankTestDatasource, {
+      workspaceId,
+      datasourceKey,
+    })
+  }
+
+  bankExecuteOperation(req: BankOperationExecuteRequest): Promise<BankOperationResult> {
+    return this.invoke<BankOperationResult>(HOST_IPC_COMMANDS.bankExecuteOperation, { req })
+  }
+
+  scenarioExecute(req: ScenarioExecuteRequest): Promise<ScenarioExecutionBundle> {
+    return this.invoke<ScenarioExecutionBundle>(HOST_IPC_COMMANDS.scenarioExecute, { req })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Isolated Load Testing & Reports (7 commands)
+  // ---------------------------------------------------------------------------
+
+  async loadStart(
+    req: LoadStartRequest,
+    onEvent?: (event: LoadStreamEvent) => void,
+  ): Promise<LoadStartReceipt> {
+    const channel = await this.createChannel<LoadStreamEvent>(onEvent)
+    return this.invoke<LoadStartReceipt>(HOST_IPC_COMMANDS.loadStart, {
+      req,
+      onEvent: channel,
+    })
+  }
+
+  loadStop(runId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.loadStop, { runId })
+  }
+
+  loadActiveRuns(): Promise<ActiveLoadRunSummary[]> {
+    return this.invoke<ActiveLoadRunSummary[]>(HOST_IPC_COMMANDS.loadActiveRuns)
+  }
+
+  loadReportsList(
+    workspaceId: string,
+    planId?: string | null,
+    limit?: number | null,
+  ): Promise<LoadReportSummaryRow[]> {
+    return this.invoke<LoadReportSummaryRow[]>(HOST_IPC_COMMANDS.loadReportsList, {
+      workspaceId,
+      planId: planId ?? null,
+      limit: limit ?? null,
+    })
+  }
+
+  loadReportGet(workspaceId: string, reportId: string): Promise<LoadReportEnvelope> {
+    return this.invoke<LoadReportEnvelope>(HOST_IPC_COMMANDS.loadReportGet, {
+      workspaceId,
+      reportId,
+    })
+  }
+
+  loadReportDelete(workspaceId: string, reportId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.loadReportDelete, {
+      workspaceId,
+      reportId,
+    })
+  }
+
+  loadReportsCompare(
+    workspaceId: string,
+    baselineReportId: string,
+    candidateReportId: string,
+  ): Promise<LoadReportComparison> {
+    return this.invoke<LoadReportComparison>(HOST_IPC_COMMANDS.loadReportsCompare, {
+      workspaceId,
+      baselineReportId,
+      candidateReportId,
+    })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dual-Track Three-Way Sync (3 commands)
+  // ---------------------------------------------------------------------------
+
+  syncComputePlan(
+    workspaceId: string,
+    remoteProject: SimMockProjectEnvelope,
+    includeLocalEnvs: boolean,
+  ): Promise<SyncPlan> {
+    return this.invoke<SyncPlan>(HOST_IPC_COMMANDS.syncComputePlan, {
+      workspaceId,
+      remoteProject,
+      includeLocalEnvs,
+    })
+  }
+
+  syncPull(
+    workspaceId: string,
+    serverUrl: string,
+    projectId: string,
+    tokenSecretRef: string,
+  ): Promise<SimMockProjectEnvelope> {
+    return this.invoke<SimMockProjectEnvelope>(HOST_IPC_COMMANDS.syncPull, {
+      workspaceId,
+      serverUrl,
+      projectId,
+      tokenSecretRef,
+    })
+  }
+
+  syncPush(
+    workspaceId: string,
+    serverUrl: string,
+    projectId: string,
+    tokenSecretRef: string,
+    includeLocalEnvs: boolean,
+  ): Promise<SyncPushOutcome> {
+    return this.invoke<SyncPushOutcome>(HOST_IPC_COMMANDS.syncPush, {
+      workspaceId,
+      serverUrl,
+      projectId,
+      tokenSecretRef,
+      includeLocalEnvs,
+    })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Credentials (4 canonical commands)
+  // ---------------------------------------------------------------------------
+
+  secretSet(scope: string, key: string, value: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.secretSet, { scope, key, value })
+  }
+
+  secretDelete(scope: string, key: string): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.secretDelete, { scope, key })
+  }
+
+  secretListKeys(scope: string): Promise<string[]> {
+    return this.invoke<string[]>(HOST_IPC_COMMANDS.secretListKeys, { scope })
+  }
+
+  secretHas(scope: string, key: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.secretHas, { scope, key })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Platform, Window, Dialog & Tray (8 commands)
+  // ---------------------------------------------------------------------------
+
+  getPlatformInfo(): Promise<PlatformInfo> {
+    return this.invoke<PlatformInfo>(HOST_IPC_COMMANDS.getPlatformInfo)
+  }
+
+  setWindowThemeBg(theme: 'light' | 'dark'): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.setWindowThemeBg, { theme })
+  }
+
+  openLogsDir(): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.openLogsDir)
+  }
+
+  pickFolder(): Promise<string | null> {
+    return this.invoke<string | null>(HOST_IPC_COMMANDS.pickFolder)
+  }
+
+  pickFile(filters?: FileFilterArg[] | null): Promise<string | null> {
+    return this.invoke<string | null>(HOST_IPC_COMMANDS.pickFile, {
+      filters: filters ?? null,
+    })
+  }
+
+  saveFile(defaultName?: string | null): Promise<string | null> {
+    return this.invoke<string | null>(HOST_IPC_COMMANDS.saveFile, {
+      defaultName: defaultName ?? null,
+    })
+  }
+
+  updateTrayServices(services: TrayServiceSummary[]): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.updateTrayServices, { services })
+  }
+
+  setCloseBehavior(minimizeToTray: boolean): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.setCloseBehavior, { minimizeToTray })
+  }
+
+  // ---------------------------------------------------------------------------
+  // Host Event Subscriptions
+  // ---------------------------------------------------------------------------
+
+  async onMockTraffic(
+    handler: (notification: WorkspaceTrafficNotification) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<WorkspaceTrafficNotification>(EVENT_MOCK_TRAFFIC, handler)
+  }
+
+  async onWorkspaceChanged(
+    handler: (notification: WorkspaceReloadNotification) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<WorkspaceReloadNotification>(EVENT_WORKSPACE_CHANGED, handler)
+  }
+}
+
+export const hostClient = new HostClient()
