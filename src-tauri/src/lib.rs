@@ -4,6 +4,7 @@ pub mod commands;
 pub mod error;
 pub mod host_runtime;
 pub mod keyring;
+pub mod load_worker;
 pub mod runtime_db;
 pub mod tray;
 pub mod watcher;
