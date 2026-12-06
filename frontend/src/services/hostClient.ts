@@ -797,6 +797,7 @@ export function createBrowserDemoTransport(): HostTransport {
   let versionSeq = 1
   let wsSeq = 1
   let runSeq = 1
+  let logSeq = 1
 
   const demoProject = buildDemoProject()
   const demoUpdatedAt = nowUtcIso()
@@ -1381,7 +1382,7 @@ export function createBrowserDemoTransport(): HostTransport {
           mockStatus.request_count += 1
           const entry = workspaces.get(req.workspace_id)
           const logRow: RequestLogRecord = {
-            id: `demo-log-${Date.now()}`,
+            id: `demo-log-${Date.now()}-${logSeq++}`,
             workspace_id: req.workspace_id,
             port: mockStatus.port,
             protocol: 'http',

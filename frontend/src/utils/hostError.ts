@@ -34,6 +34,17 @@ export function isBilingualError(value: unknown): value is BilingualError {
   )
 }
 
+function normalizeBilingualError(err: BilingualError): DesktopHostError {
+  const code = err.code.trim() || 'desktop.unknown_error'
+  const zh = err.zh.trim()
+  const en = err.en.trim()
+  return {
+    code,
+    message_zh: zh || en || '发生未知错误',
+    message_en: en || zh || 'Unknown error',
+  }
+}
+
 function tryParseJsonError(raw: string): DesktopHostError | null {
   const trimmed = raw.trim()
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
@@ -45,11 +56,7 @@ function tryParseJsonError(raw: string): DesktopHostError | null {
       return normalizeDesktopHostError(parsed)
     }
     if (isBilingualError(parsed)) {
-      return {
-        code: parsed.code,
-        message_zh: parsed.zh,
-        message_en: parsed.en,
-      }
+      return normalizeBilingualError(parsed)
     }
   } catch {
     // Plain text error message; fall through.
@@ -58,10 +65,12 @@ function tryParseJsonError(raw: string): DesktopHostError | null {
 }
 
 function normalizeDesktopHostError(err: DesktopHostError): DesktopHostError {
+  const zh = err.message_zh.trim()
+  const en = err.message_en.trim()
   const normalized: DesktopHostError = {
-    code: err.code || 'desktop.unknown_error',
-    message_zh: err.message_zh || err.message_en || '发生未知错误',
-    message_en: err.message_en || err.message_zh || 'Unknown error',
+    code: err.code.trim() || 'desktop.unknown_error',
+    message_zh: zh || en || '发生未知错误',
+    message_en: en || zh || 'Unknown error',
   }
   if (typeof err.details === 'string' && err.details.trim().length > 0) {
     normalized.details = err.details
@@ -75,11 +84,7 @@ export function parseHostError(err: unknown): DesktopHostError {
   }
 
   if (isBilingualError(err)) {
-    return {
-      code: err.code || 'desktop.unknown_error',
-      message_zh: err.zh || err.en || '发生未知错误',
-      message_en: err.en || err.zh || 'Unknown error',
-    }
+    return normalizeBilingualError(err)
   }
 
   if (err instanceof Error) {
@@ -91,11 +96,7 @@ export function parseHostError(err: unknown): DesktopHostError {
       return normalizeDesktopHostError(nestedCause)
     }
     if (isBilingualError(nestedCause)) {
-      return {
-        code: nestedCause.code,
-        message_zh: nestedCause.zh,
-        message_en: nestedCause.en,
-      }
+      return normalizeBilingualError(nestedCause)
     }
 
     const msg = err.message.trim()
@@ -122,11 +123,7 @@ export function parseHostError(err: unknown): DesktopHostError {
       return normalizeDesktopHostError(err.error)
     }
     if (isBilingualError(err.error)) {
-      return {
-        code: err.error.code,
-        message_zh: err.error.zh,
-        message_en: err.error.en,
-      }
+      return normalizeBilingualError(err.error)
     }
     if (typeof err.message === 'string' && err.message.trim().length > 0) {
       const fromJson = tryParseJsonError(err.message)

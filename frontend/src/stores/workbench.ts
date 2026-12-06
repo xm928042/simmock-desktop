@@ -1,0 +1,279 @@
+import { ref } from 'vue'
+import { defineStore } from 'pinia'
+import { hostClient, type HostClient } from '../services/hostClient.ts'
+import type { WorkspaceTrafficNotification } from '../types/host.ts'
+
+export type ActivityModule = 'collections' | 'scenarios' | 'load' | 'bank' | 'sync'
+export type SplitDirection = 'horizontal' | 'vertical'
+export type WorkbenchTheme = 'dark' | 'light'
+export type WorkbenchLocale = 'zh-CN' | 'en-US'
+
+export const MAX_LIVE_TRAFFIC = 500
+export const SIDEBAR_MIN_WIDTH = 210
+export const SIDEBAR_MAX_WIDTH = 440
+export const SIDEBAR_DEFAULT_WIDTH = 276
+export const SPLIT_MIN_RATIO = 0.25
+export const SPLIT_MAX_RATIO = 0.75
+export const SPLIT_DEFAULT_RATIO = 0.5
+export const TRAFFIC_DRAWER_MIN_HEIGHT = 140
+export const TRAFFIC_DRAWER_MAX_HEIGHT = 460
+export const TRAFFIC_DRAWER_DEFAULT_HEIGHT = 240
+export const WORKBENCH_PREFS_STORAGE_KEY = 'simmock.workbench.prefs'
+
+interface PersistedWorkbenchPrefs {
+  sidebarCollapsed: boolean
+  sidebarWidth: number
+  splitDirection: SplitDirection
+  splitRatio: number
+  trafficDrawerHeight: number
+  theme: WorkbenchTheme
+  locale: WorkbenchLocale
+}
+
+export function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, Math.round(width)))
+}
+
+export function clampSplitRatio(ratio: number): number {
+  if (!Number.isFinite(ratio)) return SPLIT_DEFAULT_RATIO
+  return Math.max(SPLIT_MIN_RATIO, Math.min(SPLIT_MAX_RATIO, Math.round(ratio * 1000) / 1000))
+}
+
+export function clampTrafficDrawerHeight(height: number): number {
+  if (!Number.isFinite(height)) return TRAFFIC_DRAWER_DEFAULT_HEIGHT
+  return Math.max(
+    TRAFFIC_DRAWER_MIN_HEIGHT,
+    Math.min(TRAFFIC_DRAWER_MAX_HEIGHT, Math.round(height)),
+  )
+}
+
+function readPersistedPrefs(): Partial<PersistedWorkbenchPrefs> {
+  if (typeof localStorage === 'undefined') return {}
+  try {
+    const raw = localStorage.getItem(WORKBENCH_PREFS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const obj = parsed as Record<string, unknown>
+    const out: Partial<PersistedWorkbenchPrefs> = {}
+    if (typeof obj.sidebarCollapsed === 'boolean') {
+      out.sidebarCollapsed = obj.sidebarCollapsed
+    }
+    if (typeof obj.sidebarWidth === 'number') {
+      out.sidebarWidth = clampSidebarWidth(obj.sidebarWidth)
+    }
+    if (obj.splitDirection === 'horizontal' || obj.splitDirection === 'vertical') {
+      out.splitDirection = obj.splitDirection
+    }
+    if (typeof obj.splitRatio === 'number') {
+      out.splitRatio = clampSplitRatio(obj.splitRatio)
+    }
+    if (typeof obj.trafficDrawerHeight === 'number') {
+      out.trafficDrawerHeight = clampTrafficDrawerHeight(obj.trafficDrawerHeight)
+    }
+    if (obj.theme === 'dark' || obj.theme === 'light') {
+      out.theme = obj.theme
+    }
+    if (obj.locale === 'zh-CN' || obj.locale === 'en-US') {
+      out.locale = obj.locale
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writePersistedPrefs(prefs: PersistedWorkbenchPrefs): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    // Allowlist strictly non-sensitive UI preferences only; never persist secrets or traffic.
+    const safePayload: PersistedWorkbenchPrefs = {
+      sidebarCollapsed: prefs.sidebarCollapsed,
+      sidebarWidth: clampSidebarWidth(prefs.sidebarWidth),
+      splitDirection: prefs.splitDirection,
+      splitRatio: clampSplitRatio(prefs.splitRatio),
+      trafficDrawerHeight: clampTrafficDrawerHeight(prefs.trafficDrawerHeight),
+      theme: prefs.theme,
+      locale: prefs.locale,
+    }
+    localStorage.setItem(WORKBENCH_PREFS_STORAGE_KEY, JSON.stringify(safePayload))
+  } catch {
+    // Ignore restricted WebView / headless storage errors.
+  }
+}
+
+function applyThemeToDocument(theme: WorkbenchTheme): void {
+  if (typeof document === 'undefined' || !document.documentElement) return
+  const root = document.documentElement
+  root.dataset.theme = theme
+  root.classList.toggle('dark', theme === 'dark')
+}
+
+export const useWorkbenchStore = defineStore('workbench', () => {
+  let client: HostClient = hostClient
+  let localeListener: ((next: WorkbenchLocale) => void) | null = null
+
+  const initial = readPersistedPrefs()
+
+  const activeModule = ref<ActivityModule>('collections')
+  const sidebarCollapsed = ref<boolean>(initial.sidebarCollapsed ?? false)
+  const sidebarWidth = ref<number>(initial.sidebarWidth ?? SIDEBAR_DEFAULT_WIDTH)
+  const splitDirection = ref<SplitDirection>(initial.splitDirection ?? 'horizontal')
+  const splitRatio = ref<number>(initial.splitRatio ?? SPLIT_DEFAULT_RATIO)
+  const trafficDrawerOpen = ref<boolean>(false)
+  const trafficDrawerHeight = ref<number>(
+    initial.trafficDrawerHeight ?? TRAFFIC_DRAWER_DEFAULT_HEIGHT,
+  )
+  const commandPaletteOpen = ref<boolean>(false)
+  const importExportModalOpen = ref<boolean>(false)
+  const parseErrorDrawerOpen = ref<boolean>(false)
+  const settingsModalOpen = ref<boolean>(false)
+
+  const theme = ref<WorkbenchTheme>(initial.theme ?? 'dark')
+  const locale = ref<WorkbenchLocale>(initial.locale ?? 'zh-CN')
+
+  const liveTraffic = ref<WorkspaceTrafficNotification[]>([])
+
+  function persist(): void {
+    writePersistedPrefs({
+      sidebarCollapsed: sidebarCollapsed.value,
+      sidebarWidth: sidebarWidth.value,
+      splitDirection: splitDirection.value,
+      splitRatio: splitRatio.value,
+      trafficDrawerHeight: trafficDrawerHeight.value,
+      theme: theme.value,
+      locale: locale.value,
+    })
+  }
+
+  function setClient(customClient: HostClient): void {
+    client = customClient
+  }
+
+  function onLocaleChange(listener: ((next: WorkbenchLocale) => void) | null): void {
+    localeListener = listener
+  }
+
+  function setActiveModule(mod: ActivityModule): void {
+    activeModule.value = mod
+  }
+
+  function toggleSidebar(collapsed?: boolean): void {
+    sidebarCollapsed.value = typeof collapsed === 'boolean' ? collapsed : !sidebarCollapsed.value
+    persist()
+  }
+
+  function setSidebarWidth(width: number): void {
+    sidebarWidth.value = clampSidebarWidth(width)
+    persist()
+  }
+
+  function setSplitDirection(direction: SplitDirection): void {
+    splitDirection.value = direction
+    persist()
+  }
+
+  function toggleSplitDirection(): void {
+    splitDirection.value = splitDirection.value === 'horizontal' ? 'vertical' : 'horizontal'
+    persist()
+  }
+
+  function setSplitRatio(ratio: number): void {
+    splitRatio.value = clampSplitRatio(ratio)
+    persist()
+  }
+
+  function toggleTrafficDrawer(open?: boolean): void {
+    trafficDrawerOpen.value = typeof open === 'boolean' ? open : !trafficDrawerOpen.value
+  }
+
+  function setTrafficDrawerHeight(height: number): void {
+    trafficDrawerHeight.value = clampTrafficDrawerHeight(height)
+    persist()
+  }
+
+  function setCommandPaletteOpen(open: boolean): void {
+    commandPaletteOpen.value = open
+  }
+
+  function setImportExportModalOpen(open: boolean): void {
+    importExportModalOpen.value = open
+  }
+
+  function setParseErrorDrawerOpen(open: boolean): void {
+    parseErrorDrawerOpen.value = open
+  }
+
+  function setSettingsModalOpen(open: boolean): void {
+    settingsModalOpen.value = open
+  }
+
+  async function setTheme(nextTheme: WorkbenchTheme): Promise<void> {
+    theme.value = nextTheme
+    applyThemeToDocument(nextTheme)
+    persist()
+    try {
+      await client.setWindowThemeBg(nextTheme)
+    } catch {
+      // Non-fatal in browser preview or headless test environments.
+    }
+  }
+
+  async function toggleTheme(): Promise<void> {
+    await setTheme(theme.value === 'dark' ? 'light' : 'dark')
+  }
+
+  function setLocale(nextLocale: WorkbenchLocale): void {
+    locale.value = nextLocale
+    persist()
+    localeListener?.(nextLocale)
+  }
+
+  function pushTrafficEvent(notif: WorkspaceTrafficNotification): void {
+    liveTraffic.value.unshift(notif)
+    if (liveTraffic.value.length > MAX_LIVE_TRAFFIC) {
+      liveTraffic.value.length = MAX_LIVE_TRAFFIC
+    }
+  }
+
+  function clearLiveTraffic(): void {
+    liveTraffic.value = []
+  }
+
+  return {
+    activeModule,
+    sidebarCollapsed,
+    sidebarWidth,
+    splitDirection,
+    splitRatio,
+    trafficDrawerOpen,
+    trafficDrawerHeight,
+    commandPaletteOpen,
+    importExportModalOpen,
+    parseErrorDrawerOpen,
+    settingsModalOpen,
+    theme,
+    locale,
+    liveTraffic,
+    setClient,
+    onLocaleChange,
+    setActiveModule,
+    toggleSidebar,
+    setSidebarWidth,
+    setSplitDirection,
+    toggleSplitDirection,
+    setSplitRatio,
+    toggleTrafficDrawer,
+    setTrafficDrawerHeight,
+    setCommandPaletteOpen,
+    setImportExportModalOpen,
+    setParseErrorDrawerOpen,
+    setSettingsModalOpen,
+    setTheme,
+    toggleTheme,
+    setLocale,
+    pushTrafficEvent,
+    clearLiveTraffic,
+  }
+})

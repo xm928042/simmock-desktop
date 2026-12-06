@@ -1,0 +1,338 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { PROJECT_FORMAT, type ImportReport, type ProtocolKind, type ScenarioStepKind } from '../src/types/contracts.ts'
+import {
+  applyQueryParamsToUrl,
+  cloneValue,
+  computeApiKey,
+  createDefaultApiSpec,
+  createDefaultAssertion,
+  createDefaultExampleStub,
+  createDefaultScenarioStep,
+  createKvRow,
+  isApiSpecEqual,
+  parseQueryParamsFromUrl,
+  protocolDisplayBadge,
+  summarizeImportReport,
+} from '../src/utils/apiDraft.ts'
+import { parseHostError } from '../src/utils/hostError.ts'
+import zhCN from '../src/i18n/zh-CN.ts'
+import enUS from '../src/i18n/en-US.ts'
+
+function collectLeafKeys(obj: Record<string, unknown>, prefix = ''): string[] {
+  const keys: string[] = []
+  for (const [k, v] of Object.entries(obj)) {
+    const path = prefix ? `${prefix}.${k}` : k
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      keys.push(...collectLeafKeys(v as Record<string, unknown>, path))
+    } else {
+      keys.push(path)
+    }
+  }
+  return keys.sort()
+}
+
+function getByPath(obj: Record<string, unknown>, dottedPath: string): unknown {
+  return dottedPath.split('.').reduce<unknown>((acc, seg) => {
+    if (acc && typeof acc === 'object' && seg in (acc as Record<string, unknown>)) {
+      return (acc as Record<string, unknown>)[seg]
+    }
+    return undefined
+  }, obj)
+}
+
+test('computeApiKey aligns with Rust protocol:METHOD:path semantics across all 5 protocols', () => {
+  assert.equal(
+    computeApiKey({ protocol: 'http', method: 'get', path: '/api/users' }),
+    'http:GET:/api/users',
+  )
+  assert.equal(
+    computeApiKey({ protocol: 'graphql', method: 'post', path: '/graphql' }),
+    'graphql:POST:/graphql',
+  )
+  assert.equal(
+    computeApiKey({ protocol: 'sse', method: '', path: '/events/orders' }),
+    'sse:GET:/events/orders',
+  )
+  assert.equal(
+    computeApiKey({ protocol: 'websocket', method: 'GET', path: '/ws/chat' }),
+    'websocket:GET:/ws/chat',
+  )
+  assert.equal(
+    computeApiKey({ protocol: 'grpc', method: 'POST', path: '/pkg.Svc/Method' }),
+    'grpc:POST:/pkg.Svc/Method',
+  )
+})
+
+test('URL <-> Query Params bidirectional sync handles templates, relative paths, duplicates, hashes, and special chars', () => {
+  // Relative path with template placeholders and duplicate keys
+  const parsedRelative = parseQueryParamsFromUrl(
+    '/api/orders?page=1&status={{env}}&token=${vars.auth_token}&tag=alpha&tag=beta#summary',
+  )
+  assert.deepEqual(
+    parsedRelative.map((r) => ({ key: r.key, value: r.value, enabled: r.enabled })),
+    [
+      { key: 'page', value: '1', enabled: true },
+      { key: 'status', value: '{{env}}', enabled: true },
+      { key: 'token', value: '${vars.auth_token}', enabled: true },
+      { key: 'tag', value: 'alpha', enabled: true },
+      { key: 'tag', value: 'beta', enabled: true },
+    ],
+  )
+
+  // Malformed percent encoding and + spaces do not throw
+  const parsedSpecial = parseQueryParamsFromUrl(
+    '${vars.BASE_URL}/search?q=hello+world&pct=100%&zh=%E4%B8%AD%E6%96%87&flag',
+  )
+  assert.deepEqual(
+    parsedSpecial.map((r) => ({ key: r.key, value: r.value })),
+    [
+      { key: 'q', value: 'hello world' },
+      { key: 'pct', value: '100%' },
+      { key: 'zh', value: '中文' },
+      { key: 'flag', value: '' },
+    ],
+  )
+
+  // Fragment containing ? is NOT treated as a query string
+  assert.deepEqual(parseQueryParamsFromUrl('https://example.com/docs#section?not=query'), [])
+
+  // applyQueryParamsToUrl preserves scheme/host/path/hash and template placeholders while filtering disabled/blank rows
+  const rows = [
+    createKvRow('token', '${vars.token}', true),
+    createKvRow('env', '{{stage}}', true),
+    createKvRow('disabled_key', 'skip-me', false),
+    createKvRow('   ', 'blank-key', true),
+    createKvRow('q', 'a b&c=d', true),
+    createKvRow('tag', '1', true),
+    createKvRow('tag', '2', true),
+  ]
+  const rebuilt = applyQueryParamsToUrl('${vars.BASE_URL}/api/orders?old=9#top', rows)
+  assert.equal(
+    rebuilt,
+    '${vars.BASE_URL}/api/orders?token=${vars.token}&env={{stage}}&q=a%20b%26c%3Dd&tag=1&tag=2#top',
+  )
+
+  // Round-trip back to rows matches enabled non-empty keys losslessly
+  const roundTripped = parseQueryParamsFromUrl(rebuilt)
+  assert.deepEqual(
+    roundTripped.map((r) => ({ key: r.key, value: r.value })),
+    [
+      { key: 'token', value: '${vars.token}' },
+      { key: 'env', value: '{{stage}}' },
+      { key: 'q', value: 'a b&c=d' },
+      { key: 'tag', value: '1' },
+      { key: 'tag', value: '2' },
+    ],
+  )
+
+  // Removing all active rows strips dangling ? while preserving hash
+  assert.equal(
+    applyQueryParamsToUrl('/api/orders?page=1#frag', [createKvRow('page', '1', false)]),
+    '/api/orders#frag',
+  )
+})
+
+test('five-protocol default factories, scenario steps, assertions, cloneValue, and isApiSpecEqual', () => {
+  const protocols: ProtocolKind[] = ['http', 'graphql', 'sse', 'websocket', 'grpc']
+  for (const proto of protocols) {
+    const api = createDefaultApiSpec(proto, '/orders/core/')
+    assert.equal(api.protocol, proto)
+    assert.equal(api.directory_path, 'orders/core')
+    assert.equal(api.examples.length, 1)
+    assert.equal(api.examples[0].is_default, true)
+
+    const secondStub = createDefaultExampleStub(proto, 1)
+    assert.equal(secondStub.is_default, false)
+    assert.equal(secondStub.name, 'Stub 2')
+    assert.equal(secondStub.sort_order, 2)
+
+    if (proto === 'sse') {
+      assert.ok((api.examples[0].sse_events?.length ?? 0) >= 1)
+    }
+    if (proto === 'websocket') {
+      assert.equal(api.examples[0].status_code, 101)
+      assert.ok(api.examples[0].ws_rules !== null)
+    }
+    if (proto === 'grpc') {
+      assert.ok(api.grpc !== null)
+      assert.equal(api.grpc?.call_type, 'unary')
+    }
+  }
+
+  const stepKinds: ScenarioStepKind[] = ['api_call', 'bank_op', 'set_var', 'delay']
+  const stepIds = new Set<string>()
+  for (const kind of stepKinds) {
+    const step = createDefaultScenarioStep(kind)
+    assert.equal(step.kind, kind)
+    assert.ok(!stepIds.has(step.id))
+    stepIds.add(step.id)
+  }
+
+  const assertion = createDefaultAssertion()
+  assert.deepEqual(assertion, { target: 'status', operator: 'equalTo', expected: 200 })
+
+  // cloneValue deep-copies without sharing references & isApiSpecEqual is key-order invariant
+  const original = createDefaultApiSpec('http', 'orders')
+  const cloned = cloneValue(original)
+  assert.equal(isApiSpecEqual(original, cloned), true)
+  cloned.examples[0].response_headers = {
+    'x-extra': '1',
+    'content-type': 'application/json',
+  }
+  original.examples[0].response_headers = {
+    'content-type': 'application/json',
+    'x-extra': '1',
+  }
+  assert.equal(isApiSpecEqual(original, cloned), true)
+
+  cloned.name = 'Modified Name'
+  assert.equal(isApiSpecEqual(original, cloned), false)
+  assert.equal(original.name, 'New HTTP Request')
+})
+
+test('summarizeImportReport aggregates Postman pm.* skipped scripts and diagnostics', () => {
+  const report: ImportReport = {
+    format: 'postman_collection',
+    project: {
+      format: PROJECT_FORMAT,
+      exported_at: '2026-12-07T00:00:00Z',
+      project: {
+        code: 'migrated',
+        name: 'Migrated Collection',
+        description: '',
+        faker_locale: 'zh_CN',
+        base_path: '',
+        default_port: 9000,
+        global_headers: {},
+        upstream_proxy: null,
+      },
+      directories: ['auth', 'orders'],
+      environments: [],
+      apis: [createDefaultApiSpec('http', 'auth'), createDefaultApiSpec('http', 'orders')],
+      bank: { datasources: [], variables: [], operations: [] },
+      scenarios: [],
+      load_plans: [],
+      assets_manifest: [],
+    },
+    diagnostics: [
+      {
+        severity: 'warning',
+        code: 'import.postman_script_skipped',
+        message_zh: '已跳过 pm.test 脚本',
+        message_en: 'Skipped pm.test script',
+        location: 'auth/Login',
+      },
+      {
+        severity: 'info',
+        code: 'import.env_normalized',
+        message_zh: '变量已规范化',
+        message_en: 'Variables normalized',
+        location: null,
+      },
+    ],
+    skipped_scripts: [
+      {
+        api_name: 'Login',
+        event: 'test',
+        script: 'pm.environment.set("token", pm.response.json().token)',
+        suggestion_zh: '请使用 Post Steps 的 extract 规则提取 token',
+        suggestion_en: 'Use Post Steps extract rule to capture token',
+      },
+      {
+        api_name: 'Login',
+        event: 'prerequest',
+        script: 'pm.variables.set("nonce", Date.now())',
+        suggestion_zh: '请使用 Pre Steps set_var 步骤设置变量',
+        suggestion_en: 'Use Pre Steps set_var step to assign variables',
+      },
+    ],
+    stats: {
+      directories: 2,
+      apis: 2,
+      examples: 2,
+      environments: 0,
+      assets: 0,
+      skipped_items: 1,
+      skipped_scripts: 2,
+    },
+  }
+
+  const summary = summarizeImportReport(report)
+  assert.equal(summary.format, 'postman_collection')
+  assert.equal(summary.totalApis, 2)
+  assert.equal(summary.totalExamples, 2)
+  assert.equal(summary.skippedItemsCount, 1)
+  assert.equal(summary.skippedScriptsCount, 2)
+  assert.equal(summary.hasSkippedScripts, true)
+  assert.equal(summary.hasWarnings, true)
+  assert.equal(summary.warningCount, 1)
+  assert.equal(summary.infoCount, 1)
+  assert.equal(summary.skippedScriptsByApi['Login']?.length, 2)
+})
+
+test('protocolDisplayBadge returns compact labels and semantic tones for all protocols & HTTP methods', () => {
+  assert.deepEqual(protocolDisplayBadge('http', 'GET'), { label: 'GET', tone: 'get', protocol: 'http' })
+  assert.deepEqual(protocolDisplayBadge('http', 'post'), { label: 'POST', tone: 'post', protocol: 'http' })
+  assert.deepEqual(protocolDisplayBadge('http', 'PUT'), { label: 'PUT', tone: 'put', protocol: 'http' })
+  assert.deepEqual(protocolDisplayBadge('http', 'DELETE'), { label: 'DEL', tone: 'delete', protocol: 'http' })
+  assert.deepEqual(protocolDisplayBadge('http', 'OPTIONS'), { label: 'OPT', tone: 'options', protocol: 'http' })
+  assert.deepEqual(protocolDisplayBadge('graphql', 'POST'), { label: 'GQL', tone: 'graphql', protocol: 'graphql' })
+  assert.deepEqual(protocolDisplayBadge('sse', 'GET'), { label: 'SSE', tone: 'sse', protocol: 'sse' })
+  assert.deepEqual(protocolDisplayBadge('websocket', 'GET'), { label: 'WS', tone: 'websocket', protocol: 'websocket' })
+  assert.deepEqual(protocolDisplayBadge('grpc', 'POST'), { label: 'gRPC', tone: 'grpc', protocol: 'grpc' })
+})
+
+test('zh-CN and en-US i18n dictionaries have 100% symmetrical keys and non-empty translations', () => {
+  const zhKeys = collectLeafKeys(zhCN as unknown as Record<string, unknown>)
+  const enKeys = collectLeafKeys(enUS as unknown as Record<string, unknown>)
+
+  const missingInEn = zhKeys.filter((k) => !enKeys.includes(k))
+  const missingInZh = enKeys.filter((k) => !zhKeys.includes(k))
+  assert.deepEqual(missingInEn, [], `Keys present in zh-CN but missing in en-US: ${missingInEn.join(', ')}`)
+  assert.deepEqual(missingInZh, [], `Keys present in en-US but missing in zh-CN: ${missingInZh.join(', ')}`)
+
+  // Verify new namespaces exist alongside preserved legacy keys
+  const requiredPrefixes = [
+    'workbench.',
+    'api.',
+    'mock.',
+    'importExport.',
+    'parseErrors.',
+    'settings.',
+    'placeholder.',
+    'topbar.',
+    'editor.',
+    'modals.',
+  ]
+  for (const prefix of requiredPrefixes) {
+    assert.ok(
+      zhKeys.some((k) => k.startsWith(prefix)),
+      `Expected i18n namespace "${prefix}" to exist`,
+    )
+  }
+
+  for (const key of zhKeys) {
+    const zhVal = getByPath(zhCN as unknown as Record<string, unknown>, key)
+    const enVal = getByPath(enUS as unknown as Record<string, unknown>, key)
+    assert.equal(typeof zhVal, 'string', `zh-CN.${key} must be a string`)
+    assert.equal(typeof enVal, 'string', `en-US.${key} must be a string`)
+    assert.ok((zhVal as string).trim().length > 0, `zh-CN.${key} must be non-empty`)
+    assert.ok((enVal as string).trim().length > 0, `en-US.${key} must be non-empty`)
+  }
+})
+
+test('parseHostError handles empty fields in JSON-encoded BilingualError and DesktopHostError payloads', () => {
+  const emptyBilingualJson = JSON.stringify({ code: '', zh: '', en: 'Only EN' })
+  const parsed1 = parseHostError(new Error(emptyBilingualJson))
+  assert.equal(parsed1.code, 'desktop.unknown_error')
+  assert.equal(parsed1.message_en, 'Only EN')
+  assert.equal(parsed1.message_zh, 'Only EN')
+
+  const fullyEmptyJson = JSON.stringify({ code: '  ', zh: ' ', en: '' })
+  const parsed2 = parseHostError(fullyEmptyJson)
+  assert.equal(parsed2.code, 'desktop.unknown_error')
+  assert.equal(parsed2.message_zh, '发生未知错误')
+  assert.equal(parsed2.message_en, 'Unknown error')
+})
