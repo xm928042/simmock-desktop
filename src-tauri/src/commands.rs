@@ -1,11 +1,46 @@
-use crate::error::DesktopHostError;
-use crate::keyring::KeyringVault;
-use crate::tray::{TrayServiceSummary, TrayState};
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use simmock_matcher::{
+    SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
+};
+use simmock_protocol::{
+    ExampleStub, GrpcCallType, ImportFormat, ImportOptions, ImportReport, LoadReportEnvelope,
+    SimMockProjectEnvelope, SyncPlan,
+};
+use simmock_runner::{
+    BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry, GraphQlClientResponse,
+    GrpcClientResponse, SseReceivedEvent, SseStreamResult, WsSessionResult,
+};
+use tauri::ipc::Channel;
 use tauri::window::Color;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
+
+use crate::error::DesktopHostError;
+use crate::host_runtime::{
+    DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult, DebugSseRequest,
+    DebugWsRequest, DesktopHostRuntime, ExportFormatKind, MockServerStatus, ProtoMethodSummary,
+    ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome, WorkspaceSnapshot,
+    WorkspaceSummary,
+};
+use crate::keyring::KeyringVault;
+use crate::load_worker::{
+    ActiveLoadRunSummary, LoadStartReceipt, LoadStartRequest, LoadStreamEvent, LoadWorkerManager,
+};
+use crate::runtime_db::{
+    ExampleVersionSummary, LoadReportComparison, LoadReportSummaryRow, RequestLogFilter,
+    RequestLogRecord, SearchIndexEntry, WorkspaceRecord, DEFAULT_MAX_EXAMPLE_VERSIONS,
+};
+use crate::tray::{TrayServiceSummary, TrayState};
+
+const DEFAULT_WORKSPACE_PORT: u16 = 9000;
+const DEFAULT_SEARCH_LIMIT: u32 = 50;
+const DEFAULT_LOAD_REPORTS_LIMIT: u32 = 50;
+const STREAM_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlatformInfo {
@@ -17,6 +52,88 @@ pub struct PlatformInfo {
 pub struct FileFilterArg {
     pub name: String,
     pub extensions: Vec<String>,
+}
+
+/// Request payload for `mock_logs_query` combining workspace ownership with filter criteria.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestLogQuery {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Filter and pagination options forwarded to [`RuntimeDb::query_request_logs`].
+    #[serde(flatten)]
+    pub filter: RequestLogFilter,
+}
+
+/// Request payload for `debug_execute_grpc` allowing optional `workspace_id` either inside `req`
+/// or as a top-level command argument.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugGrpcCommandRequest {
+    /// Optional workspace identifier for `.proto` files, env vars, and local mock port.
+    pub workspace_id: Option<String>,
+    /// Core gRPC invocation request fields.
+    #[serde(flatten)]
+    pub request: DebugGrpcRequest,
+}
+
+/// Request payload for `template_preview`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TemplatePreviewRequest {
+    /// Raw JSON AST or text template source string.
+    pub template_source: String,
+    /// Rendering context JSON object (defaults to `{}` when null/omitted).
+    #[serde(default, alias = "context_json")]
+    pub context: Value,
+}
+
+/// Request payload for `matcher_templatize`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TemplatizeRequest {
+    /// Concrete JSON payload to convert into a dynamic template AST.
+    pub input: Value,
+    /// Optional templatization options.
+    #[serde(default)]
+    pub options: Option<TemplatizeOptions>,
+}
+
+/// Request payload for `matcher_schema_diff`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchemaDiffRequest {
+    /// Expected baseline JSON payload or schema sample.
+    pub expected: Value,
+    /// Actual observed JSON payload.
+    pub actual: Value,
+    /// Optional structural comparison options.
+    #[serde(default)]
+    pub options: Option<SchemaDiffOptions>,
+}
+
+/// Request payload for `bank_execute_operation`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BankOperationExecuteRequest {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Named Data Bank operation key.
+    pub operation_key: String,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub vars: BTreeMap<String, Value>,
+}
+
+/// Request payload for `scenario_execute`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScenarioExecuteRequest {
+    /// Owning workspace identifier.
+    pub workspace_id: String,
+    /// Target scenario identifier.
+    pub scenario_id: String,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Optional scenario variable overrides.
+    pub override_vars: BTreeMap<String, Value>,
 }
 
 pub fn current_os_name() -> &'static str {
@@ -36,6 +153,828 @@ pub fn theme_background_rgb(theme: &str) -> (u8, u8, u8) {
         (248, 250, 252) // #f8fafc
     }
 }
+
+/// Parses an export format identifier string into [`ExportFormatKind`].
+pub fn parse_export_format(format: &str) -> Result<ExportFormatKind, DesktopHostError> {
+    let normalized = format.trim().to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "native_json" | "native" | "json" | "simmock_json" => Ok(ExportFormatKind::NativeJson),
+        "postman_collection" | "postman" => Ok(ExportFormatKind::PostmanCollection),
+        "open_api_json" | "openapi_json" | "openapi" => Ok(ExportFormatKind::OpenApiJson),
+        "open_api_yaml" | "openapi_yaml" | "yaml" => Ok(ExportFormatKind::OpenApiYaml),
+        "proto" | "protobuf" => Ok(ExportFormatKind::Proto),
+        "curl" => Ok(ExportFormatKind::Curl),
+        _ => Err(DesktopHostError::invalid_input(
+            format!("不支持的导出格式：`{format}`"),
+            format!(
+                "Unsupported export format `{}` (expected native_json, postman_collection, openapi_json, openapi_yaml, proto, or curl)",
+                crate::error::sanitize_ascii(format)
+            ),
+        )),
+    }
+}
+
+fn require_non_empty_arg<'a>(
+    value: &'a str,
+    zh_name: &str,
+    en_name: &str,
+) -> Result<&'a str, DesktopHostError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(DesktopHostError::invalid_input(
+            format!("{zh_name}不能为空"),
+            format!("{en_name} must not be empty"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn refresh_tray_from_runtime(app: &AppHandle, runtime: &DesktopHostRuntime, tray: &TrayState) {
+    tray.sync_from_mock_statuses(Some(app), &runtime.list_mock_statuses());
+}
+
+async fn inspect_proto_sources_map(
+    proto_sources: BTreeMap<String, String>,
+) -> Result<Vec<ProtoServiceSummary>, DesktopHostError> {
+    if proto_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let entry_keys: Vec<&str> = proto_sources.keys().map(String::as_str).collect();
+        let registry = DynamicProtoRegistry::from_proto_sources(&entry_keys, &proto_sources)
+            .map_err(DesktopHostError::from)?;
+        let mut services = Vec::new();
+        for svc in registry.pool().services() {
+            let mut methods = Vec::new();
+            for method in svc.methods() {
+                let call_type = match (method.is_client_streaming(), method.is_server_streaming()) {
+                    (false, false) => GrpcCallType::Unary,
+                    (false, true) => GrpcCallType::ServerStreaming,
+                    (true, false) => GrpcCallType::ClientStreaming,
+                    (true, true) => GrpcCallType::BidiStreaming,
+                };
+                methods.push(ProtoMethodSummary {
+                    name: method.name().to_string(),
+                    full_name: format!("/{}/{}", svc.full_name(), method.name()),
+                    input_type: method.input().full_name().to_string(),
+                    output_type: method.output().full_name().to_string(),
+                    call_type,
+                });
+            }
+            methods.sort_by(|a, b| a.name.cmp(&b.name));
+            services.push(ProtoServiceSummary {
+                full_name: svc.full_name().to_string(),
+                name: svc.name().to_string(),
+                methods,
+            });
+        }
+        services.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+        Ok(services)
+    })
+    .await
+    .map_err(|err| {
+        DesktopHostError::internal(
+            format!("Proto 描述符自省任务异常中断：{err}"),
+            format!("Proto descriptor introspection task failed: {err}"),
+        )
+    })?
+}
+
+// =============================================================================
+// Workspace Management Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn workspace_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<WorkspaceSummary>, DesktopHostError> {
+    runtime.list_workspaces().await
+}
+
+#[tauri::command]
+pub async fn workspace_open(
+    runtime: State<'_, DesktopHostRuntime>,
+    root_path: String,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&root_path, "工作区路径", "root_path")?;
+    runtime.open_workspace(Path::new(trimmed)).await
+}
+
+#[tauri::command]
+pub async fn workspace_create(
+    runtime: State<'_, DesktopHostRuntime>,
+    root_path: String,
+    project_code: String,
+    name: String,
+    default_port: Option<u16>,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&root_path, "工作区路径", "root_path")?;
+    runtime
+        .create_workspace(
+            Path::new(trimmed),
+            &project_code,
+            &name,
+            default_port.unwrap_or(DEFAULT_WORKSPACE_PORT),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_save(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+    project: SimMockProjectEnvelope,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    let snapshot = runtime.save_workspace_project(&workspace_id, project).await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn workspace_close(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+) -> Result<(), DesktopHostError> {
+    runtime.close_workspace(&workspace_id).await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn workspace_get_snapshot(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    runtime.get_workspace_snapshot(&workspace_id).await
+}
+
+#[tauri::command]
+pub async fn workspace_set_active_env(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+    env_slug: Option<String>,
+) -> Result<WorkspaceRecord, DesktopHostError> {
+    let record = runtime
+        .set_workspace_active_env(&workspace_id, env_slug)
+        .await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(record)
+}
+
+#[tauri::command]
+pub async fn workspace_set_port_override(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    port_override: Option<u16>,
+) -> Result<WorkspaceRecord, DesktopHostError> {
+    runtime
+        .set_workspace_port_override(&workspace_id, port_override)
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_search(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    query: String,
+    protocol: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<SearchIndexEntry>, DesktopHostError> {
+    let eff_limit = usize::try_from(limit.unwrap_or(DEFAULT_SEARCH_LIMIT)).unwrap_or(50);
+    runtime
+        .db()
+        .search_entities(&workspace_id, &query, protocol.as_deref(), eff_limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_export_bundle(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    format: String,
+    api_key: Option<String>,
+) -> Result<String, DesktopHostError> {
+    let format_kind = parse_export_format(&format)?;
+    runtime
+        .export_project(&workspace_id, format_kind, api_key.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_import_content(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    format: Option<ImportFormat>,
+    content: String,
+    options: Option<ImportOptions>,
+) -> Result<ImportReport, DesktopHostError> {
+    let mut effective_options = options.unwrap_or_default();
+    let trimmed_ws = workspace_id.trim();
+    if !trimmed_ws.is_empty() {
+        let snapshot = runtime.get_workspace_snapshot(trimmed_ws).await?;
+        if effective_options.project_code.is_none() {
+            effective_options.project_code = Some(snapshot.project.project.code);
+        }
+        if effective_options.project_name.is_none() {
+            effective_options.project_name = Some(snapshot.project.project.name);
+        }
+    }
+
+    let runtime_clone = runtime.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        runtime_clone.import_content(&content, format, Some(effective_options))
+    })
+    .await
+    .map_err(|err| {
+        DesktopHostError::internal(
+            format!("导入项目解析任务异常中断：{err}"),
+            format!("Project import parsing task failed: {err}"),
+        )
+    })?
+}
+
+// =============================================================================
+// Mock Server & Example Snapshot Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn mock_start(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+    port_override: Option<u16>,
+) -> Result<MockServerStatus, DesktopHostError> {
+    let status = runtime
+        .start_mock_server(&workspace_id, port_override)
+        .await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn mock_stop(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+) -> Result<(), DesktopHostError> {
+    runtime.stop_mock_server(&workspace_id).await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mock_status_list(
+    runtime: State<'_, DesktopHostRuntime>,
+) -> Result<Vec<MockServerStatus>, DesktopHostError> {
+    Ok(runtime.list_mock_statuses())
+}
+
+#[tauri::command]
+pub async fn mock_logs_query(
+    runtime: State<'_, DesktopHostRuntime>,
+    query: RequestLogQuery,
+) -> Result<Vec<RequestLogRecord>, DesktopHostError> {
+    let ws_id = require_non_empty_arg(&query.workspace_id, "工作区 ID", "workspace_id")?;
+    runtime.db().query_request_logs(ws_id, &query.filter).await
+}
+
+#[tauri::command]
+pub async fn mock_logs_clear(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+) -> Result<u64, DesktopHostError> {
+    let ws_id = require_non_empty_arg(&workspace_id, "工作区 ID", "workspace_id")?;
+    runtime.db().clear_request_logs(ws_id).await
+}
+
+#[tauri::command]
+pub async fn example_versions_list(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    api_key: String,
+    example_name: String,
+    limit: Option<u32>,
+) -> Result<Vec<ExampleVersionSummary>, DesktopHostError> {
+    let mut versions = runtime
+        .db()
+        .list_example_versions(&workspace_id, &api_key, &example_name)
+        .await?;
+    if let Some(max_items) = limit {
+        let cap = usize::try_from(max_items).unwrap_or(usize::MAX);
+        versions.truncate(cap);
+    }
+    Ok(versions)
+}
+
+#[tauri::command]
+pub async fn example_version_snapshot(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    api_key: String,
+    stub: ExampleStub,
+    note: Option<String>,
+) -> Result<ExampleVersionSummary, DesktopHostError> {
+    runtime
+        .db()
+        .save_example_version(
+            &workspace_id,
+            &api_key,
+            &stub.name,
+            &stub,
+            note.as_deref().unwrap_or(""),
+            DEFAULT_MAX_EXAMPLE_VERSIONS,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn example_version_rollback(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+    version_id: i64,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    let snapshot = runtime
+        .rollback_example_version(&workspace_id, version_id)
+        .await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(snapshot)
+}
+
+// =============================================================================
+// Multi-Protocol Debug & Helper Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn debug_execute_http(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugHttpRequest,
+) -> Result<DebugHttpResult, DesktopHostError> {
+    runtime.execute_http(req).await
+}
+
+#[tauri::command]
+pub async fn debug_execute_graphql(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugGraphQlRequest,
+) -> Result<GraphQlClientResponse, DesktopHostError> {
+    runtime.execute_graphql(req).await
+}
+
+#[tauri::command]
+pub async fn debug_execute_sse(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugSseRequest,
+    on_event: Channel<SseReceivedEvent>,
+) -> Result<SseStreamResult, DesktopHostError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SseReceivedEvent>(STREAM_EVENT_CHANNEL_CAPACITY);
+    let forwarder = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if on_event.send(event).is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = {
+        let tx_cb = tx;
+        runtime
+            .execute_sse(req, move |event| {
+                let _ = tx_cb.try_send(event);
+            })
+            .await
+    };
+
+    let _ = forwarder.await;
+    result
+}
+
+#[tauri::command]
+pub async fn debug_execute_ws(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugWsRequest,
+    on_event: Channel<WsFrameMessage>,
+) -> Result<WsSessionResult, DesktopHostError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WsFrameMessage>(STREAM_EVENT_CHANNEL_CAPACITY);
+    let forwarder = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if on_event.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    let result = {
+        let tx_cb = tx;
+        runtime
+            .execute_ws(req, move |frame| {
+                let _ = tx_cb.try_send(frame);
+            })
+            .await
+    };
+
+    let _ = forwarder.await;
+    result
+}
+
+#[tauri::command]
+pub async fn debug_execute_grpc(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: Option<String>,
+    req: DebugGrpcCommandRequest,
+) -> Result<GrpcClientResponse, DesktopHostError> {
+    let effective_ws = workspace_id
+        .or(req.workspace_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    runtime
+        .execute_grpc(effective_ws.as_deref(), req.request)
+        .await
+}
+
+#[tauri::command]
+pub async fn proto_inspect(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: Option<String>,
+    inline_proto_sources: Option<BTreeMap<String, String>>,
+) -> Result<Vec<ProtoServiceSummary>, DesktopHostError> {
+    let cleaned_ws = workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let inline = inline_proto_sources.unwrap_or_default();
+
+    if inline.is_empty() {
+        return match cleaned_ws {
+            Some(ws_id) => runtime.inspect_proto_services(ws_id).await,
+            None => Ok(Vec::new()),
+        };
+    }
+
+    let mut merged = BTreeMap::new();
+    if let Some(ws_id) = cleaned_ws {
+        let snapshot = runtime.get_workspace_snapshot(ws_id).await?;
+        merged.extend(snapshot.proto_sources);
+    }
+    merged.extend(inline);
+    inspect_proto_sources_map(merged).await
+}
+
+#[tauri::command]
+pub async fn template_preview(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: TemplatePreviewRequest,
+) -> Result<Value, DesktopHostError> {
+    let ctx = if req.context.is_null() {
+        json!({})
+    } else {
+        req.context
+    };
+    runtime.preview_template(&req.template_source, ctx).await
+}
+
+#[tauri::command]
+pub fn matcher_templatize(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: TemplatizeRequest,
+) -> Result<Value, DesktopHostError> {
+    runtime.templatize_payload(&req.input, req.options)
+}
+
+#[tauri::command]
+pub fn matcher_schema_diff(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: SchemaDiffRequest,
+) -> Result<SchemaDiffReport, DesktopHostError> {
+    runtime.compute_schema_diff(&req.expected, &req.actual, req.options)
+}
+
+// =============================================================================
+// Data Bank & Scenario Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn bank_test_datasource(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    datasource_key: String,
+) -> Result<DataSourceHealthReport, DesktopHostError> {
+    runtime.test_datasource(&workspace_id, &datasource_key).await
+}
+
+#[tauri::command]
+pub async fn bank_execute_operation(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: BankOperationExecuteRequest,
+) -> Result<BankOperationResult, DesktopHostError> {
+    runtime
+        .execute_bank_operation(&req.workspace_id, &req.operation_key, req.vars)
+        .await
+}
+
+#[tauri::command]
+pub async fn scenario_execute(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: ScenarioExecuteRequest,
+) -> Result<ScenarioExecutionBundle, DesktopHostError> {
+    runtime
+        .execute_scenario(
+            &req.workspace_id,
+            &req.scenario_id,
+            req.env_slug,
+            req.override_vars,
+        )
+        .await
+}
+
+// =============================================================================
+// Isolated Load Testing & Report Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn load_start(
+    load_worker: State<'_, LoadWorkerManager>,
+    req: LoadStartRequest,
+    on_event: Channel<LoadStreamEvent>,
+) -> Result<LoadStartReceipt, DesktopHostError> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<LoadStreamEvent>(STREAM_EVENT_CHANNEL_CAPACITY);
+    let forwarder = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if on_event.send(event).is_err() {
+                break;
+            }
+        }
+    });
+
+    match load_worker.start_load_run(req, tx).await {
+        Ok(receipt) => Ok(receipt),
+        Err(err) => {
+            let _ = forwarder.await;
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn load_stop(
+    load_worker: State<'_, LoadWorkerManager>,
+    run_id: String,
+) -> Result<bool, DesktopHostError> {
+    load_worker.stop_run(&run_id).await
+}
+
+#[tauri::command]
+pub fn load_active_runs(
+    load_worker: State<'_, LoadWorkerManager>,
+) -> Result<Vec<ActiveLoadRunSummary>, DesktopHostError> {
+    Ok(load_worker.list_active_runs())
+}
+
+#[tauri::command]
+pub async fn load_reports_list(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    plan_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<LoadReportSummaryRow>, DesktopHostError> {
+    let eff_limit = usize::try_from(limit.unwrap_or(DEFAULT_LOAD_REPORTS_LIMIT)).unwrap_or(50);
+    runtime
+        .db()
+        .list_load_reports(&workspace_id, plan_id.as_deref(), eff_limit)
+        .await
+}
+
+#[tauri::command]
+pub async fn load_report_get(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    report_id: String,
+) -> Result<LoadReportEnvelope, DesktopHostError> {
+    runtime.db().get_load_report(&workspace_id, &report_id).await
+}
+
+#[tauri::command]
+pub async fn load_report_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    report_id: String,
+) -> Result<bool, DesktopHostError> {
+    runtime
+        .db()
+        .delete_load_report(&workspace_id, &report_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn load_reports_compare(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    baseline_report_id: String,
+    candidate_report_id: String,
+) -> Result<LoadReportComparison, DesktopHostError> {
+    runtime
+        .db()
+        .compare_load_reports(&workspace_id, &baseline_report_id, &candidate_report_id)
+        .await
+}
+
+// =============================================================================
+// Dual-Track Three-Way Sync Commands
+// =============================================================================
+
+#[tauri::command]
+pub async fn sync_compute_plan(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    remote_project: SimMockProjectEnvelope,
+    include_local_envs: bool,
+) -> Result<SyncPlan, DesktopHostError> {
+    runtime
+        .compute_sync_plan(&workspace_id, &remote_project, include_local_envs)
+        .await
+}
+
+#[tauri::command]
+pub async fn sync_pull(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    server_url: String,
+    project_id: String,
+    token_secret_ref: String,
+) -> Result<SimMockProjectEnvelope, DesktopHostError> {
+    runtime
+        .sync_pull_from_server(&workspace_id, &server_url, &project_id, &token_secret_ref)
+        .await
+}
+
+#[tauri::command]
+pub async fn sync_push(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    server_url: String,
+    project_id: String,
+    token_secret_ref: String,
+    include_local_envs: bool,
+) -> Result<SyncPushOutcome, DesktopHostError> {
+    runtime
+        .sync_push_to_server(
+            &workspace_id,
+            &server_url,
+            &project_id,
+            &token_secret_ref,
+            include_local_envs,
+        )
+        .await
+}
+
+// =============================================================================
+// Credential Vault Commands (Canonical + Compatibility Aliases)
+// =============================================================================
+
+async fn run_secret_set(
+    vault: KeyringVault,
+    scope: String,
+    key: String,
+    value: String,
+) -> Result<bool, DesktopHostError> {
+    tokio::task::spawn_blocking(move || vault.set_secret(&scope, &key, &value))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存系统凭据任务异常中断：{err}"),
+                format!("Blocking credential save task failed: {err}"),
+            )
+        })?
+}
+
+async fn run_secret_delete(
+    vault: KeyringVault,
+    scope: String,
+    key: String,
+) -> Result<(), DesktopHostError> {
+    tokio::task::spawn_blocking(move || vault.delete_secret(&scope, &key))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("删除系统凭据任务异常中断：{err}"),
+                format!("Blocking credential delete task failed: {err}"),
+            )
+        })?
+}
+
+async fn run_secret_list_keys(
+    vault: KeyringVault,
+    scope: String,
+) -> Result<Vec<String>, DesktopHostError> {
+    tokio::task::spawn_blocking(move || vault.list_secret_keys(&scope))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("枚举系统凭据键名任务异常中断：{err}"),
+                format!("Blocking credential key listing task failed: {err}"),
+            )
+        })
+}
+
+async fn run_secret_has(
+    vault: KeyringVault,
+    scope: String,
+    key: String,
+) -> Result<bool, DesktopHostError> {
+    tokio::task::spawn_blocking(move || vault.has_secret(&scope, &key))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("检查系统凭据存在性任务异常中断：{err}"),
+                format!("Blocking credential lookup task failed: {err}"),
+            )
+        })
+}
+
+#[tauri::command]
+pub async fn secret_set(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+    value: String,
+) -> Result<bool, DesktopHostError> {
+    run_secret_set(vault.inner().clone(), scope, key, value).await
+}
+
+#[tauri::command]
+pub async fn secret_delete(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+) -> Result<(), DesktopHostError> {
+    run_secret_delete(vault.inner().clone(), scope, key).await
+}
+
+#[tauri::command]
+pub async fn secret_list_keys(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+) -> Result<Vec<String>, DesktopHostError> {
+    run_secret_list_keys(vault.inner().clone(), scope).await
+}
+
+#[tauri::command]
+pub async fn secret_has(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+) -> Result<bool, DesktopHostError> {
+    run_secret_has(vault.inner().clone(), scope, key).await
+}
+
+#[tauri::command]
+pub async fn set_secret(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+    value: String,
+) -> Result<bool, DesktopHostError> {
+    run_secret_set(vault.inner().clone(), scope, key, value).await
+}
+
+#[tauri::command]
+pub async fn delete_secret(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+) -> Result<(), DesktopHostError> {
+    run_secret_delete(vault.inner().clone(), scope, key).await
+}
+
+#[tauri::command]
+pub async fn list_secret_keys(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+) -> Result<Vec<String>, DesktopHostError> {
+    run_secret_list_keys(vault.inner().clone(), scope).await
+}
+
+#[tauri::command]
+pub async fn has_secret(
+    vault: State<'_, KeyringVault>,
+    scope: String,
+    key: String,
+) -> Result<bool, DesktopHostError> {
+    run_secret_has(vault.inner().clone(), scope, key).await
+}
+
+// =============================================================================
+// Platform, Window, Dialog & Tray Commands
+// =============================================================================
 
 #[tauri::command]
 pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo, DesktopHostError> {
@@ -71,68 +1010,12 @@ pub fn open_logs_dir(app: AppHandle) -> Result<(), DesktopHostError> {
     })?;
     let logs = data_dir.join("logs");
     std::fs::create_dir_all(&logs).map_err(|e| {
-        DesktopHostError::io(
-            "创建日志目录失败",
-            "Failed to create logs directory",
-            e,
-        )
+        DesktopHostError::io("创建日志目录失败", "Failed to create logs directory", e)
     })?;
     let path_str = logs.to_string_lossy().to_string();
     app.opener().open_path(path_str, None::<&str>).map_err(|e| {
         DesktopHostError::io("打开日志目录失败", "Failed to open logs directory", e)
     })
-}
-
-#[tauri::command]
-pub async fn set_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-    value: String,
-) -> Result<bool, DesktopHostError> {
-    let vault = vault.inner().clone();
-    tokio::task::spawn_blocking(move || vault.set_secret(&scope, &key, &value))
-        .await
-        .map_err(|err| {
-            DesktopHostError::internal(
-                format!("保存系统凭据任务异常中断：{err}"),
-                format!("Blocking credential save task failed: {err}"),
-            )
-        })?
-}
-
-#[tauri::command]
-pub async fn delete_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-) -> Result<(), DesktopHostError> {
-    let vault = vault.inner().clone();
-    tokio::task::spawn_blocking(move || vault.delete_secret(&scope, &key))
-        .await
-        .map_err(|err| {
-            DesktopHostError::internal(
-                format!("删除系统凭据任务异常中断：{err}"),
-                format!("Blocking credential delete task failed: {err}"),
-            )
-        })?
-}
-
-#[tauri::command]
-pub fn list_secret_keys(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-) -> Result<Vec<String>, DesktopHostError> {
-    Ok(vault.list_secret_keys(&scope))
-}
-
-#[tauri::command]
-pub fn has_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-) -> Result<bool, DesktopHostError> {
-    Ok(vault.has_secret(&scope, &key))
 }
 
 fn dialog_path_to_string(p: FilePath) -> String {
@@ -144,7 +1027,16 @@ fn dialog_path_to_string(p: FilePath) -> String {
 
 #[tauri::command]
 pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, DesktopHostError> {
-    let picked = app.dialog().file().blocking_pick_folder();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilePath>>();
+    app.dialog().file().pick_folder(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|err| {
+        DesktopHostError::internal(
+            format!("目录选择对话框回调中断：{err}"),
+            format!("Folder picker dialog callback interrupted: {err}"),
+        )
+    })?;
     Ok(picked.map(dialog_path_to_string))
 }
 
@@ -160,7 +1052,16 @@ pub async fn pick_file(
             builder = builder.add_filter(f.name, &ext_refs);
         }
     }
-    let picked = builder.blocking_pick_file();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilePath>>();
+    builder.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|err| {
+        DesktopHostError::internal(
+            format!("文件选择对话框回调中断：{err}"),
+            format!("File picker dialog callback interrupted: {err}"),
+        )
+    })?;
     Ok(picked.map(dialog_path_to_string))
 }
 
@@ -173,16 +1074,26 @@ pub async fn save_file(
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
     }
-    let picked = builder.blocking_save_file();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilePath>>();
+    builder.save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let picked = rx.await.map_err(|err| {
+        DesktopHostError::internal(
+            format!("保存文件对话框回调中断：{err}"),
+            format!("Save file dialog callback interrupted: {err}"),
+        )
+    })?;
     Ok(picked.map(dialog_path_to_string))
 }
 
 #[tauri::command]
 pub fn update_tray_services(
+    app: AppHandle,
     tray: State<'_, TrayState>,
     services: Vec<TrayServiceSummary>,
 ) -> Result<(), DesktopHostError> {
-    tray.replace_services(services);
+    tray.replace_services_and_update_tooltip(Some(&app), services);
     Ok(())
 }
 
@@ -203,5 +1114,61 @@ mod tests {
     fn theme_colors_match_master_spec() {
         assert_eq!(theme_background_rgb("light"), (248, 250, 252)); // #f8fafc
         assert_eq!(theme_background_rgb("dark"), (23, 24, 27)); // #17181b
+    }
+
+    #[test]
+    fn parse_export_format_accepts_canonical_and_short_names() {
+        assert_eq!(
+            parse_export_format("native_json").expect("native_json"),
+            ExportFormatKind::NativeJson
+        );
+        assert_eq!(
+            parse_export_format("postman").expect("postman"),
+            ExportFormatKind::PostmanCollection
+        );
+        assert_eq!(
+            parse_export_format("openapi_json").expect("openapi_json"),
+            ExportFormatKind::OpenApiJson
+        );
+        assert_eq!(
+            parse_export_format("openapi-yaml").expect("openapi-yaml"),
+            ExportFormatKind::OpenApiYaml
+        );
+        assert_eq!(
+            parse_export_format("proto").expect("proto"),
+            ExportFormatKind::Proto
+        );
+        assert_eq!(
+            parse_export_format("CURL").expect("CURL"),
+            ExportFormatKind::Curl
+        );
+
+        let err = parse_export_format("unknown_fmt").expect_err("unknown format must fail");
+        assert_eq!(err.code, "desktop.invalid_input");
+    }
+
+    #[test]
+    fn command_request_dtos_deserialize_cleanly() {
+        let log_q: RequestLogQuery = serde_json::from_value(json!({
+            "workspace_id": "ws-1",
+            "protocol": "http",
+            "limit": 25
+        }))
+        .expect("deserialize RequestLogQuery");
+        assert_eq!(log_q.workspace_id, "ws-1");
+        assert_eq!(log_q.filter.protocol.as_deref(), Some("http"));
+        assert_eq!(log_q.filter.limit, Some(25));
+
+        let grpc_cmd: DebugGrpcCommandRequest = serde_json::from_value(json!({
+            "workspace_id": "ws-grpc",
+            "endpoint": "http://127.0.0.1:18080",
+            "service": "demo.Greeter",
+            "method_name": "SayHello",
+            "request_messages": [{"name": "SimMock"}]
+        }))
+        .expect("deserialize DebugGrpcCommandRequest");
+        assert_eq!(grpc_cmd.workspace_id.as_deref(), Some("ws-grpc"));
+        assert_eq!(grpc_cmd.request.service, "demo.Greeter");
+        assert_eq!(grpc_cmd.request.method_name, "SayHello");
     }
 }
