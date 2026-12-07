@@ -94,7 +94,7 @@ function nextStepUid(): string {
 }
 
 const searchQuery = ref('')
-const selectedScenarioId = ref<string | null>(null)
+const selectedScenarioId = ref<string | null>(scenarios.selectedScenarioId)
 const committedScenarioId = ref('')
 const draftScenarioId = ref('')
 const scenarioIdError = ref('')
@@ -486,15 +486,15 @@ function reconcileSelectedScenario(forceReloadVars: boolean): void {
 watch(
   [() => workspace.activeWorkspaceId, () => workspace.snapshotRevision],
   ([nextWsId, nextRev], prevTuple) => {
-    const prevWsId = prevTuple ? prevTuple[0] : undefined
-    if (nextWsId !== prevWsId) {
+    const switchedWorkspace = Boolean(prevTuple && nextWsId !== prevTuple[0])
+    if (switchedWorkspace) {
       scenarios.resetForWorkspace()
       selectedEnvSlug.value = ''
     }
     saveNotice.value = ''
     saveActionError.value = ''
     runPreError.value = ''
-    const forceReloadVars = nextWsId !== prevWsId || nextRev !== lastSnapshotRevision
+    const forceReloadVars = switchedWorkspace || !prevTuple || nextRev !== lastSnapshotRevision
     lastSnapshotRevision = nextRev
     reconcileSelectedScenario(forceReloadVars)
   },

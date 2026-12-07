@@ -16,6 +16,10 @@
   - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅。
 - **全新自研类 Postman 五区工作台前端 (`frontend/`)**：
   - 采用 **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor**，100% 原生自研轻量组件，无重型第三方 UI 框架包袱。
+  - **多协议调试与动态 Mock 融合工作台 (`Collections`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、Stub 分身规则与模板预览、`Schema Diff` 及一键 `Templatize`。
+  - **双轨环境与三路同步冲突对比 (`Environment Manager` & `Sync & History`)**：区分 `Local`（个人）与 `Server`（团队）环境作用域；支持与 SimMock Server 进行五态三路哈希对比、行级 Diff 裁决（保留本地 / 采用远端）及原子的 `sync_commit_resolution` 基线推进，默认跳过个人 `Local` 环境并强制保护 `managed_by_server` 服务端只读数据源预设。
+  - **数据银行工作台 (`Data Bank`)**：管理 MySQL / PostgreSQL / SQLite / Redis 数据源（含一键连通性探测）、多作用域共享变量（`global` / `api` / `scenario`）以及只读默认 SQL / Redis 操作与实时变量捕获预览。
+  - **三段式场景编排画布 (`Scenarios`)**：可视化 `Setup` → `Main` → `Teardown` 三段泳道拖拽/跨阶段迁移编排，实时监测并高危提示 `Main` 阶段包含数据库/Redis 操作的隐患，提供步骤级耗时、断言明细与提取变量诊断。
   - 遵循 Dark-First 与高对比度 Light 双主题令牌体系（`Inter` + `JetBrains Mono`），所有核心前景色与协议徽标满足 WCAG >= 4.5:1。
 
 ## 安全模型

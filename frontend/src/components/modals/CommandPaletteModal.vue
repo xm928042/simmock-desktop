@@ -5,11 +5,15 @@ import {
   Activity,
   ArrowLeftRight,
   Check,
+  Database,
+  GitBranch,
   Languages,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Settings,
+  Sliders,
   Square,
   SunMoon,
   X,
@@ -185,6 +189,49 @@ const allCommands = computed<CommandEntry[]>(() => {
         workbench.setImportExportModalOpen(true)
       },
     })
+
+    entries.push(
+      {
+        id: 'action:open-env-manager',
+        group: 'actions',
+        title: t('workbench.commandOpenEnvManager'),
+        icon: Sliders,
+        keywords: `env environment local server variables keychain ${t('workbench.commandOpenEnvManager')}`.toLowerCase(),
+        run: () => {
+          workbench.setEnvManagerModalOpen(true)
+        },
+      },
+      {
+        id: 'action:module-scenarios',
+        group: 'actions',
+        title: t('workbench.commandGoScenarios'),
+        icon: GitBranch,
+        keywords: `scenario setup main teardown steps ${t('workbench.commandGoScenarios')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('scenarios')
+        },
+      },
+      {
+        id: 'action:module-bank',
+        group: 'actions',
+        title: t('workbench.commandGoBank'),
+        icon: Database,
+        keywords: `data bank datasource sql redis variables operations ${t('workbench.commandGoBank')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('bank')
+        },
+      },
+      {
+        id: 'action:module-sync',
+        group: 'actions',
+        title: t('workbench.commandGoSync'),
+        icon: RefreshCw,
+        keywords: `sync diff pull push server conflict ${t('workbench.commandGoSync')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('sync')
+        },
+      },
+    )
   }
 
   entries.push(

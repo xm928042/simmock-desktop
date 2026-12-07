@@ -31,7 +31,10 @@ import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
 import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
 import { setLocale as setI18nLocale } from './i18n/index.ts'
 import { hostClient, isTauriRuntime } from './services/hostClient.ts'
+import { useBankStore } from './stores/bank.ts'
 import { useDebugStore } from './stores/debug.ts'
+import { useScenariosStore } from './stores/scenarios.ts'
+import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
@@ -49,6 +52,9 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const sync = useSyncStore()
+const bank = useBankStore()
+const scenarios = useScenariosStore()
 
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
@@ -134,6 +140,17 @@ watch(
     const baseUrl = workspace.activeBaseUrl
     for (const item of syncedTabs) {
       debug.hydrateFromApi(item.tabId, item.api, baseUrl)
+    }
+  },
+)
+
+watch(
+  () => workspace.activeWorkspaceId,
+  (nextWsId, prevWsId) => {
+    if (nextWsId !== prevWsId) {
+      sync.syncFromActiveWorkspace()
+      bank.resetForWorkspace()
+      scenarios.resetForWorkspace()
     }
   },
 )

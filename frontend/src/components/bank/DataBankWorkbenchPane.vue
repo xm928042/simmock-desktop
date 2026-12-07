@@ -1445,8 +1445,7 @@ function refreshActiveKeyringCaches(): void {
 watch(
   [() => workspace.activeWorkspaceId, () => workspace.snapshotRevision],
   ([nextWsId], prevTuple) => {
-    const prevWsId = prevTuple ? prevTuple[0] : undefined
-    if (nextWsId !== prevWsId) {
+    if (prevTuple && nextWsId !== prevTuple[0]) {
       bank.resetForWorkspace()
     }
     dsSecretOpSeq += 1
