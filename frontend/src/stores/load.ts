@@ -34,6 +34,7 @@ export const useLoadStore = defineStore('load', () => {
   let launchAttemptSeq = 0
   let currentStreamToken = 0
   let activeStreamRunId: string | null = null
+  let pendingStopStream: { token: number; runId: string } | null = null
   let syncSeq = 0
   let reportsSeq = 0
   let reportDetailSeq = 0
@@ -72,6 +73,7 @@ export const useLoadStore = defineStore('load', () => {
     launchAttemptSeq += 1
     currentStreamToken = 0
     activeStreamRunId = null
+    pendingStopStream = null
     syncSeq += 1
     reportsSeq += 1
     reportDetailSeq += 1
@@ -230,6 +232,7 @@ export const useLoadStore = defineStore('load', () => {
     const gen = workspaceGeneration
     const attemptToken = ++launchAttemptSeq
     currentStreamToken = attemptToken
+    pendingStopStream = null
     syncSeq += 1
     starting.value = true
     lastError.value = null
@@ -240,11 +243,16 @@ export const useLoadStore = defineStore('load', () => {
     let streamFinished = false
 
     const handleStreamEvent = (event: LoadStreamEvent): void => {
-      if (
-        gen !== workspaceGeneration ||
-        workspace.activeWorkspaceId !== wsId ||
-        currentStreamToken !== attemptToken
-      ) {
+      if (gen !== workspaceGeneration || workspace.activeWorkspaceId !== wsId) {
+        return
+      }
+      const matchesActive = currentStreamToken === attemptToken
+      const matchesPendingStop =
+        pendingStopStream !== null &&
+        pendingStopStream.token === attemptToken &&
+        event.run_id === pendingStopStream.runId &&
+        (event.type === 'stopped' || event.type === 'completed' || event.type === 'failed')
+      if (!matchesActive && !matchesPendingStop) {
         return
       }
 
@@ -275,20 +283,25 @@ export const useLoadStore = defineStore('load', () => {
           break
         }
         case 'completed': {
-          if (activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
+          if (matchesActive && activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
             return
           }
           streamFinished = true
           lastCompletedReport.value = event.report
           mainBankWarnings.value = [...event.main_bank_ops_warning]
-          activeRun.value = null
-          activeStreamRunId = null
-          currentStreamToken = 0
+          if (matchesPendingStop) {
+            pendingStopStream = null
+          }
+          if (matchesActive) {
+            activeRun.value = null
+            activeStreamRunId = null
+            currentStreamToken = 0
+          }
           void refreshReports(planId)
           break
         }
         case 'stopped': {
-          if (activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
+          if (matchesActive && activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
             return
           }
           streamFinished = true
@@ -296,20 +309,30 @@ export const useLoadStore = defineStore('load', () => {
             lastCompletedReport.value = event.report
             void refreshReports(planId)
           }
-          activeRun.value = null
-          activeStreamRunId = null
-          currentStreamToken = 0
+          if (matchesPendingStop) {
+            pendingStopStream = null
+          }
+          if (matchesActive) {
+            activeRun.value = null
+            activeStreamRunId = null
+            currentStreamToken = 0
+          }
           break
         }
         case 'failed': {
-          if (activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
+          if (matchesActive && activeStreamRunId !== null && event.run_id !== activeStreamRunId) {
             return
           }
           streamFinished = true
-          lastError.value = parseHostError(event.error)
-          activeRun.value = null
-          activeStreamRunId = null
-          currentStreamToken = 0
+          if (matchesPendingStop) {
+            pendingStopStream = null
+          }
+          if (matchesActive) {
+            lastError.value = parseHostError(event.error)
+            activeRun.value = null
+            activeStreamRunId = null
+            currentStreamToken = 0
+          }
           break
         }
       }
@@ -405,6 +428,16 @@ export const useLoadStore = defineStore('load', () => {
       const stopped = await client.loadStop(current.run_id)
       if (gen !== workspaceGeneration) return false
       if (stopped && activeRun.value?.run_id === current.run_id) {
+        const hadActiveStream =
+          currentStreamToken !== 0 && activeStreamRunId === current.run_id
+        if (hadActiveStream) {
+          pendingStopStream = {
+            token: currentStreamToken,
+            runId: current.run_id,
+          }
+        } else {
+          void refreshReports(current.plan_id)
+        }
         activeRun.value = null
         activeStreamRunId = null
         currentStreamToken = 0

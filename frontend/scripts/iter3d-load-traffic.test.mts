@@ -815,9 +815,33 @@ test('load store handles streamed runs, non-loopback confirmation, reports compa
   assert.deepEqual(load.liveTicks, [])
   assert.deepEqual(load.csvPreviewsByKey, {})
 
-  // 8. Stopped & failed stream events
+  // 8. Stopped & failed stream events (including async Stopped report arriving AFTER stopActiveRun resolves)
   await load.startLoadRun('order-baseline', 'local-mock', true)
   assert.equal(load.activeRun?.run_id, 'run-live-1')
+  const firstRunChannel = deferredStartChannel
+  const stoppedOk = await load.stopActiveRun()
+  assert.equal(stoppedOk, true)
+  assert.equal(load.activeRun, null)
+  firstRunChannel?.onmessage?.({
+    type: 'stopped',
+    run_id: 'run-live-1',
+    report: makeSampleReport('rep-stopped-partial'),
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(load.lastCompletedReport?.report_id, 'rep-stopped-partial')
+  assert.equal(load.reportSummaries.length, 1)
+
+  // Stopping and immediately launching a new run discards the stale prior stream's late Stopped event
+  await load.startLoadRun('order-baseline', 'local-mock', true)
+  const stoppedChan = deferredStartChannel
+  await load.stopActiveRun()
+  await load.startLoadRun('order-baseline', 'local-mock', true)
+  stoppedChan?.onmessage?.({
+    type: 'stopped',
+    run_id: 'run-live-1',
+    report: makeSampleReport('rep-stale-after-restart'),
+  })
+  assert.equal(load.lastCompletedReport, null)
   deferredStartChannel?.onmessage?.({
     type: 'stopped',
     run_id: 'run-live-1',
