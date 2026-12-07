@@ -14,6 +14,8 @@ import {
 } from 'lucide-vue-next'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
 import DataBankWorkbenchPane from './components/bank/DataBankWorkbenchPane.vue'
+import LoadNonLoopbackConfirmModal from './components/load/LoadNonLoopbackConfirmModal.vue'
+import LoadRunnerWorkbenchPane from './components/load/LoadRunnerWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
@@ -25,7 +27,6 @@ import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.
 import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
 import CollectionSidebar from './components/workbench/CollectionSidebar.vue'
-import ModulePlaceholderPane from './components/workbench/ModulePlaceholderPane.vue'
 import StatusBar from './components/workbench/StatusBar.vue'
 import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
 import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
@@ -33,6 +34,7 @@ import { setLocale as setI18nLocale } from './i18n/index.ts'
 import { hostClient, isTauriRuntime } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
 import { useDebugStore } from './stores/debug.ts'
+import { useLoadStore } from './stores/load.ts'
 import { useScenariosStore } from './stores/scenarios.ts'
 import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
@@ -55,6 +57,7 @@ const debug = useDebugStore()
 const sync = useSyncStore()
 const bank = useBankStore()
 const scenarios = useScenariosStore()
+const load = useLoadStore()
 
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
@@ -108,7 +111,11 @@ const quickCreateProtocols: Array<{
 ]
 
 function hasBlockingModalOpen(): boolean {
-  return workbench.hasOpenModal || Boolean(workspace.portConflict)
+  return (
+    workbench.hasOpenModal ||
+    Boolean(workspace.portConflict) ||
+    Boolean(load.pendingNonLoopbackConfirm)
+  )
 }
 
 function applyThemeAttr(nextTheme: 'dark' | 'light'): void {
@@ -151,6 +158,7 @@ watch(
       sync.syncFromActiveWorkspace()
       bank.resetForWorkspace()
       scenarios.resetForWorkspace()
+      load.resetForWorkspace()
     }
   },
 )
@@ -411,7 +419,7 @@ function badgeForApi(api: ApiSpec) {
         <ScenarioWorkbenchPane v-else-if="workbench.activeModule === 'scenarios'" />
 
         <!-- Load Runner Module -->
-        <ModulePlaceholderPane v-else-if="workbench.activeModule === 'load'" />
+        <LoadRunnerWorkbenchPane v-else-if="workbench.activeModule === 'load'" />
 
         <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
         <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">
@@ -579,6 +587,7 @@ function badgeForApi(api: ApiSpec) {
     <SettingsModal />
     <ImportExportModal />
     <EnvironmentManagerModal />
+    <LoadNonLoopbackConfirmModal />
   </div>
 </template>
 
