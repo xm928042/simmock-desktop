@@ -7,19 +7,17 @@ import {
   ChevronDown,
   ChevronUp,
   Folder,
-  Radio,
-  Trash2,
-  X,
 } from 'lucide-vue-next'
+import LiveTrafficDrawer from '../traffic/LiveTrafficDrawer.vue'
+import { useLoadStore } from '../../stores/load.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
-import type { MockMatchSource, ProtocolKind } from '../../types/host.ts'
-import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const load = useLoadStore()
 
 const isResizing = ref(false)
 let startY = 0
@@ -36,50 +34,21 @@ const runningPortsText = computed(() => {
 
 const workspacePath = computed(() => workspace.snapshot?.record.root_path ?? '')
 
-function formatTimestamp(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  const hh = String(date.getHours()).padStart(2, '0')
-  const mm = String(date.getMinutes()).padStart(2, '0')
-  const ss = String(date.getSeconds()).padStart(2, '0')
-  const ms = String(date.getMilliseconds()).padStart(3, '0')
-  return `${hh}:${mm}:${ss}.${ms}`
+const latestLoadTick = computed(() => {
+  const ticks = load.liveTicks
+  return ticks.length > 0 ? ticks[ticks.length - 1] : null
+})
+
+function formatRps(rps: number): string {
+  if (!Number.isFinite(rps) || rps < 0) return '0'
+  return rps >= 100 ? String(Math.round(rps)) : rps.toFixed(1)
 }
 
-function statusCodeClass(status: number): string {
-  if (status >= 200 && status < 300) return 'status-code--ok'
-  if (status >= 300 && status < 400) return 'status-code--redirect'
-  if (status >= 400 && status < 500) return 'status-code--client'
-  if (status >= 500) return 'status-code--server'
-  return ''
-}
-
-function sourceLabel(source: MockMatchSource): string {
-  switch (source) {
-    case 'stub':
-      return t('workbench.trafficSourceStub')
-    case 'proxy':
-      return t('workbench.trafficSourceProxy')
-    case 'miss':
-    default:
-      return t('workbench.trafficSourceMiss')
+function handleOpenLoadRunner(): void {
+  workbench.setActiveModule('load')
+  if (load.activeRun?.plan_id) {
+    load.selectPlan(load.activeRun.plan_id)
   }
-}
-
-function sourceClass(source: MockMatchSource): string {
-  switch (source) {
-    case 'stub':
-      return 'source-pill--stub'
-    case 'proxy':
-      return 'source-pill--proxy'
-    case 'miss':
-    default:
-      return 'source-pill--miss'
-  }
-}
-
-function badgeForTraffic(protocol: ProtocolKind, method: string) {
-  return protocolDisplayBadge(protocol, method)
 }
 
 function onDrawerResizeStart(event: MouseEvent): void {
@@ -110,7 +79,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="status-shell">
-    <!-- Built-in Collapsible Live Traffic Preview Drawer -->
+    <!-- Built-in Collapsible Live Traffic Drawer -->
     <section
       v-if="workbench.trafficDrawerOpen"
       class="traffic-drawer"
@@ -122,83 +91,7 @@ onBeforeUnmount(() => {
         :class="{ 'is-dragging': isResizing }"
         @mousedown.prevent="onDrawerResizeStart"
       />
-
-      <div class="traffic-header">
-        <div class="traffic-header-left">
-          <Activity :size="14" class="traffic-title-icon" />
-          <span class="traffic-title">{{ t('traffic.title') }}</span>
-          <span class="traffic-count sm-mono">
-            {{ t('api.streamCount', { n: workbench.liveTraffic.length }) }}
-          </span>
-        </div>
-
-        <div class="traffic-header-right">
-          <button
-            type="button"
-            class="sm-btn sm-btn--ghost sm-btn--sm"
-            :disabled="workbench.liveTraffic.length === 0"
-            @click="workbench.clearLiveTraffic()"
-          >
-            <Trash2 :size="12" />
-            <span>{{ t('traffic.clear') }}</span>
-          </button>
-          <button
-            type="button"
-            class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-            :aria-label="t('workbench.tabClose')"
-            @click="workbench.toggleTrafficDrawer(false)"
-          >
-            <X :size="13" />
-          </button>
-        </div>
-      </div>
-
-      <div class="traffic-body sm-scroll">
-        <div v-if="workbench.liveTraffic.length === 0" class="sm-empty-state traffic-empty">
-          <Radio :size="20" class="empty-icon" />
-          <span>{{ t('traffic.empty') }}</span>
-        </div>
-
-        <table v-else class="sm-table traffic-table">
-          <thead>
-            <tr>
-              <th class="col-time">{{ t('workbench.trafficTime') }}</th>
-              <th class="col-method">{{ t('workbench.trafficMethod') }}</th>
-              <th class="col-path">{{ t('workbench.trafficPath') }}</th>
-              <th class="col-status">{{ t('workbench.trafficStatus') }}</th>
-              <th class="col-source">{{ t('workbench.trafficSource') }}</th>
-              <th class="col-latency">{{ t('workbench.trafficLatency') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in workbench.liveTraffic" :key="item.event.id">
-              <td class="col-time sm-mono">{{ formatTimestamp(item.event.timestamp_utc) }}</td>
-              <td class="col-method">
-                <span
-                  class="sm-proto-badge sm-proto-badge--sm"
-                  :class="`sm-proto-badge--${badgeForTraffic(item.event.protocol, item.event.method).tone}`"
-                >
-                  {{ badgeForTraffic(item.event.protocol, item.event.method).label }}
-                </span>
-              </td>
-              <td class="col-path sm-mono" :title="item.event.path">
-                <span class="path-ellipsis">{{ item.event.path }}</span>
-              </td>
-              <td class="col-status sm-mono">
-                <span class="status-code" :class="statusCodeClass(item.event.status_code)">
-                  {{ item.event.status_code }}
-                </span>
-              </td>
-              <td class="col-source">
-                <span class="source-pill" :class="sourceClass(item.event.match_source)">
-                  {{ sourceLabel(item.event.match_source) }}
-                </span>
-              </td>
-              <td class="col-latency sm-mono">{{ item.event.latency_ms }} ms</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <LiveTrafficDrawer />
     </section>
 
     <!-- Bottom 26px Status Bar -->
@@ -243,14 +136,43 @@ onBeforeUnmount(() => {
 
       <div class="status-right">
         <button
+          v-if="load.activeRun"
+          type="button"
+          class="status-btn status-load-btn"
+          :title="t('statusBar.loadOpenTooltip')"
+          @click="handleOpenLoadRunner"
+        >
+          <span class="sm-status-dot sm-status-dot--running" />
+          <span class="sm-mono truncate status-load-plan">
+            {{ t('statusBar.loadRunning', { plan: load.activeRun.plan_id }) }}
+          </span>
+          <span v-if="latestLoadTick" class="status-load-metrics sm-mono">
+            {{
+              t('statusBar.loadMetrics', {
+                rps: formatRps(latestLoadTick.rps),
+                vus: latestLoadTick.active_vus,
+              })
+            }}
+          </span>
+        </button>
+
+        <button
           type="button"
           class="status-btn status-traffic-btn"
           :class="{ 'is-open': workbench.trafficDrawerOpen }"
+          :aria-expanded="workbench.trafficDrawerOpen"
           :title="`${t('nav.traffic')} (${trafficShortcut})`"
           @click="workbench.toggleTrafficDrawer()"
         >
           <Activity :size="12" />
           <span>{{ t('workbench.statusLiveTraffic', { n: workbench.liveTraffic.length }) }}</span>
+          <span v-if="workbench.liveTrafficPaused" class="status-paused-pill sm-mono">
+            {{
+              workbench.bufferedLiveTraffic.length > 0
+                ? t('statusBar.trafficBufferedBadge', { n: workbench.bufferedLiveTraffic.length })
+                : t('statusBar.trafficPausedBadge')
+            }}
+          </span>
           <kbd class="status-kbd sm-mono">{{ trafficShortcut }}</kbd>
           <ChevronDown v-if="workbench.trafficDrawerOpen" :size="12" />
           <ChevronUp v-else :size="12" />
@@ -283,135 +205,6 @@ onBeforeUnmount(() => {
   top: 0;
   left: 0;
   right: 0;
-}
-
-.traffic-header {
-  height: 32px;
-  flex: 0 0 32px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--sm-wb-border);
-  background: var(--sm-wb-panel-alt);
-}
-
-.traffic-header-left,
-.traffic-header-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.traffic-title-icon {
-  color: var(--sm-wb-accent);
-}
-
-.traffic-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--sm-wb-text);
-}
-
-.traffic-count {
-  font-size: 11px;
-  color: var(--sm-wb-text-muted);
-}
-
-.traffic-body {
-  flex: 1 1 auto;
-  overflow: auto;
-  user-select: text;
-}
-
-.traffic-empty {
-  height: 100%;
-  font-size: 12px;
-}
-
-.empty-icon {
-  color: var(--sm-wb-text-muted);
-}
-
-.traffic-table {
-  table-layout: fixed;
-}
-
-.col-time {
-  width: 104px;
-  color: var(--sm-wb-text-muted);
-  font-size: 11px;
-}
-
-.col-method {
-  width: 78px;
-}
-
-.col-path {
-  width: auto;
-}
-
-.path-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.col-status {
-  width: 74px;
-  font-weight: 600;
-}
-
-.col-source {
-  width: 84px;
-}
-
-.col-latency {
-  width: 86px;
-  text-align: right;
-  color: var(--sm-wb-text-secondary);
-}
-
-.status-code--ok {
-  color: var(--sm-wb-success);
-}
-
-.status-code--redirect {
-  color: var(--sm-wb-accent);
-}
-
-.status-code--client {
-  color: var(--sm-wb-warning);
-}
-
-.status-code--server {
-  color: var(--sm-wb-danger);
-}
-
-.source-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--sm-wb-radius-xs);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.source-pill--stub {
-  background: var(--sm-wb-success-soft);
-  color: var(--sm-wb-success);
-}
-
-.source-pill--proxy {
-  background: var(--sm-wb-accent-soft);
-  color: var(--sm-wb-accent);
-}
-
-.source-pill--miss {
-  background: var(--sm-wb-warning-soft);
-  color: var(--sm-wb-warning);
 }
 
 .status-bar {
@@ -507,9 +300,40 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
 }
 
+.status-load-btn {
+  background: var(--sm-wb-success-soft);
+  color: var(--sm-wb-success);
+  border: 1px solid var(--sm-wb-success-border);
+  max-width: 280px;
+}
+
+.status-load-btn:hover {
+  background: var(--sm-wb-success-border);
+  color: var(--sm-wb-text);
+}
+
+.status-load-plan {
+  max-width: 140px;
+}
+
+.status-load-metrics {
+  padding-left: 4px;
+  border-left: 1px solid var(--sm-wb-success-border);
+  font-weight: 600;
+}
+
 .status-traffic-btn.is-open {
   background: var(--sm-wb-accent-soft);
   color: var(--sm-wb-accent);
+}
+
+.status-paused-pill {
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  background: var(--sm-wb-warning-soft);
+  color: var(--sm-wb-warning);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .status-kbd {

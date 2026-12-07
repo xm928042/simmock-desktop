@@ -38,6 +38,8 @@ export const useTrafficStore = defineStore('traffic', () => {
   }
 
   function clearSchemaDiff(): void {
+    diffSeq += 1
+    diffing.value = false
     schemaDiffResult.value = null
   }
 
@@ -127,6 +129,7 @@ export const useTrafficStore = defineStore('traffic', () => {
   }
 
   async function templatizePayload(inputJson: JsonValue): Promise<TemplatizeResult | null> {
+    const wsId = workspace.activeWorkspaceId
     const gen = workspaceGeneration
     const seq = ++templatizeSeq
     templatizing.value = true
@@ -134,12 +137,12 @@ export const useTrafficStore = defineStore('traffic', () => {
 
     try {
       const result = await client.matcherTemplatize({ input: inputJson })
-      if (gen !== workspaceGeneration || seq !== templatizeSeq) {
+      if (gen !== workspaceGeneration || workspace.activeWorkspaceId !== wsId || seq !== templatizeSeq) {
         return null
       }
       return result
     } catch (err: unknown) {
-      if (gen === workspaceGeneration && seq === templatizeSeq) {
+      if (gen === workspaceGeneration && workspace.activeWorkspaceId === wsId && seq === templatizeSeq) {
         lastError.value = parseHostError(err)
       }
       return null
@@ -155,6 +158,7 @@ export const useTrafficStore = defineStore('traffic', () => {
     actualJson: JsonValue,
     reportExtraFields = true,
   ): Promise<SchemaDiffResult | null> {
+    const wsId = workspace.activeWorkspaceId
     const gen = workspaceGeneration
     const seq = ++diffSeq
     diffing.value = true
@@ -166,13 +170,13 @@ export const useTrafficStore = defineStore('traffic', () => {
         actual: actualJson,
         options: { report_extra_fields: reportExtraFields },
       })
-      if (gen !== workspaceGeneration || seq !== diffSeq) {
+      if (gen !== workspaceGeneration || workspace.activeWorkspaceId !== wsId || seq !== diffSeq) {
         return null
       }
       schemaDiffResult.value = result
       return result
     } catch (err: unknown) {
-      if (gen === workspaceGeneration && seq === diffSeq) {
+      if (gen === workspaceGeneration && workspace.activeWorkspaceId === wsId && seq === diffSeq) {
         lastError.value = parseHostError(err)
       }
       return null

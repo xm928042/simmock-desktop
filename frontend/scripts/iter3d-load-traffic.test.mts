@@ -923,4 +923,52 @@ test('traffic store queries/clears persisted logs, runs templatize/schemaDiff, a
   const slowOut = await slowQuery
   assert.deepEqual(slowOut, [])
   assert.equal(traffic.persistedLogs.length, 0)
+
+  // In-flight computeSchemaDiff discarded after clearSchemaDiff() and workspace reset
+  let deferredDiffResolve: ((res: { clean: boolean; diff_count: number; diffs: [] }) => void) | null = null
+  let deferredTmplResolve: ((res: Record<string, unknown>) => void) | null = null
+  let lastQueryFilter: Record<string, unknown> | null = null
+  const raceTransport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.matcherSchemaDiff) {
+        return new Promise<T>((resolve) => {
+          deferredDiffResolve = (r) => resolve(r as T)
+        })
+      }
+      if (cmd === HOST_IPC_COMMANDS.matcherTemplatize) {
+        return new Promise<T>((resolve) => {
+          deferredTmplResolve = (r) => resolve(r as T)
+        })
+      }
+      if (cmd === HOST_IPC_COMMANDS.mockLogsQuery) {
+        lastQueryFilter = (args?.query as Record<string, unknown>) ?? null
+        return cloneJson(logs) as T
+      }
+      return demoTransport.invoke<T>(cmd, args)
+    },
+    createChannel: demoTransport.createChannel,
+    listen: demoTransport.listen,
+  }
+
+  traffic.setClient(new HostClient(raceTransport))
+  const pendingDiff = traffic.computeSchemaDiff({ id: 1 }, { id: 'x' })
+  assert.equal(traffic.diffing, true)
+  traffic.clearSchemaDiff()
+  assert.equal(traffic.diffing, false)
+  assert.equal(traffic.schemaDiffResult, null)
+  deferredDiffResolve?.({ clean: false, diff_count: 1, diffs: [] })
+  assert.equal(await pendingDiff, null)
+  assert.equal(traffic.schemaDiffResult, null)
+
+  // Multi-word persisted search query passes through untouched without client mis-filtering
+  await traffic.queryPersistedLogs({ search: 'GET /api/orders', limit: 200, offset: 0 })
+  assert.equal(lastQueryFilter?.search, 'GET /api/orders')
+
+  // In-flight templatizePayload discarded when workspace resets
+  const pendingTmpl = traffic.templatizePayload({ email: 'a@b.com' })
+  assert.equal(traffic.templatizing, true)
+  traffic.resetForWorkspace()
+  assert.equal(traffic.templatizing, false)
+  deferredTmplResolve?.({ email: '${faker.email()}' })
+  assert.equal(await pendingTmpl, null)
 })
