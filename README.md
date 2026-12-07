@@ -1,5 +1,7 @@
 # SimMock Desktop
 
+[English](README.en.md) | 简体中文
+
 **SimMock Desktop** 是一个开源、跨平台的多协议本地 API 调试、动态 Mock 与性能压测桌面工作台，基于 **Rust + Tauri + `simmock-core` + Vue 3 (TypeScript)** 从零构建。
 
 > **定位与协作**：`SimMock Desktop` 既是可完全离线独立运行的 Git 友好桌面工作台，也可作为 **SimMock Server** 的本地伴侣端（Local Companion），支持 Local / Server 双轨环境三路哈希同步。
@@ -13,7 +15,7 @@
   - 工作区目录中的纯文本 JSON / `.proto` 资产是唯一真源（便于 Git 版本控制与团队 Code Review）。
   - 应用私有 SQLite（WAL 模式）仅用于高速搜索索引缓存、实时流量与请求日志、Stub 快照历史（最多保留 50 份）及三路同步基线。
 - **独立轻量压测子进程隔离**：
-  - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅。
+  - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker --stdio-ipc` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅；工作区目录与计划模型亦直接兼容 `simmock-cli load --remote-workers` 分布式集群压测与 `simmock-cli worker --grpc-listen` 无头节点。
 - **全新自研类 Postman 五区工作台前端 (`frontend/`)**：
   - 采用 **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor**，100% 原生自研轻量组件，无重型第三方 UI 框架包袱。
   - **多协议调试与动态 Mock 融合工作台 (`Collections`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、Stub 分身规则与模板预览、`Schema Diff` 及一键 `Templatize`。
@@ -62,5 +64,6 @@ cargo test
 
 ## 文档
 
+- 英文 README：[README.en.md](README.en.md)
 - 用户手册：[docs/USER_MANUAL.md](docs/USER_MANUAL.md)
 - 设计系统规范：[design-system/simmock-desktop/MASTER.md](design-system/simmock-desktop/MASTER.md)

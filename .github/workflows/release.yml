@@ -3,65 +3,73 @@ name: Release Desktop Build
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build-desktop:
+    name: Release (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-14
             target: aarch64-apple-darwin
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-
     runs-on: ${{ matrix.os }}
-
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install Linux system dependencies
+      - name: Install Linux webkit & desktop system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - uses: actions/setup-python@v5
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          python-version: '3.13'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: "22"
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install Python engine & sidecar build deps
-        run: |
-          python -m pip install --upgrade pip pyinstaller
-          python -m pip install -e ./packages/simmock-engine -e ./sidecar
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+          workspaces: src-tauri -> target
 
-      - name: Build PyInstaller sidecar binary
-        run: python sidecar/build_sidecar.py --target ${{ matrix.target }}
+      - name: Install isolated simmock-cli load worker
+        run: >
+          cargo install --git https://github.com/xm928042/simmock-core.git
+          --rev 3c8cbff620cf598841cfb24cfb7d81693eee5afb simmock-cli --locked
 
-      - name: Build Frontend
+      - name: Verify and build Frontend
         working-directory: frontend
         run: |
           npm ci
+          npm run typecheck
           npm test
           npm run build
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit & integration tests
         working-directory: src-tauri
         run: cargo test --locked
 
@@ -71,6 +79,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: 'SimMock Desktop v__VERSION__'
+          releaseName: "SimMock Desktop v__VERSION__"
           releaseDraft: true
           args: --target ${{ matrix.target }}
