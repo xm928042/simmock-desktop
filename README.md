@@ -20,6 +20,8 @@
   - **双轨环境与三路同步冲突对比 (`Environment Manager` & `Sync & History`)**：区分 `Local`（个人）与 `Server`（团队）环境作用域；支持与 SimMock Server 进行五态三路哈希对比、行级 Diff 裁决（保留本地 / 采用远端）及原子的 `sync_commit_resolution` 基线推进，默认跳过个人 `Local` 环境并强制保护 `managed_by_server` 服务端只读数据源预设。
   - **数据银行工作台 (`Data Bank`)**：管理 MySQL / PostgreSQL / SQLite / Redis 数据源（含一键连通性探测）、多作用域共享变量（`global` / `api` / `scenario`）以及只读默认 SQL / Redis 操作与实时变量捕获预览。
   - **三段式场景编排画布 (`Scenarios`)**：可视化 `Setup` → `Main` → `Teardown` 三段泳道拖拽/跨阶段迁移编排，实时监测并高危提示 `Main` 阶段包含数据库/Redis 操作的隐患，提供步骤级耗时、断言明细与提取变量诊断。
+  - **独立子进程性能压测工作台 (`Load Runner`)**：支持 `fixed_vu` / `constant_rps` / `ramping` / `spike` 四种加压曲线预览、CSV 参数化资产预览与上传、13 项 SLA 规则校验、非回环目标二次安全确认流（`desktop.load_confirm_required`）、每秒实时 KPI 与 SVG 双图监控、以及历史压测报告检索与基线对比。
+  - **可折叠实时流量与持久化日志抽屉 (`Live Traffic & SQLite WAL`)**：支持实时流量暂停/缓冲与 SQLite WAL 持久化日志检索、协议/命中来源/状态分档/关键字四维筛选、分栏详情检视（含响应 `Schema Diff`）、一键复制 `cURL`、`Save as Stub` 及 `Templatize` 动态模板化生成 Stub。
   - 遵循 Dark-First 与高对比度 Light 双主题令牌体系（`Inter` + `JetBrains Mono`），所有核心前景色与协议徽标满足 WCAG >= 4.5:1。
 
 ## 安全模型

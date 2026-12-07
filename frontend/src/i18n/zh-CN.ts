@@ -414,6 +414,7 @@ export default {
     commandNewQuickTab: '新建快速调试标签页',
     commandOpenEnvManager: '打开双轨环境与密钥管理器',
     commandGoScenarios: '跳转：三段式场景编排 (Scenarios)',
+    commandGoLoad: '跳转：性能压测工作台 (Load Runner)',
     commandGoBank: '跳转：数据银行 (Data Bank)',
     commandGoSync: '跳转：三路同步与冲突对比 (Sync)',
     noRegisteredWorkspaces: '暂无已注册工作区',

@@ -414,6 +414,7 @@ export default {
     commandNewQuickTab: 'New Quick Request Tab',
     commandOpenEnvManager: 'Open Dual-Track Environment Manager',
     commandGoScenarios: 'Go to Scenarios Workbench (Setup / Main / Teardown)',
+    commandGoLoad: 'Go to Load Runner Workbench',
     commandGoBank: 'Go to Data Bank Manager',
     commandGoSync: 'Go to Three-Way Sync & Conflict Diff',
     noRegisteredWorkspaces: 'No workspaces registered yet',

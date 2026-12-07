@@ -38,6 +38,7 @@ import { useLoadStore } from './stores/load.ts'
 import { useScenariosStore } from './stores/scenarios.ts'
 import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
+import { useTrafficStore } from './stores/traffic.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 import type { ApiSpec, ProtocolKind, UnlistenFn } from './types/host.ts'
@@ -58,6 +59,7 @@ const sync = useSyncStore()
 const bank = useBankStore()
 const scenarios = useScenariosStore()
 const load = useLoadStore()
+const traffic = useTrafficStore()
 
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
@@ -159,6 +161,7 @@ watch(
       bank.resetForWorkspace()
       scenarios.resetForWorkspace()
       load.resetForWorkspace()
+      traffic.resetForWorkspace()
     }
   },
 )

@@ -6,6 +6,7 @@ import {
   ArrowLeftRight,
   Check,
   Database,
+  Gauge,
   GitBranch,
   Languages,
   Play,
@@ -209,6 +210,16 @@ const allCommands = computed<CommandEntry[]>(() => {
         keywords: `scenario setup main teardown steps ${t('workbench.commandGoScenarios')}`.toLowerCase(),
         run: () => {
           workbench.setActiveModule('scenarios')
+        },
+      },
+      {
+        id: 'action:module-load',
+        group: 'actions',
+        title: t('workbench.commandGoLoad'),
+        icon: Gauge,
+        keywords: `load stress benchmark vu rps sla csv worker report ${t('workbench.commandGoLoad')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('load')
         },
       },
       {
