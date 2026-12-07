@@ -2,6 +2,7 @@ import {
   LOAD_REPORT_FORMAT,
   PROJECT_FORMAT,
   type ApiSpec,
+  type AssetManifestEntry,
   type ExampleStub,
   type ImportFormat,
   type ImportReport,
@@ -17,6 +18,7 @@ import {
   type ActiveLoadRunSummary,
   type BankOperationExecuteRequest,
   type BankOperationResult,
+  type CsvAssetPreview,
   type DataSourceHealthReport,
   type DebugGraphQlRequest,
   type DebugGraphQlResult,
@@ -70,11 +72,11 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (54 canonical + 4 secret aliases = 58 in Rust)
+// Canonical IPC Command Registry (56 canonical + 4 secret aliases = 60 in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
-  // Workspace Management (11)
+  // Workspace Management (13)
   workspaceList: 'workspace_list',
   workspaceOpen: 'workspace_open',
   workspaceCreate: 'workspace_create',
@@ -86,6 +88,8 @@ export const HOST_IPC_COMMANDS = {
   workspaceSearch: 'workspace_search',
   workspaceExportBundle: 'workspace_export_bundle',
   workspaceImportContent: 'workspace_import_content',
+  workspacePreviewCsvAsset: 'workspace_preview_csv_asset',
+  workspaceSaveCsvAsset: 'workspace_save_csv_asset',
   // Mock Server & Example Snapshots (8)
   mockStart: 'mock_start',
   mockStop: 'mock_stop',
@@ -213,6 +217,12 @@ function detectPlatformOs(): PlatformOs {
 function canonicalApiKey(api: Pick<ApiSpec, 'method' | 'path'>): string {
   return `${api.method.toUpperCase()}:${api.path}`
 }
+
+const DEMO_USERS_CSV =
+  'user_id,email,tier\n1001,alice@example.com,gold\n1002,bob@example.com,silver\n1003,carol@example.com,bronze\n'
+
+const MAX_DEMO_CSV_PREVIEW_BYTES = 256 * 1024
+const MAX_DEMO_CSV_ASSET_BYTES = 5 * 1024 * 1024
 
 function buildDemoProtoSource(): string {
   return [
@@ -630,6 +640,14 @@ function buildDemoProject(): SimMockProjectEnvelope {
         size_bytes: 256,
         mime_type: 'text/plain',
       },
+      {
+        asset_key: 'users_csv',
+        kind: 'dataset_csv',
+        relative_path: 'datasets/users.csv',
+        sha256: 'demo-users-csv-sha256',
+        size_bytes: new TextEncoder().encode(DEMO_USERS_CSV).byteLength,
+        mime_type: 'text/csv',
+      },
     ],
   }
 }
@@ -862,6 +880,144 @@ interface DemoWorkspaceEntry {
   logs: RequestLogRecord[]
   versions: ExampleVersionRecord[]
   reports: LoadReportEnvelope[]
+  csvAssets: Map<string, string>
+}
+
+async function computeDemoSha256Hex(content: string): Promise<string> {
+  const bytes = new TextEncoder().encode(content)
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+  }
+  return demoStableHash(content).padEnd(64, '0').slice(0, 64)
+}
+
+function sanitizeDemoCsvFilename(raw: string): string {
+  const trimmed = raw.trim()
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    /[\u0000-\u001f\u007f]/.test(trimmed) ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(trimmed)
+  ) {
+    throw hostError(
+      'desktop.invalid_input',
+      `非法的 CSV 文件名 \`${raw}\``,
+      `Invalid CSV filename \`${raw}\``,
+    )
+  }
+  const normalized = trimmed.includes('.') ? trimmed : `${trimmed}.csv`
+  if (!normalized.toLowerCase().endsWith('.csv') || normalized.length <= 4 || normalized.length > 128) {
+    throw hostError(
+      'desktop.invalid_input',
+      `CSV 文件名 \`${raw}\` 必须以 .csv 结尾`,
+      `CSV filename \`${raw}\` must end with .csv`,
+    )
+  }
+  return normalized
+}
+
+function parseDemoCsvPreview(
+  raw: string,
+  maxRows: number,
+): { headers: string[]; rows: string[][]; truncated: boolean; sizeBytes: number } {
+  const encoder = new TextEncoder()
+  const rawBytes = encoder.encode(raw)
+  const sizeBytes = rawBytes.byteLength
+  const byteTruncated = sizeBytes > MAX_DEMO_CSV_PREVIEW_BYTES
+  let text = raw
+  if (byteTruncated) {
+    const sliced = rawBytes.slice(0, MAX_DEMO_CSV_PREVIEW_BYTES)
+    text = new TextDecoder('utf-8', { fatal: false }).decode(sliced)
+    const lastNl = text.lastIndexOf('\n')
+    if (lastNl >= 0) {
+      text = text.slice(0, lastNl)
+    }
+  }
+  if (text.startsWith('\uFEFF')) {
+    text = text.slice(1)
+  }
+
+  let headers: string[] | null = null
+  const rows: string[][] = []
+  let hasMoreRows = false
+  let i = 0
+
+  while (i < text.length) {
+    const fields: string[] = []
+    let field = ''
+    let inQuotes = false
+    let atFieldStart = true
+    let rowHadQuotes = false
+    let terminatedByNewline = false
+
+    while (i < text.length) {
+      const ch = text[i]
+      i += 1
+      if (inQuotes) {
+        if (ch === '"') {
+          if (i < text.length && text[i] === '"') {
+            field += '"'
+            i += 1
+          } else {
+            inQuotes = false
+          }
+        } else {
+          field += ch
+        }
+      } else if (atFieldStart && ch === '"') {
+        inQuotes = true
+        atFieldStart = false
+        rowHadQuotes = true
+      } else if (ch === ',') {
+        fields.push(field)
+        field = ''
+        atFieldStart = true
+      } else if (ch === '\r') {
+        if (i < text.length && text[i] === '\n') {
+          i += 1
+        }
+        fields.push(field)
+        terminatedByNewline = true
+        break
+      } else if (ch === '\n') {
+        fields.push(field)
+        terminatedByNewline = true
+        break
+      } else {
+        atFieldStart = false
+        field += ch
+      }
+    }
+
+    if (!terminatedByNewline && (!atFieldStart || fields.length > 0 || rowHadQuotes)) {
+      fields.push(field)
+    }
+
+    const isEmpty = fields.length === 0 || (fields.length === 1 && fields[0] === '' && !rowHadQuotes)
+    if (isEmpty) continue
+
+    if (headers === null) {
+      headers = fields
+    } else if (rows.length < maxRows) {
+      rows.push(fields)
+    } else {
+      hasMoreRows = true
+      break
+    }
+  }
+
+  return {
+    headers: headers ?? [],
+    rows,
+    truncated: byteTruncated || hasMoreRows,
+    sizeBytes,
+  }
 }
 
 export function createBrowserDemoTransport(): HostTransport {
@@ -902,6 +1058,7 @@ export function createBrowserDemoTransport(): HostTransport {
     logs: [],
     versions: [],
     reports: [],
+    csvAssets: new Map<string, string>([['datasets/users.csv', DEMO_USERS_CSV]]),
   })
 
   function requireWorkspace(workspaceId: string): DemoWorkspaceEntry {
@@ -1134,6 +1291,7 @@ export function createBrowserDemoTransport(): HostTransport {
           logs: [],
           versions: [],
           reports: [],
+          csvAssets: new Map<string, string>(),
         })
         return cloneDeep(snapshot)
       }
@@ -1269,6 +1427,83 @@ export function createBrowserDemoTransport(): HostTransport {
           },
         }
         return report
+      }
+
+      case HOST_IPC_COMMANDS.workspacePreviewCsvAsset: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const assetKey = String(args.assetKey ?? '').trim()
+        const rawMax = typeof args.maxRows === 'number' ? Math.trunc(args.maxRows) : 20
+        const maxRows = Math.max(1, Math.min(50, Number.isFinite(rawMax) ? rawMax : 20))
+        const entry = requireWorkspace(workspaceId)
+        const manifest = entry.snapshot.project.assets_manifest.find(
+          (item) => item.asset_key === assetKey && item.kind === 'dataset_csv',
+        )
+        if (!manifest) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到 CSV 数据集资源 \`${assetKey}\``,
+            `CSV dataset asset \`${assetKey}\` not found`,
+          )
+        }
+        const content = entry.csvAssets.get(manifest.relative_path)
+        if (content === undefined) {
+          throw hostError(
+            'desktop.not_found',
+            `未找到 CSV 文件 \`${manifest.relative_path}\``,
+            `CSV file \`${manifest.relative_path}\` not found`,
+          )
+        }
+        const parsed = parseDemoCsvPreview(content, maxRows)
+        const preview: CsvAssetPreview = {
+          asset_key: manifest.asset_key,
+          relative_path: manifest.relative_path,
+          headers: parsed.headers,
+          rows: parsed.rows,
+          total_rows_sampled: parsed.rows.length,
+          truncated: parsed.truncated,
+          size_bytes: parsed.sizeBytes,
+        }
+        return preview
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSaveCsvAsset: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const assetKey = String(args.assetKey ?? '').trim()
+        const filename = String(args.filename ?? '')
+        const content = String(args.content ?? '')
+        const entry = requireWorkspace(workspaceId)
+        if (
+          !assetKey ||
+          assetKey.length > 128 ||
+          assetKey.includes('..') ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(assetKey)
+        ) {
+          throw hostError(
+            'desktop.invalid_input',
+            `非法的 CSV 资源键 \`${assetKey}\``,
+            `Invalid CSV asset key \`${assetKey}\``,
+          )
+        }
+        const cleanFilename = sanitizeDemoCsvFilename(filename)
+        const byteLength = new TextEncoder().encode(content).byteLength
+        if (byteLength > MAX_DEMO_CSV_ASSET_BYTES) {
+          throw hostError(
+            'desktop.invalid_input',
+            'CSV 文件大小超出 5 MiB 上限',
+            'CSV content exceeds 5 MiB limit',
+          )
+        }
+        const relativePath = `datasets/${cleanFilename}`
+        entry.csvAssets.set(relativePath, content)
+        const sha256 = await computeDemoSha256Hex(content)
+        return {
+          asset_key: assetKey,
+          kind: 'dataset_csv',
+          relative_path: relativePath,
+          sha256,
+          size_bytes: byteLength,
+          mime_type: 'text/csv',
+        }
       }
 
       case HOST_IPC_COMMANDS.mockStart: {
@@ -2174,7 +2409,7 @@ export class HostClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Workspace Management (11 commands)
+  // Workspace Management (13 commands)
   // ---------------------------------------------------------------------------
 
   workspaceList(): Promise<WorkspaceSummary[]> {
@@ -2268,6 +2503,32 @@ export class HostClient {
       format: format ?? null,
       content,
       options: options ?? null,
+    })
+  }
+
+  workspacePreviewCsvAsset(
+    workspaceId: string,
+    assetKey: string,
+    maxRows?: number | null,
+  ): Promise<CsvAssetPreview> {
+    return this.invoke<CsvAssetPreview>(HOST_IPC_COMMANDS.workspacePreviewCsvAsset, {
+      workspaceId,
+      assetKey,
+      maxRows: maxRows ?? null,
+    })
+  }
+
+  workspaceSaveCsvAsset(
+    workspaceId: string,
+    assetKey: string,
+    filename: string,
+    content: string,
+  ): Promise<AssetManifestEntry> {
+    return this.invoke<AssetManifestEntry>(HOST_IPC_COMMANDS.workspaceSaveCsvAsset, {
+      workspaceId,
+      assetKey,
+      filename,
+      content,
     })
   }
 

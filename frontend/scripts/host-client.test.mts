@@ -116,11 +116,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 54 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 56 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 54)
+  assert.equal(commands.length, 56)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -129,7 +129,7 @@ test('all 54 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 56 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -173,7 +173,7 @@ test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, 
   const sampleProject = makeSampleProject()
   const sampleStub = makeSampleStub()
 
-  // Workspace (11)
+  // Workspace (13)
   await client.workspaceList()
   await client.workspaceOpen('/tmp/ws')
   await client.workspaceCreate('/tmp/ws-new', 'demo', 'Demo', 9100)
@@ -185,6 +185,8 @@ test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, 
   await client.workspaceSearch('ws-1', 'orders', 'http', 20)
   await client.workspaceExportBundle('ws-1', 'native_json', 'GET:/orders')
   await client.workspaceImportContent('ws-1', '{}', 'native', { default_port: 9000 })
+  await client.workspacePreviewCsvAsset('ws-1', 'users_csv', 20)
+  await client.workspaceSaveCsvAsset('ws-1', 'users_csv', 'users.csv', 'id,name\n1,Alice\n')
 
   // Mock & Snapshots (8)
   await client.mockStart('ws-1', 9300)
@@ -255,7 +257,7 @@ test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 54)
+  assert.equal(recorded.length, 56)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -263,6 +265,17 @@ test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, 
 
   // Verify Tauri v2 camelCase parameter keys on critical commands
   const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(byCmd('workspace_preview_csv_asset'), {
+    workspaceId: 'ws-1',
+    assetKey: 'users_csv',
+    maxRows: 20,
+  })
+  assert.deepEqual(byCmd('workspace_save_csv_asset'), {
+    workspaceId: 'ws-1',
+    assetKey: 'users_csv',
+    filename: 'users.csv',
+    content: 'id,name\n1,Alice\n',
+  })
   assert.deepEqual(Object.keys(byCmd('workspace_create')).sort(), [
     'defaultPort',
     'name',
@@ -538,6 +551,32 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
       loadEvents.map((e) => e.type),
       ['started', 'tick', 'completed'],
     )
+
+    // Demo CSV preview & save roundtrip in browser fallback
+    const seededPreview = await client.workspacePreviewCsvAsset(demoId, 'users_csv', 2)
+    assert.deepEqual(seededPreview.headers, ['user_id', 'email', 'tier'])
+    assert.equal(seededPreview.rows.length, 2)
+    assert.equal(seededPreview.truncated, true)
+
+    const savedCsvEntry = await client.workspaceSaveCsvAsset(
+      created.record.id,
+      'orders_csv',
+      'orders.csv',
+      'order_id,amount\n"ord,1",99.5\n"ord,2",42.0\n',
+    )
+    assert.equal(savedCsvEntry.kind, 'dataset_csv')
+    assert.equal(savedCsvEntry.relative_path, 'datasets/orders.csv')
+    assert.equal(savedCsvEntry.sha256.length, 64)
+    const savedProjWithCsv = structuredClone(saved.project)
+    savedProjWithCsv.assets_manifest.push(savedCsvEntry)
+    await client.workspaceSave(created.record.id, savedProjWithCsv)
+    const uploadedPreview = await client.workspacePreviewCsvAsset(created.record.id, 'orders_csv', 20)
+    assert.deepEqual(uploadedPreview.headers, ['order_id', 'amount'])
+    assert.deepEqual(uploadedPreview.rows, [
+      ['ord,1', '99.5'],
+      ['ord,2', '42.0'],
+    ])
+    assert.equal(uploadedPreview.truncated, false)
 
     // Memory-only credential vault: zero Web Storage writes, zero plaintext returned
     assert.equal(await client.secretHas('demo-scope', 'API_TOKEN'), false)

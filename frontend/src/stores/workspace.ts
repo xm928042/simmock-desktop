@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   ApiSpec,
+  AssetManifestEntry,
   BankOperationSpec,
   BankSpec,
   BankVariableScope,
@@ -11,6 +12,7 @@ import type {
   DesktopHostError,
   EnvironmentSpec,
   ImportReport,
+  LoadPlanSpec,
   MockServerStatus,
   ScenarioSpec,
   SimMockProjectEnvelope,
@@ -23,6 +25,7 @@ import type {
 import { cloneValue, computeApiKey, defaultMethodForProtocol } from '../utils/apiDraft.ts'
 import { isValidEntityKey, isValidEnvSlug } from '../utils/envBankDraft.ts'
 import { formatHostError, isPortInUseError, parseHostError } from '../utils/hostError.ts'
+import { duplicateLoadPlanSpec } from '../utils/loadDraft.ts'
 import { duplicateScenarioSpec } from '../utils/scenarioDraft.ts'
 
 export interface PortConflictState {
@@ -164,6 +167,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const activeScenarios = computed<ScenarioSpec[]>(
     () => draftProject.value?.scenarios ?? [],
+  )
+
+  const activeLoadPlans = computed<LoadPlanSpec[]>(
+    () => draftProject.value?.load_plans ?? [],
+  )
+
+  const activeCsvAssets = computed<AssetManifestEntry[]>(
+    () => (draftProject.value?.assets_manifest ?? []).filter((item) => item.kind === 'dataset_csv'),
   )
 
   const activeEnvSlug = computed<string | null>(
@@ -805,6 +816,87 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return copy
   }
 
+  function upsertLoadPlan(
+    plan: LoadPlanSpec,
+    originalId?: string,
+  ): LoadPlanSpec | null {
+    if (!draftProject.value) return null
+    const id = plan.id.trim()
+    if (!isValidEntityKey(id)) return null
+    const targetId = originalId?.trim() || id
+    const existingIdx = draftProject.value.load_plans.findIndex((item) => item.id === targetId)
+    const hasCollision = draftProject.value.load_plans.some(
+      (item, idx) => idx !== existingIdx && item.id === id,
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(plan)
+    cloned.id = id
+    cloned.name = cloned.name.trim() || id
+
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.load_plans.splice(existingIdx, 1, cloned)
+      } else {
+        project.load_plans.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteLoadPlan(id: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.load_plans.findIndex((item) => item.id === id)
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.load_plans.splice(idx, 1)
+    })
+    return true
+  }
+
+  function duplicateLoadPlan(id: string): LoadPlanSpec | null {
+    if (!draftProject.value) return null
+    const source = draftProject.value.load_plans.find((item) => item.id === id)
+    if (!source) return null
+    const copy = duplicateLoadPlanSpec(
+      source,
+      draftProject.value.load_plans.map((p) => p.id),
+    )
+    mutateDraftProject((project) => {
+      project.load_plans.push(copy)
+    })
+    return copy
+  }
+
+  function upsertAssetManifestEntry(entry: AssetManifestEntry): AssetManifestEntry | null {
+    if (!draftProject.value) return null
+    const assetKey = entry.asset_key.trim()
+    if (!isValidEntityKey(assetKey)) return null
+    const cloned = cloneValue(entry)
+    cloned.asset_key = assetKey
+    const existingIdx = draftProject.value.assets_manifest.findIndex(
+      (item) => item.asset_key === assetKey,
+    )
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.assets_manifest.splice(existingIdx, 1, cloned)
+      } else {
+        project.assets_manifest.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteAssetManifestEntry(assetKey: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.assets_manifest.findIndex((item) => item.asset_key === assetKey)
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.assets_manifest.splice(idx, 1)
+    })
+    return true
+  }
+
   function mergeImportedProject(report: ImportReport): MergeImportOutcome {
     const outcome: MergeImportOutcome = {
       addedApis: 0,
@@ -1243,6 +1335,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeEnvironments,
     activeBank,
     activeScenarios,
+    activeLoadPlans,
+    activeCsvAssets,
     activeEnvSlug,
     parseErrors,
     activeMockStatus,
@@ -1275,6 +1369,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     upsertScenario,
     deleteScenario,
     duplicateScenario,
+    upsertLoadPlan,
+    deleteLoadPlan,
+    duplicateLoadPlan,
+    upsertAssetManifestEntry,
+    deleteAssetManifestEntry,
     mergeImportedProject,
     saveWorkspace,
     startMock,

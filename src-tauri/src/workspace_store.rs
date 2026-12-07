@@ -1912,7 +1912,7 @@ fn ensure_dir_all_tracked(
     Ok(())
 }
 
-fn atomic_write_bytes(
+pub(crate) fn atomic_write_bytes(
     target: &Path,
     bytes: &[u8],
     tracker: Option<&SelfWriteTracker>,

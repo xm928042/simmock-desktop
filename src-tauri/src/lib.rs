@@ -340,6 +340,8 @@ pub fn run() {
             commands::workspace_search,
             commands::workspace_export_bundle,
             commands::workspace_import_content,
+            commands::workspace_preview_csv_asset,
+            commands::workspace_save_csv_asset,
             // Mock Server & Example Snapshots
             commands::mock_start,
             commands::mock_stop,

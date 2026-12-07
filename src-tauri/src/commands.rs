@@ -7,8 +7,8 @@ use simmock_matcher::{
     SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
 };
 use simmock_protocol::{
-    ExampleStub, GrpcCallType, ImportFormat, ImportOptions, ImportReport, LoadReportEnvelope,
-    SimMockProjectEnvelope, SyncPlan,
+    AssetManifestEntry, ExampleStub, GrpcCallType, ImportFormat, ImportOptions, ImportReport,
+    LoadReportEnvelope, SimMockProjectEnvelope, SyncPlan,
 };
 use simmock_runner::{
     BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry, GraphQlClientResponse,
@@ -22,10 +22,10 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::error::DesktopHostError;
 use crate::host_runtime::{
-    DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult, DebugSseRequest,
-    DebugWsRequest, DesktopHostRuntime, ExportFormatKind, MockServerStatus, ProtoMethodSummary,
-    ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome, SyncResolutionRequest,
-    WorkspaceSnapshot, WorkspaceSummary,
+    CsvAssetPreview, DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult,
+    DebugSseRequest, DebugWsRequest, DesktopHostRuntime, ExportFormatKind, MockServerStatus,
+    ProtoMethodSummary, ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome,
+    SyncResolutionRequest, WorkspaceSnapshot, WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
 use crate::load_worker::{
@@ -418,6 +418,31 @@ pub async fn workspace_import_content(
             format!("Project import parsing task failed: {err}"),
         )
     })?
+}
+
+#[tauri::command]
+pub async fn workspace_preview_csv_asset(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    asset_key: String,
+    max_rows: Option<usize>,
+) -> Result<CsvAssetPreview, DesktopHostError> {
+    runtime
+        .preview_csv_asset(&workspace_id, &asset_key, max_rows)
+        .await
+}
+
+#[tauri::command]
+pub async fn workspace_save_csv_asset(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    asset_key: String,
+    filename: String,
+    content: String,
+) -> Result<AssetManifestEntry, DesktopHostError> {
+    runtime
+        .save_csv_asset(&workspace_id, &asset_key, &filename, &content)
+        .await
 }
 
 // =============================================================================

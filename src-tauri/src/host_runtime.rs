@@ -3,7 +3,8 @@
 //! three-phase scenarios, import/export, and dual-track three-way sync.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +16,7 @@ use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use simmock_matcher::{
     schema_diff, templatize, SchemaDiffOptions, SchemaDiffReport, TemplatizeOptions, WsFrameMessage,
 };
@@ -24,9 +26,10 @@ use simmock_protocol::{
     export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
     import_har, import_native_json, import_openapi, import_postman_collection, import_proto,
     load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
-    validate_project_secrets, ApiSpec, AssertionSpec, BankVariableScope, DataSourceSpec,
-    EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions, ImportReport,
-    ProtocolKind, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+    validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
+    BankVariableScope, DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType,
+    ImportFormat, ImportOptions, ImportReport, ProtocolKind, SimMockProjectEnvelope, SyncPlan,
+    PROJECT_FORMAT,
 };
 use simmock_runner::{
     detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
@@ -64,6 +67,8 @@ const TRAFFIC_CHANNEL_CAPACITY: usize = 512;
 const BROADCAST_CAPACITY: usize = 256;
 const TRAFFIC_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CSV_PREVIEW_BYTES: usize = 256 * 1024;
+const MAX_CSV_ASSET_BYTES: usize = 5 * 1024 * 1024;
 
 const EXACT_SENSITIVE_HEADERS: [&str; 8] = [
     "authorization",
@@ -484,6 +489,25 @@ pub struct SyncResolutionRequest {
     pub acknowledged_entity_keys: Vec<String>,
     /// Whether `local`-scoped environments were included in this sync comparison.
     pub include_local_envs: bool,
+}
+
+/// Bounded RFC 4180 CSV preview payload returned by [`DesktopHostRuntime::preview_csv_asset`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsvAssetPreview {
+    /// Asset key matching `assets_manifest`.
+    pub asset_key: String,
+    /// Workspace-relative path of the CSV file.
+    pub relative_path: String,
+    /// Parsed header row (first non-empty CSV record).
+    pub headers: Vec<String>,
+    /// Sampled data rows (capped by `max_rows`, 1..=50).
+    pub rows: Vec<Vec<String>>,
+    /// Number of sampled data rows returned in `rows`.
+    pub total_rows_sampled: usize,
+    /// True when the file exceeded 256 KiB or contained more rows than `max_rows`.
+    pub truncated: bool,
+    /// Total file size in bytes on disk.
+    pub size_bytes: u64,
 }
 
 struct OpenWorkspaceState {
@@ -1043,6 +1067,243 @@ impl DesktopHostRuntime {
         }
 
         self.save_workspace_project(workspace_id, project).await
+    }
+
+    /// Reads and parses a bounded RFC 4180 preview of a `DatasetCsv` asset inside `workspace_id`.
+    pub async fn preview_csv_asset(
+        &self,
+        workspace_id: &str,
+        asset_key: &str,
+        max_rows: Option<usize>,
+    ) -> Result<CsvAssetPreview, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+        let trimmed_key = asset_key.trim();
+        let entry = state
+            .load_result
+            .project
+            .assets_manifest
+            .iter()
+            .find(|item| item.asset_key == trimmed_key && item.kind == AssetKind::DatasetCsv)
+            .cloned()
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("CSV 数据集资源 `{trimmed_key}`"),
+                    format!("CSV dataset asset `{}`", sanitize_ascii(trimmed_key)),
+                )
+            })?;
+
+        let cap = max_rows.unwrap_or(20).clamp(1, 50);
+        let root_path = state.root_path.clone();
+        let rel_path = entry.relative_path.clone();
+        let out_key = entry.asset_key.clone();
+
+        tokio::task::spawn_blocking(move || {
+            let target_path = workspace_store::resolve_safe_workspace_path(&root_path, &rel_path)?;
+            let meta = fs::symlink_metadata(&target_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    DesktopHostError::not_found(
+                        format!("CSV 文件 `{rel_path}`"),
+                        format!("CSV file `{}`", sanitize_ascii(&rel_path)),
+                    )
+                } else {
+                    DesktopHostError::io(
+                        format!("无法读取 CSV 文件元数据 `{rel_path}`"),
+                        format!("Failed to inspect CSV file metadata `{}`", sanitize_ascii(&rel_path)),
+                        err,
+                    )
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                let canonical_root = fs::canonicalize(&root_path).map_err(|err| {
+                    DesktopHostError::io(
+                        "无法解析工作区根目录",
+                        "Failed to canonicalize workspace root",
+                        err,
+                    )
+                })?;
+                let resolved = fs::canonicalize(&target_path).map_err(|err| {
+                    DesktopHostError::invalid_input(
+                        format!("无效的符号链接 CSV 路径 `{rel_path}`：{err}"),
+                        format!("Invalid symlink CSV path `{}`: {err}", sanitize_ascii(&rel_path)),
+                    )
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(DesktopHostError::invalid_input(
+                        format!("检测到 CSV 符号链接越界逃逸 `{rel_path}`"),
+                        format!("CSV symlink escape rejected for `{}`", sanitize_ascii(&rel_path)),
+                    ));
+                }
+            }
+            if !target_path.is_file() {
+                return Err(DesktopHostError::invalid_input(
+                    format!("CSV 路径 `{rel_path}` 不是普通文件"),
+                    format!("CSV path `{}` is not a regular file", sanitize_ascii(&rel_path)),
+                ));
+            }
+
+            let file = File::open(&target_path).map_err(|err| {
+                DesktopHostError::io(
+                    format!("无法打开 CSV 文件 `{rel_path}`"),
+                    format!("Failed to open CSV file `{}`", sanitize_ascii(&rel_path)),
+                    err,
+                )
+            })?;
+            let size_bytes = file
+                .metadata()
+                .map_err(|err| {
+                    DesktopHostError::io(
+                        format!("无法读取 CSV 文件大小 `{rel_path}`"),
+                        format!("Failed to read CSV file size `{}`", sanitize_ascii(&rel_path)),
+                        err,
+                    )
+                })?
+                .len();
+
+            let mut bounded = Vec::new();
+            file.take((MAX_CSV_PREVIEW_BYTES + 1) as u64)
+                .read_to_end(&mut bounded)
+                .map_err(|err| {
+                    DesktopHostError::io(
+                        format!("读取 CSV 文件失败 `{rel_path}`"),
+                        format!("Failed to read CSV file `{}`", sanitize_ascii(&rel_path)),
+                        err,
+                    )
+                })?;
+
+            let byte_truncated = bounded.len() > MAX_CSV_PREVIEW_BYTES;
+            if byte_truncated {
+                bounded.truncate(MAX_CSV_PREVIEW_BYTES);
+            }
+
+            let text = if byte_truncated {
+                let mut decoded = match std::str::from_utf8(&bounded) {
+                    Ok(valid) => valid.to_string(),
+                    Err(err) => {
+                        if err.error_len().is_some() {
+                            return Err(DesktopHostError::invalid_input(
+                                format!("CSV 文件 `{rel_path}` 不是有效的 UTF-8 编码：{err}"),
+                                format!(
+                                    "CSV file `{}` is not valid UTF-8: {err}",
+                                    sanitize_ascii(&rel_path)
+                                ),
+                            ));
+                        }
+                        std::str::from_utf8(&bounded[..err.valid_up_to()])
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                };
+                if let Some(last_nl) = decoded.rfind('\n') {
+                    decoded.truncate(last_nl);
+                }
+                decoded
+            } else {
+                String::from_utf8(bounded).map_err(|err| {
+                    DesktopHostError::invalid_input(
+                        format!("CSV 文件 `{rel_path}` 不是有效的 UTF-8 编码：{err}"),
+                        format!("CSV file `{}` is not valid UTF-8: {err}", sanitize_ascii(&rel_path)),
+                    )
+                })?
+            };
+
+            let (headers, rows, has_more_rows) = parse_csv_preview(&text, cap);
+            let total_rows_sampled = rows.len();
+
+            Ok(CsvAssetPreview {
+                asset_key: out_key,
+                relative_path: rel_path,
+                headers,
+                rows,
+                total_rows_sampled,
+                truncated: byte_truncated || has_more_rows,
+                size_bytes,
+            })
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("CSV 预览后台任务异常中断：{err}"),
+                format!("CSV preview task failed: {err}"),
+            )
+        })?
+    }
+
+    /// Validates and atomically saves a CSV dataset under `datasets/<filename>` with
+    /// watcher self-write suppression and returns its [`AssetManifestEntry`].
+    pub async fn save_csv_asset(
+        &self,
+        workspace_id: &str,
+        asset_key: &str,
+        filename: &str,
+        content: &str,
+    ) -> Result<AssetManifestEntry, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let state = self.get_or_load_open_workspace(workspace_id).await?;
+
+        let clean_asset_key = asset_key.trim();
+        let valid_key = !clean_asset_key.is_empty()
+            && clean_asset_key.len() <= 128
+            && !clean_asset_key.contains("..")
+            && clean_asset_key
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && clean_asset_key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+        if !valid_key {
+            return Err(DesktopHostError::invalid_input(
+                format!("非法的 CSV 资源键 `{asset_key}`：仅允许字母数字开头及 `[A-Za-z0-9._-]`"),
+                format!(
+                    "Invalid CSV asset key `{}`: must start with ASCII alphanumeric and contain only `[A-Za-z0-9._-]`",
+                    sanitize_ascii(asset_key)
+                ),
+            ));
+        }
+
+        let clean_filename = sanitize_csv_filename(filename)?;
+        let size_bytes = content.len();
+        if size_bytes > MAX_CSV_ASSET_BYTES {
+            return Err(DesktopHostError::invalid_input(
+                format!("CSV 文件大小超出 5 MiB 上限（当前 {size_bytes} 字节）"),
+                format!("CSV content exceeds 5 MiB limit (got {size_bytes} bytes)"),
+            ));
+        }
+
+        let relative_path = format!("datasets/{clean_filename}");
+        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let root_path = state.root_path;
+        let rel_clone = relative_path.clone();
+        let bytes = content.as_bytes().to_vec();
+        let tracker = self.inner.watcher.tracker();
+
+        tokio::task::spawn_blocking(move || {
+            let target_path = workspace_store::resolve_safe_workspace_path(&root_path, &rel_clone)?;
+            if target_path.is_dir() {
+                return Err(DesktopHostError::invalid_input(
+                    format!("目标路径 `{rel_clone}` 是一个目录"),
+                    format!("Target path `{}` is a directory", sanitize_ascii(&rel_clone)),
+                ));
+            }
+            workspace_store::atomic_write_bytes(&target_path, &bytes, Some(&tracker))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存 CSV 文件后台任务异常中断：{err}"),
+                format!("CSV save task failed: {err}"),
+            )
+        })??;
+
+        Ok(AssetManifestEntry {
+            asset_key: clean_asset_key.to_string(),
+            kind: AssetKind::DatasetCsv,
+            relative_path,
+            sha256,
+            size_bytes: size_bytes as u64,
+            mime_type: "text/csv".to_string(),
+        })
     }
 
     // =========================================================================
@@ -3378,15 +3639,146 @@ fn now_utc_rfc3339() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+fn sanitize_csv_filename(raw: &str) -> Result<String, DesktopHostError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return Err(DesktopHostError::invalid_input(
+            format!("非法的 CSV 文件名 `{raw}`：禁止路径分隔符、`..` 或控制字符"),
+            format!(
+                "Invalid CSV filename `{}`: path separators, `..`, and control characters are forbidden",
+                sanitize_ascii(raw)
+            ),
+        ));
+    }
+
+    let valid_chars = trimmed
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
+    if !valid_chars {
+        return Err(DesktopHostError::invalid_input(
+            format!("非法的 CSV 文件名 `{raw}`：仅允许字母数字开头及 `[A-Za-z0-9._-]`"),
+            format!(
+                "Invalid CSV filename `{}`: must start with ASCII alphanumeric and contain only `[A-Za-z0-9._-]`",
+                sanitize_ascii(raw)
+            ),
+        ));
+    }
+
+    let normalized = if trimmed.contains('.') {
+        if !trimmed.to_ascii_lowercase().ends_with(".csv") || trimmed.len() <= 4 {
+            return Err(DesktopHostError::invalid_input(
+                format!("CSV 文件名 `{raw}` 必须以 `.csv` 结尾"),
+                format!("CSV filename `{}` must end with `.csv`", sanitize_ascii(raw)),
+            ));
+        }
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.csv")
+    };
+
+    if normalized.len() > 128 {
+        return Err(DesktopHostError::invalid_input(
+            "CSV 文件名长度不能超过 128 个字符",
+            "CSV filename must not exceed 128 characters",
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn parse_csv_preview(raw: &str, max_rows: usize) -> (Vec<String>, Vec<Vec<String>>, bool) {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut chars = text.chars().peekable();
+    let mut headers: Option<Vec<String>> = None;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut has_more_rows = false;
+
+    while chars.peek().is_some() {
+        let mut fields: Vec<String> = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+        let mut row_had_quotes = false;
+        let mut terminated_by_newline = false;
+
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        let _ = chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    field.push(ch);
+                }
+            } else if at_field_start && ch == '"' {
+                in_quotes = true;
+                at_field_start = false;
+                row_had_quotes = true;
+            } else if ch == ',' {
+                fields.push(std::mem::take(&mut field));
+                at_field_start = true;
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                fields.push(std::mem::take(&mut field));
+                terminated_by_newline = true;
+                break;
+            } else if ch == '\n' {
+                fields.push(std::mem::take(&mut field));
+                terminated_by_newline = true;
+                break;
+            } else {
+                at_field_start = false;
+                field.push(ch);
+            }
+        }
+
+        if !terminated_by_newline && (!at_field_start || !fields.is_empty() || row_had_quotes) {
+            fields.push(field);
+        }
+
+        let is_empty_record =
+            fields.is_empty() || (fields.len() == 1 && fields[0].is_empty() && !row_had_quotes);
+        if is_empty_record {
+            continue;
+        }
+
+        if headers.is_none() {
+            headers = Some(fields);
+        } else if rows.len() < max_rows {
+            rows.push(fields);
+        } else {
+            has_more_rows = true;
+            break;
+        }
+    }
+
+    (headers.unwrap_or_default(), rows, has_more_rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use simmock_matcher::{MatchMode, MatchOperator, MatchType};
     use simmock_protocol::{
-        AssetKind, AssetManifestEntry, BankOperationSpec, BankOperationType, CaptureRuleSpec,
-        DataSourceSpec, DataSourceType, EnvVariableSpec, ExampleStub, GrpcMethodSpec, ScenarioSpec,
-        ScenarioStepKind, ScenarioStepSpec, SseEventSpec, SyncAction, SyncConflictStatus,
-        UpstreamProxySpec, WsFrameSpec, WsFrameType, WsOnMessageRule, WsRulesSpec,
+        BankOperationSpec, BankOperationType, CaptureRuleSpec, DataSourceSpec, DataSourceType,
+        EnvVariableSpec, ExampleStub, GrpcMethodSpec, ScenarioSpec, ScenarioStepKind,
+        ScenarioStepSpec, SseEventSpec, SyncAction, SyncConflictStatus, UpstreamProxySpec,
+        WsFrameSpec, WsFrameType, WsOnMessageRule, WsRulesSpec,
     };
     use tempfile::TempDir;
 
@@ -5631,5 +6023,304 @@ service Greeter {
             }
         }
         None
+    }
+
+    #[tokio::test]
+    async fn preview_csv_asset_parses_rfc4180_quoted_fields_and_truncates_rows() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("csv-preview-ws");
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "csv-preview", "CSV Preview", 0)
+            .await
+            .expect("create workspace");
+
+        let csv_body = "\u{FEFF}id,display_name,note\r\n1,\"Alice, Jr.\",\"quoted \"\"vip\"\"\"\r\n2,Bob,plain\r\n3,Carol,extra\r\n";
+        fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
+        fs::write(ws_dir.join("datasets/users.csv"), csv_body.as_bytes()).expect("write csv");
+
+        snap.project.assets_manifest.push(AssetManifestEntry {
+            asset_key: "users_csv".to_string(),
+            kind: AssetKind::DatasetCsv,
+            relative_path: "datasets/users.csv".to_string(),
+            sha256: format!("{:x}", Sha256::digest(csv_body.as_bytes())),
+            size_bytes: csv_body.len() as u64,
+            mime_type: "text/csv".to_string(),
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, snap.project)
+            .await
+            .expect("save project with csv manifest");
+
+        let preview = runtime
+            .preview_csv_asset(&snap.record.id, "users_csv", Some(2))
+            .await
+            .expect("preview csv");
+        assert_eq!(preview.asset_key, "users_csv");
+        assert_eq!(preview.relative_path, "datasets/users.csv");
+        assert_eq!(preview.headers, vec!["id", "display_name", "note"]);
+        assert_eq!(preview.rows.len(), 2);
+        assert_eq!(preview.rows[0], vec!["1", "Alice, Jr.", "quoted \"vip\""]);
+        assert_eq!(preview.rows[1], vec!["2", "Bob", "plain"]);
+        assert_eq!(preview.total_rows_sampled, 2);
+        assert!(preview.truncated);
+        assert_eq!(preview.size_bytes, csv_body.len() as u64);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn preview_csv_asset_rejects_missing_non_csv_and_escaping_paths() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("csv-security-ws");
+        let outside_csv = temp.path().join("outside-secret.csv");
+        fs::write(&outside_csv, "secret,val\n1,leak\n").expect("write outside csv");
+
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "csv-sec", "CSV Security", 0)
+            .await
+            .expect("create workspace");
+
+        // Non-CSV asset (Proto) must be rejected by preview_csv_asset.
+        fs::create_dir_all(ws_dir.join("protos")).expect("create protos dir");
+        fs::write(ws_dir.join("protos/demo.proto"), GREETER_PROTO).expect("write proto");
+        snap.project.assets_manifest.push(AssetManifestEntry {
+            asset_key: "demo_proto".to_string(),
+            kind: AssetKind::Proto,
+            relative_path: "protos/demo.proto".to_string(),
+            sha256: format!("{:x}", Sha256::digest(GREETER_PROTO.as_bytes())),
+            size_bytes: GREETER_PROTO.len() as u64,
+            mime_type: "text/plain".to_string(),
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, snap.project)
+            .await
+            .expect("save proto manifest");
+
+        let missing_err = runtime
+            .preview_csv_asset(&snap.record.id, "does_not_exist", None)
+            .await
+            .expect_err("missing asset must fail");
+        assert_eq!(missing_err.code, "desktop.not_found");
+
+        let non_csv_err = runtime
+            .preview_csv_asset(&snap.record.id, "demo_proto", None)
+            .await
+            .expect_err("proto asset must not preview as csv");
+        assert_eq!(non_csv_err.code, "desktop.not_found");
+
+        // Traversal path injected directly into open workspace state must be rejected.
+        {
+            let mut guard = runtime.inner.open_workspaces.write().await;
+            let open = guard.get_mut(&snap.record.id).expect("open workspace");
+            open.load_result.project.assets_manifest.push(AssetManifestEntry {
+                asset_key: "traversal_csv".to_string(),
+                kind: AssetKind::DatasetCsv,
+                relative_path: "../outside-secret.csv".to_string(),
+                sha256: "0".repeat(64),
+                size_bytes: 16,
+                mime_type: "text/csv".to_string(),
+            });
+        }
+        let traversal_err = runtime
+            .preview_csv_asset(&snap.record.id, "traversal_csv", None)
+            .await
+            .expect_err("traversal relative path must be rejected");
+        assert_eq!(traversal_err.code, "desktop.invalid_workspace_path");
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
+            let link_path = ws_dir.join("datasets/escape.csv");
+            std::os::unix::fs::symlink(&outside_csv, &link_path).expect("create symlink");
+            {
+                let mut guard = runtime.inner.open_workspaces.write().await;
+                let open = guard.get_mut(&snap.record.id).expect("open workspace");
+                open.load_result.project.assets_manifest.push(AssetManifestEntry {
+                    asset_key: "symlink_csv".to_string(),
+                    kind: AssetKind::DatasetCsv,
+                    relative_path: "datasets/escape.csv".to_string(),
+                    sha256: "0".repeat(64),
+                    size_bytes: 16,
+                    mime_type: "text/csv".to_string(),
+                });
+            }
+            let symlink_err = runtime
+                .preview_csv_asset(&snap.record.id, "symlink_csv", None)
+                .await
+                .expect_err("escaping symlink must be rejected");
+            assert_eq!(symlink_err.code, "desktop.invalid_workspace_path");
+        }
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn save_csv_asset_writes_dataset_suppresses_watcher_and_roundtrips_preview() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("csv-save-ws");
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "csv-save", "CSV Save", 0)
+            .await
+            .expect("create workspace");
+        let mut reload_rx = runtime.subscribe_workspace_reloads();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while reload_rx.try_recv().is_ok() {}
+
+        let csv_content = "user_id,email\n101,alice@example.com\n102,bob@example.com\n";
+        let entry = runtime
+            .save_csv_asset(&snap.record.id, "users_csv", "users.csv", csv_content)
+            .await
+            .expect("save csv asset");
+
+        assert_eq!(entry.asset_key, "users_csv");
+        assert_eq!(entry.kind, AssetKind::DatasetCsv);
+        assert_eq!(entry.relative_path, "datasets/users.csv");
+        assert_eq!(entry.size_bytes, csv_content.len() as u64);
+        assert_eq!(entry.mime_type, "text/csv");
+        assert_eq!(
+            entry.sha256,
+            format!("{:x}", Sha256::digest(csv_content.as_bytes()))
+        );
+        assert_eq!(
+            fs::read_to_string(ws_dir.join("datasets/users.csv")).expect("read saved csv"),
+            csv_content
+        );
+
+        let watcher_event = tokio::time::timeout(Duration::from_millis(260), reload_rx.recv()).await;
+        assert!(
+            watcher_event.is_err(),
+            "save_csv_asset must suppress self-write watcher reload events, got: {watcher_event:?}"
+        );
+
+        snap.project.assets_manifest.push(entry);
+        runtime
+            .save_workspace_project(&snap.record.id, snap.project)
+            .await
+            .expect("persist manifest");
+
+        let preview = runtime
+            .preview_csv_asset(&snap.record.id, "users_csv", None)
+            .await
+            .expect("roundtrip preview");
+        assert_eq!(preview.headers, vec!["user_id", "email"]);
+        assert_eq!(
+            preview.rows,
+            vec![
+                vec!["101", "alice@example.com"],
+                vec!["102", "bob@example.com"]
+            ]
+        );
+        assert!(!preview.truncated);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn save_csv_asset_rejects_traversal_oversized_invalid_key_and_shutdown() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("csv-save-guard-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "csv-guard", "CSV Guard", 0)
+            .await
+            .expect("create workspace");
+
+        let traversal_err = runtime
+            .save_csv_asset(&snap.record.id, "evil", "../evil.csv", "a,b\n1,2\n")
+            .await
+            .expect_err("traversal filename must fail");
+        assert_eq!(traversal_err.code, "desktop.invalid_input");
+
+        let bad_ext_err = runtime
+            .save_csv_asset(&snap.record.id, "evil", "evil.txt", "a,b\n1,2\n")
+            .await
+            .expect_err("non-csv extension must fail");
+        assert_eq!(bad_ext_err.code, "desktop.invalid_input");
+
+        let bad_key_err = runtime
+            .save_csv_asset(&snap.record.id, "../bad", "ok.csv", "a,b\n1,2\n")
+            .await
+            .expect_err("invalid asset key must fail");
+        assert_eq!(bad_key_err.code, "desktop.invalid_input");
+
+        let oversized = "a".repeat(MAX_CSV_ASSET_BYTES + 1);
+        let oversized_err = runtime
+            .save_csv_asset(&snap.record.id, "big_csv", "big.csv", &oversized)
+            .await
+            .expect_err("oversized CSV must fail");
+        assert_eq!(oversized_err.code, "desktop.invalid_input");
+
+        runtime.shutdown_all().await;
+
+        let shutdown_err = runtime
+            .save_csv_asset(&snap.record.id, "after", "after.csv", "a,b\n1,2\n")
+            .await
+            .expect_err("post-shutdown save must fail");
+        assert_eq!(shutdown_err.code, "desktop.runtime_shutdown");
+    }
+
+    #[tokio::test]
+    async fn preview_csv_asset_handles_multibyte_boundary_and_rejects_malformed_utf8_over_256kib() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("csv-utf8-boundary-ws");
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "csv-utf8", "CSV UTF8", 0)
+            .await
+            .expect("create workspace");
+
+        fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
+
+        // Build >256 KiB CSV where a 3-byte UTF-8 char ('中', E4 B8 AD) straddles the 256 KiB boundary.
+        let mut split_bytes = b"id,label\n".to_vec();
+        let row_prefix = b"1,";
+        split_bytes.extend_from_slice(row_prefix);
+        let pad_len = MAX_CSV_PREVIEW_BYTES - split_bytes.len() - 1;
+        split_bytes.extend(std::iter::repeat_n(b'a', pad_len));
+        split_bytes.extend_from_slice("中\n2,after\n".as_bytes());
+        assert!(split_bytes.len() > MAX_CSV_PREVIEW_BYTES);
+        fs::write(ws_dir.join("datasets/boundary.csv"), &split_bytes).expect("write boundary csv");
+
+        // Build >256 KiB CSV containing an invalid UTF-8 byte sequence before the boundary.
+        let mut malformed_bytes = b"id,label\n1,".to_vec();
+        malformed_bytes.push(0xFF);
+        malformed_bytes.push(b'\n');
+        malformed_bytes.extend(std::iter::repeat_n(b'x', MAX_CSV_PREVIEW_BYTES));
+        fs::write(ws_dir.join("datasets/malformed.csv"), &malformed_bytes)
+            .expect("write malformed csv");
+
+        snap.project.assets_manifest.push(AssetManifestEntry {
+            asset_key: "boundary_csv".to_string(),
+            kind: AssetKind::DatasetCsv,
+            relative_path: "datasets/boundary.csv".to_string(),
+            sha256: format!("{:x}", Sha256::digest(&split_bytes)),
+            size_bytes: split_bytes.len() as u64,
+            mime_type: "text/csv".to_string(),
+        });
+        snap.project.assets_manifest.push(AssetManifestEntry {
+            asset_key: "malformed_csv".to_string(),
+            kind: AssetKind::DatasetCsv,
+            relative_path: "datasets/malformed.csv".to_string(),
+            sha256: format!("{:x}", Sha256::digest(&malformed_bytes)),
+            size_bytes: malformed_bytes.len() as u64,
+            mime_type: "text/csv".to_string(),
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, snap.project)
+            .await
+            .expect("save project");
+
+        let preview = runtime
+            .preview_csv_asset(&snap.record.id, "boundary_csv", None)
+            .await
+            .expect("split multibyte boundary must truncate cleanly");
+        assert_eq!(preview.headers, vec!["id", "label"]);
+        assert!(preview.truncated);
+
+        let err = runtime
+            .preview_csv_asset(&snap.record.id, "malformed_csv", None)
+            .await
+            .expect_err("malformed UTF-8 over 256 KiB must be rejected");
+        assert_eq!(err.code, "desktop.invalid_input");
+
+        runtime.shutdown_all().await;
     }
 }

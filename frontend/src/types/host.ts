@@ -305,6 +305,16 @@ export interface WorkspaceReloadNotification {
   reload_error?: DesktopHostError | null
 }
 
+export interface CsvAssetPreview {
+  asset_key: string
+  relative_path: string
+  headers: string[]
+  rows: string[][]
+  total_rows_sampled: number
+  truncated: boolean
+  size_bytes: number
+}
+
 export type ExportFormatKind =
   | 'native_json'
   | 'postman_collection'

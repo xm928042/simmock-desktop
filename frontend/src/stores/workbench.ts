@@ -146,6 +146,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const locale = ref<WorkbenchLocale>(initial.locale ?? 'zh-CN')
 
   const liveTraffic = ref<WorkspaceTrafficNotification[]>([])
+  const liveTrafficPaused = ref<boolean>(false)
+  const bufferedLiveTraffic = ref<WorkspaceTrafficNotification[]>([])
+  const pausedDroppedCount = ref<number>(0)
 
   function persist(): void {
     writePersistedPrefs({
@@ -280,14 +283,40 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   function pushTrafficEvent(notif: WorkspaceTrafficNotification): void {
+    if (liveTrafficPaused.value) {
+      bufferedLiveTraffic.value.unshift(notif)
+      if (bufferedLiveTraffic.value.length > MAX_LIVE_TRAFFIC) {
+        const overflow = bufferedLiveTraffic.value.length - MAX_LIVE_TRAFFIC
+        bufferedLiveTraffic.value.length = MAX_LIVE_TRAFFIC
+        pausedDroppedCount.value += overflow
+      }
+      return
+    }
     liveTraffic.value.unshift(notif)
     if (liveTraffic.value.length > MAX_LIVE_TRAFFIC) {
       liveTraffic.value.length = MAX_LIVE_TRAFFIC
     }
   }
 
+  function setLiveTrafficPaused(paused: boolean): void {
+    if (!paused && liveTrafficPaused.value) {
+      if (bufferedLiveTraffic.value.length > 0) {
+        const merged = [...bufferedLiveTraffic.value, ...liveTraffic.value]
+        if (merged.length > MAX_LIVE_TRAFFIC) {
+          merged.length = MAX_LIVE_TRAFFIC
+        }
+        liveTraffic.value = merged
+      }
+      bufferedLiveTraffic.value = []
+      pausedDroppedCount.value = 0
+    }
+    liveTrafficPaused.value = paused
+  }
+
   function clearLiveTraffic(): void {
     liveTraffic.value = []
+    bufferedLiveTraffic.value = []
+    pausedDroppedCount.value = 0
   }
 
   return {
@@ -308,6 +337,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     theme,
     locale,
     liveTraffic,
+    liveTrafficPaused,
+    bufferedLiveTraffic,
+    pausedDroppedCount,
     setClient,
     onLocaleChange,
     setActiveModule,
@@ -331,6 +363,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     toggleTheme,
     setLocale,
     pushTrafficEvent,
+    setLiveTrafficPaused,
     clearLiveTraffic,
   }
 })
