@@ -21,12 +21,20 @@ jobs:
         include:
           - os: macos-14
             target: aarch64-apple-darwin
+            ext: ""
+            run_tests: true
           - os: macos-latest
             target: x86_64-apple-darwin
+            ext: ""
+            run_tests: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            run_tests: true
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            ext: ""
+            run_tests: true
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -56,10 +64,32 @@ jobs:
           key: release-${{ matrix.target }}
           workspaces: src-tauri -> target
 
-      - name: Install isolated simmock-cli load worker
+      - name: Build and stage target-specific simmock-cli binary
         run: >
           cargo install --git https://github.com/xm928042/simmock-core.git
           --rev 3c8cbff620cf598841cfb24cfb7d81693eee5afb simmock-cli --locked
+          --target ${{ matrix.target }} --root "${{ runner.temp }}/simmock-cli-stage"
+
+      - name: Stage simmock-cli sidecar binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          src="${{ runner.temp }}/simmock-cli-stage/bin/simmock-cli"
+          dest="$PWD/src-tauri/binaries/simmock-cli-${{ matrix.target }}"
+          cp "$src" "$dest"
+          chmod +x "$dest"
+          echo "SIMMOCK_CLI_PATH=$dest" >> "$GITHUB_ENV"
+
+      - name: Stage simmock-cli sidecar binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          $src = "${{ runner.temp }}/simmock-cli-stage/bin/simmock-cli.exe"
+          $dest = "$PWD/src-tauri/binaries/simmock-cli-${{ matrix.target }}.exe"
+          Copy-Item -Path $src -Destination $dest -Force
+          Add-Content -Path $env:GITHUB_ENV -Value "SIMMOCK_CLI_PATH=$dest"
 
       - name: Verify and build Frontend
         working-directory: frontend
@@ -69,9 +99,14 @@ jobs:
           npm test
           npm run build
 
-      - name: Run Rust unit & integration tests
+      - name: Check target compilation
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo check --all-targets --locked --target ${{ matrix.target }}
+
+      - name: Run Rust unit & integration tests
+        if: matrix.run_tests
+        working-directory: src-tauri
+        run: cargo test --locked --target ${{ matrix.target }}
 
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
@@ -81,4 +116,4 @@ jobs:
           tagName: v__VERSION__
           releaseName: "SimMock Desktop v__VERSION__"
           releaseDraft: true
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json

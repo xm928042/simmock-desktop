@@ -3,7 +3,7 @@
 ## 1. 核心工作流（5 步闭环）
 
 1. **打开或新建 Git 友好工作区（Workspace）**：首次打开会自动初始化包含示例接口的本地工作区；也可点击顶栏工作区选择器新建或打开已有 Git 仓库目录。
-2. **启动本地多协议 Mock 服务**：点击顶栏服务启停开关即可在本地端口（默认 `8080` / `9001`）监听实时请求，单端口统一承载 **HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**；端口冲突时支持一键切换端口。
+2. **启动本地多协议 Mock 服务**：点击顶栏服务启停开关即可在本地端口（默认 `9000`）监听实时请求，单端口统一承载 **HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**；端口冲突时支持一键切换端口。
 3. **编写动态 Mock 模板与匹配规则**：在 `Collections` 编辑区使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式；配置多 Stub 匹配条件（Header / Query / Path / Body）及 `templatize` 一键逆向生成模板。
 4. **多协议在线调试与存为分身**：直接通过原生 Rust `simmock-core` 执行器发起请求（无浏览器 CORS 限制，遵循桌面 `OutboundPolicy` 与黑名单规则），检视前后置步骤与响应 `Schema Diff`，并支持一键「存为 Stub」或动态 `Templatize` 回写工作区。
 5. **三段式场景、独立压测与双向同步**：
@@ -15,12 +15,14 @@
 
 ```text
 my-workspace/
-├── simmock.project.json      # 工作区项目元信息、接口契约、场景与压测计划（严禁包含明文密钥）
+├── simmock.project.json      # 工作区清单与项目元数据（ProjectMeta 与目录树 directories，严禁包含明文密钥）
 ├── environments/             # Local / Server 双轨环境变量定义（仅保存 is_secret 元数据标记，不含密文）
 ├── apis/                     # 多协议接口与 Stub 模板定义
 ├── bank/                     # 数据银行数据源与操作声明（凭据仅存 OS 钥匙串）
 ├── scenarios/                # 三段式场景编排文件
 ├── load_plans/               # 压测计划配置
+├── assets/
+│   └── assets.json           # 外部资源清单索引（Proto / CSV 等）
 ├── datasets/                 # CSV 参数化数据集文件
 └── protos/                   # gRPC .proto 服务定义文件
 ```

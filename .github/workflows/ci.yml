@@ -40,8 +40,16 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      - name: Upload built frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
   rust-host:
     name: Tauri Rust Host (${{ matrix.os }})
+    needs: frontend
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -52,6 +60,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download built frontend dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
 
       - name: Install Linux webkit & desktop system dependencies
         if: runner.os == 'Linux'

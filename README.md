@@ -58,8 +58,9 @@ npm run build
 
 ```bash
 cd src-tauri
-cargo check --all-targets
-cargo test
+cargo check --all-targets --locked
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
 ## 文档
