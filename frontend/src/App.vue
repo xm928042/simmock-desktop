@@ -13,6 +13,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
+import DataBankWorkbenchPane from './components/bank/DataBankWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
@@ -384,6 +385,9 @@ function badgeForApi(api: ApiSpec) {
       <main class="sm-workbench-main" data-testid="workbench-main">
         <!-- Three-Way Sync & Conflict Diff Workbench -->
         <SyncWorkbenchPane v-if="workbench.activeModule === 'sync'" />
+
+        <!-- Data Bank Manager Workbench -->
+        <DataBankWorkbenchPane v-else-if="workbench.activeModule === 'bank'" />
 
         <!-- Non-Collection Modules -->
         <ModulePlaceholderPane v-else-if="workbench.activeModule !== 'collections'" />
