@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type { WorkspaceTrafficNotification } from '../types/host.ts'
@@ -129,6 +129,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const importExportModalOpen = ref<boolean>(false)
   const parseErrorDrawerOpen = ref<boolean>(false)
   const settingsModalOpen = ref<boolean>(false)
+  const createWorkspaceModalOpen = ref<boolean>(false)
+
+  const hasOpenModal = computed<boolean>(
+    () =>
+      commandPaletteOpen.value ||
+      importExportModalOpen.value ||
+      parseErrorDrawerOpen.value ||
+      settingsModalOpen.value ||
+      createWorkspaceModalOpen.value,
+  )
 
   const theme = ref<WorkbenchTheme>(initial.theme ?? 'dark')
   const locale = ref<WorkbenchLocale>(initial.locale ?? 'zh-CN')
@@ -209,6 +219,18 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     settingsModalOpen.value = open
   }
 
+  function setCreateWorkspaceModalOpen(open: boolean): void {
+    createWorkspaceModalOpen.value = open
+  }
+
+  function openCreateWorkspaceModal(): void {
+    createWorkspaceModalOpen.value = true
+  }
+
+  function closeCreateWorkspaceModal(): void {
+    createWorkspaceModalOpen.value = false
+  }
+
   async function hydratePreferences(): Promise<void> {
     const saved = readPersistedPrefs()
     if (saved.sidebarCollapsed !== undefined) sidebarCollapsed.value = saved.sidebarCollapsed
@@ -274,6 +296,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     importExportModalOpen,
     parseErrorDrawerOpen,
     settingsModalOpen,
+    createWorkspaceModalOpen,
+    hasOpenModal,
     theme,
     locale,
     liveTraffic,
@@ -291,6 +315,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setImportExportModalOpen,
     setParseErrorDrawerOpen,
     setSettingsModalOpen,
+    setCreateWorkspaceModalOpen,
+    openCreateWorkspaceModal,
+    closeCreateWorkspaceModal,
     hydratePreferences,
     setTheme,
     toggleTheme,

@@ -54,7 +54,6 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'update:api', next: ApiSpec): void
-  (event: 'snapshot-rolled-back'): void
 }>()
 
 const { t } = useI18n()
@@ -748,7 +747,6 @@ async function handleRollbackSnapshot(versionId: number): Promise<void> {
       }
     }
     snapshotNotice.value = t('mock.snapshotRolledBack')
-    emit('snapshot-rolled-back')
     if (currentApiKey.value === apiKey) {
       await refreshSnapshots()
     }

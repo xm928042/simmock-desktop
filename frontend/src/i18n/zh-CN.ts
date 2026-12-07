@@ -264,6 +264,7 @@ export default {
     portInvalid: '端口号必须为 0（自动分配）或 1024～65535 之间的整数',
     create: '创建',
     createWorkspaceFailed: '创建工作区失败，请检查目录路径与权限',
+    browserPreviewFolderAutoFilled: '浏览器预览模式不支持系统目录弹窗，已自动填入演示路径：{path}',
     cancel: '取消',
   },
   workbench: {
@@ -360,6 +361,8 @@ export default {
     confirmDiscardUnsavedSwitch: '当前工作区存在未保存的修改，切换或打开其他工作区将丢弃这些修改，是否继续？',
     confirmDiscardUnsavedClose: '当前工作区存在未保存的修改，关闭工作区将丢弃这些修改，是否继续？',
     envVarCount: '{n} 个变量',
+    browserPreviewPickFolderHint: '当前为浏览器预览模式，不支持系统原生目录选择器；请点击「新建工作区」手动输入路径，或运行 Tauri 桌面应用。',
+    openDemoWorkspace: '打开演示工作区',
   },
   api: {
     protocolHttp: 'HTTP',

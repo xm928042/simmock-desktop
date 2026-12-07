@@ -14,7 +14,7 @@ import {
   Square,
   X,
 } from 'lucide-vue-next'
-import { hostClient } from '../../services/hostClient.ts'
+import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -22,10 +22,6 @@ import type { EnvironmentSpec } from '../../types/host.ts'
 import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
-
-const emit = defineEmits<{
-  (event: 'open-create-workspace'): void
-}>()
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -173,6 +169,10 @@ async function handleCloseWorkspace(workspaceId: string): Promise<void> {
 async function handleOpenFolder(): Promise<void> {
   actionError.value = ''
   closeAllMenus()
+  if (!isTauriRuntime()) {
+    actionError.value = t('workbench.browserPreviewPickFolderHint')
+    return
+  }
   if (
     workspace.isDirty &&
     typeof window !== 'undefined' &&
@@ -323,7 +323,7 @@ async function handleSelectEnv(slug: string | null): Promise<void> {
         class="sm-btn sm-btn--ghost sm-btn--icon"
         :title="t('workbench.workspaceCreate')"
         :aria-label="t('workbench.workspaceCreate')"
-        @click="emit('open-create-workspace')"
+        @click="workbench.openCreateWorkspaceModal()"
       >
         <Plus :size="15" />
       </button>

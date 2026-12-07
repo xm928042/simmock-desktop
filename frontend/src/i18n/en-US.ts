@@ -264,6 +264,7 @@ export default {
     portInvalid: 'Port must be 0 (auto-assign) or an integer between 1024 and 65535',
     create: 'Create',
     createWorkspaceFailed: 'Failed to create workspace. Please verify the folder path and permissions.',
+    browserPreviewFolderAutoFilled: 'Native folder dialog is unavailable in browser preview; filled demo path: {path}',
     cancel: 'Cancel',
   },
   workbench: {
@@ -360,6 +361,8 @@ export default {
     confirmDiscardUnsavedSwitch: 'Current workspace has unsaved changes. Switching or opening another workspace will discard them. Continue?',
     confirmDiscardUnsavedClose: 'Current workspace has unsaved changes. Closing this workspace will discard them. Continue?',
     envVarCount: '{n} vars',
+    browserPreviewPickFolderHint: 'Native folder picker is unavailable in browser preview mode. Use "New Workspace" to enter a path, or launch the Tauri desktop app.',
+    openDemoWorkspace: 'Open Demo Workspace',
   },
   api: {
     protocolHttp: 'HTTP',

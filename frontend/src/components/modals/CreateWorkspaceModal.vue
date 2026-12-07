@@ -1,20 +1,15 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { AlertCircle, FolderOpen, FolderPlus, X } from 'lucide-vue-next'
-import { hostClient } from '../../services/hostClient.ts'
+import { AlertCircle, FolderOpen, FolderPlus, Info, X } from 'lucide-vue-next'
+import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 
-const props = defineProps<{
-  open: boolean
-}>()
-
 const emit = defineEmits<{
-  (event: 'close'): void
   (event: 'created', workspaceId: string): void
 }>()
 
@@ -29,12 +24,13 @@ const name = ref('')
 const defaultPort = ref('9000')
 const validationError = ref('')
 const submitError = ref('')
+const browseNotice = ref('')
 const submitting = ref(false)
 
 const PROJECT_CODE_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/
 
 watch(
-  () => props.open,
+  () => workbench.createWorkspaceModalOpen,
   (isOpen) => {
     if (isOpen) {
       rootPath.value = ''
@@ -43,6 +39,7 @@ watch(
       defaultPort.value = '9000'
       validationError.value = ''
       submitError.value = ''
+      browseNotice.value = ''
       submitting.value = false
     }
   },
@@ -60,6 +57,20 @@ function deriveSlugFromPath(folderPath: string): string {
 async function handleBrowseFolder(): Promise<void> {
   validationError.value = ''
   submitError.value = ''
+  browseNotice.value = ''
+  if (!isTauriRuntime()) {
+    const slug = deriveSlugFromPath(projectCode.value.trim() || name.value.trim()) || 'my-service'
+    const demoPath = `/demo-workspace/${slug}`
+    rootPath.value = demoPath
+    if (!projectCode.value.trim()) {
+      projectCode.value = slug
+    }
+    if (!name.value.trim()) {
+      name.value = slug
+    }
+    browseNotice.value = t('modals.browserPreviewFolderAutoFilled', { path: demoPath })
+    return
+  }
   try {
     const picked = await hostClient.pickFolder()
     if (!picked) return
@@ -143,8 +154,9 @@ async function handleSubmit(): Promise<void> {
     if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
       tabs.closeWorkspaceTabs(prevWorkspaceId)
     }
+    workbench.setActiveModule('collections')
     emit('created', snap.record.id)
-    emit('close')
+    workbench.closeCreateWorkspaceModal()
   } finally {
     submitting.value = false
   }
@@ -152,11 +164,11 @@ async function handleSubmit(): Promise<void> {
 
 function handleClose(): void {
   if (submitting.value) return
-  emit('close')
+  workbench.closeCreateWorkspaceModal()
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
-  if (props.open && event.key === 'Escape') {
+  if (workbench.createWorkspaceModalOpen && event.key === 'Escape') {
     handleClose()
   }
 }
@@ -173,7 +185,7 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <div
-      v-if="open"
+      v-if="workbench.createWorkspaceModalOpen"
       class="sm-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -266,6 +278,11 @@ onBeforeUnmount(() => {
               :placeholder="t('modals.workspaceName')"
               :disabled="submitting"
             />
+          </div>
+
+          <div v-if="browseNotice" class="sm-alert sm-alert--info" role="status">
+            <Info :size="15" class="alert-icon" />
+            <span>{{ browseNotice }}</span>
           </div>
 
           <div v-if="validationError || submitError" class="sm-alert sm-alert--danger" role="alert">

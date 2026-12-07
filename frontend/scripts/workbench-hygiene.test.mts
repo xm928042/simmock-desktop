@@ -140,3 +140,14 @@ test('hygiene: zh-CN and en-US i18n bundles are 100% key-symmetric with zero sid
   assert.equal(/sidecar/i.test(JSON.stringify(zhCN)), false, 'zh-CN still contains sidecar text')
   assert.equal(/sidecar/i.test(JSON.stringify(enUS)), false, 'en-US still contains sidecar text')
 })
+
+test('hygiene: package.json and README.md contain zero element-plus or legacy sidecar references', () => {
+  const pkgRaw = fs.readFileSync(path.join(frontendRoot, 'package.json'), 'utf8')
+  assert.equal(/element-plus/i.test(pkgRaw), false, 'package.json must not depend on element-plus')
+  assert.equal(/sidecar/i.test(pkgRaw), false, 'package.json must not reference legacy sidecar')
+
+  const readmePath = path.resolve(frontendRoot, '..', 'README.md')
+  const readmeRaw = fs.readFileSync(readmePath, 'utf8')
+  assert.equal(/sidecar|VITE_SIDECAR|Element Plus|FastAPI/i.test(readmeRaw), false, 'README.md still contains legacy sidecar or Element Plus docs')
+  assert.equal(/\bv[123]\b/.test(readmeRaw), false, 'README.md must not carry v1/v2/v3 version suffix baggage')
+})

@@ -1152,3 +1152,217 @@ test('regression [Task4 P2-1]: debug.cloneTabState migrates request & response s
   cloned.headers[0].value = 'mutated'
   assert.equal(debug.getTabState('api-tab-1')?.headers[0]?.value, 'mutated')
 })
+
+test('regression [Final P1-1]: closeTab, closeOtherTabs, closeAllTabs, and closeWorkspaceTabs trigger onTabsClosed and dispose debug states', async () => {
+  setActivePinia(createPinia())
+  const tabs = useTabsStore()
+  const debug = useDebugStore()
+
+  const pendingHttp = createDeferred<unknown>()
+  debug.setClient(
+    new HostClient({
+      async invoke<T>(cmd: string): Promise<T> {
+        if (cmd === HOST_IPC_COMMANDS.debugExecuteHttp) {
+          return (await pendingHttp.promise) as T
+        }
+        return {} as T
+      },
+    }),
+  )
+
+  const closedLog: string[][] = []
+  const off = tabs.onTabsClosed((ids) => {
+    closedLog.push(ids)
+    for (const id of ids) {
+      debug.disposeTabState(id)
+    }
+  })
+
+  // 1) closeTab disposes state AND invalidates in-flight request via requestSeqMap deletion
+  const q1 = tabs.openQuickRequestTab('http')
+  const q1State = debug.ensureTabState(q1.id, { protocol: 'http', method: 'GET' })
+  q1State.url = 'http://127.0.0.1:9000/api/slow'
+  const inflightPromise = debug.executeActiveProtocol(q1.id, null, null)
+  assert.equal(debug.getTabState(q1.id)?.running, true)
+
+  tabs.closeTab(q1.id)
+  assert.deepEqual(closedLog.at(-1), [q1.id])
+  assert.equal(debug.getTabState(q1.id), null)
+
+  // Resolving in-flight response after tab close MUST NOT resurrect or mutate closed state
+  pendingHttp.resolve({
+    status: 200,
+    headers: {},
+    body_text: '{"stale":true}',
+    body_json: { stale: true },
+    size_bytes: 14,
+    timings: { dns_ms: 0, tcp_ms: 0, tls_ms: 0, ttfb_ms: 1, download_ms: 1, total_ms: 2 },
+    assertion_results: [],
+  })
+  await inflightPromise
+  assert.equal(debug.getTabState(q1.id), null)
+
+  // 2) closeOtherTabs disposes non-pinned other tabs only
+  const tKeep = tabs.openQuickRequestTab('http')
+  const tPinned = tabs.openQuickRequestTab('graphql')
+  const tDrop = tabs.openQuickRequestTab('sse')
+  tabs.togglePinTab(tPinned.id)
+  debug.ensureTabState(tKeep.id)
+  debug.ensureTabState(tPinned.id)
+  debug.ensureTabState(tDrop.id)
+
+  tabs.closeOtherTabs(tKeep.id)
+  assert.deepEqual(closedLog.at(-1), [tDrop.id])
+  assert.equal(debug.getTabState(tDrop.id), null)
+  assert.ok(debug.getTabState(tKeep.id) !== null)
+  assert.ok(debug.getTabState(tPinned.id) !== null)
+
+  // 3) closeAllTabs(false) keeps pinned, closes unpinned; closeAllTabs(true) closes pinned too
+  tabs.closeAllTabs(false)
+  assert.deepEqual(closedLog.at(-1), [tKeep.id])
+  assert.equal(debug.getTabState(tKeep.id), null)
+  assert.ok(debug.getTabState(tPinned.id) !== null)
+
+  tabs.closeAllTabs(true)
+  assert.deepEqual(closedLog.at(-1), [tPinned.id])
+  assert.equal(debug.getTabState(tPinned.id), null)
+
+  // 4) closeWorkspaceTabs closes & disposes all tabs for that workspace only
+  const apiA = createDefaultApiSpec('http', 'orders')
+  apiA.path = '/api/a'
+  const apiB = createDefaultApiSpec('http', 'orders')
+  apiB.path = '/api/b'
+  const tWsA = tabs.openApiTab('ws-a', apiA)
+  const tWsB = tabs.openApiTab('ws-b', apiB)
+  const tQuick = tabs.openQuickRequestTab('websocket')
+  debug.ensureTabState(tWsA.id)
+  debug.ensureTabState(tWsB.id)
+  debug.ensureTabState(tQuick.id)
+
+  tabs.closeWorkspaceTabs('ws-a')
+  assert.deepEqual(closedLog.at(-1), [tWsA.id])
+  assert.equal(debug.getTabState(tWsA.id), null)
+  assert.ok(debug.getTabState(tWsB.id) !== null)
+  assert.ok(debug.getTabState(tQuick.id) !== null)
+
+  // Unsubscribing stops future callbacks
+  const prevCount = closedLog.length
+  off()
+  tabs.closeAllTabs(true)
+  assert.equal(closedLog.length, prevCount)
+})
+
+test('regression [Final P1-2]: reconcileWorkspaceApis closes removed API tabs and refreshes surviving tabs on external reload / rollback', async () => {
+  setActivePinia(createPinia())
+  const demoTransport = createBrowserDemoTransport()
+  let externalReloadMode = false
+
+  const client = new HostClient({
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      const res = await demoTransport.invoke<T>(cmd, args)
+      if (cmd === HOST_IPC_COMMANDS.workspaceGetSnapshot && externalReloadMode) {
+        const snap = res as { project: { apis: Array<{ name: string; path: string; protocol: string }> } }
+        // Simulate external disk edit: remove /api/orders, rename /graphql
+        snap.project.apis = snap.project.apis.filter((a) => a.path !== '/api/orders')
+        const gql = snap.project.apis.find((a) => a.protocol === 'graphql')
+        if (gql) {
+          gql.name = 'Order GraphQL (Disk Updated)'
+        }
+      }
+      return res
+    },
+    createChannel: demoTransport.createChannel,
+    listen: demoTransport.listen,
+  })
+
+  const workspace = useWorkspaceStore()
+  const tabs = useTabsStore()
+  const debug = useDebugStore()
+  workspace.setClient(client)
+  debug.setClient(client)
+
+  const off = tabs.onTabsClosed((ids) => {
+    for (const id of ids) debug.disposeTabState(id)
+  })
+
+  const list = await workspace.refreshWorkspaces()
+  const wsId = list[0].record.id
+  await workspace.selectWorkspace(wsId)
+  const revBefore = workspace.snapshotRevision
+
+  const ordersApi = workspace.activeApis.find((a) => a.path === '/api/orders')!
+  const gqlApi = workspace.activeApis.find((a) => a.protocol === 'graphql')!
+  const tOrders = tabs.openApiTab(wsId, ordersApi)
+  const tGql = tabs.openApiTab(wsId, gqlApi)
+  const tQuick = tabs.openQuickRequestTab('http')
+  tabs.markTabDirty(tGql.id, true)
+  debug.hydrateFromApi(tOrders.id, ordersApi, workspace.activeBaseUrl)
+  const staleGqlState = debug.hydrateFromApi(tGql.id, gqlApi, workspace.activeBaseUrl)
+  staleGqlState.url = 'http://stale.local/old-graphql'
+  debug.ensureTabState(tQuick.id, { protocol: 'http', url: 'http://example.com/quick' })
+
+  // Trigger external reload while clean
+  externalReloadMode = true
+  await workspace.handleExternalWorkspaceChanged({
+    workspace_id: wsId,
+    root_path: '/demo/simmock-demo',
+    changed_relative_paths: ['apis/orders.json', 'apis/graphql.json'],
+    parse_errors: [],
+    mock_reloaded: true,
+    reloaded_at_utc: '2026-12-07T03:00:00Z',
+  })
+  assert.ok(workspace.snapshotRevision > revBefore)
+
+  // Reconcile open tabs with refreshed workspace APIs (mirrors App.vue snapshotRevision watcher)
+  const result = tabs.reconcileWorkspaceApis(wsId, workspace.activeApis)
+  for (const item of result.syncedTabs) {
+    debug.hydrateFromApi(item.tabId, item.api, workspace.activeBaseUrl)
+  }
+
+  // Deleted API tab MUST be closed & its debug state disposed (no orphan tab)
+  assert.deepEqual(result.closedTabIds, [tOrders.id])
+  assert.equal(
+    tabs.tabs.some((t) => t.id === tOrders.id),
+    false,
+  )
+  assert.equal(debug.getTabState(tOrders.id), null)
+
+  // Surviving API tab MUST have updated title, dirty=false, and re-hydrated debug URL
+  const reconciledGqlTab = tabs.tabs.find((t) => t.id === tGql.id)
+  assert.equal(reconciledGqlTab?.title, 'Order GraphQL (Disk Updated)')
+  assert.equal(reconciledGqlTab?.dirty, false)
+  assert.equal(debug.getTabState(tGql.id)?.url, `${workspace.activeBaseUrl}/graphql`)
+
+  // Ephemeral quick request tab MUST remain untouched
+  assert.equal(
+    tabs.tabs.some((t) => t.id === tQuick.id),
+    true,
+  )
+  assert.equal(debug.getTabState(tQuick.id)?.url, 'http://example.com/quick')
+
+  off()
+})
+
+test('regression [Final P2-3]: workbench.hasOpenModal aggregates createWorkspaceModalOpen and all modal states', () => {
+  setActivePinia(createPinia())
+  const wb = useWorkbenchStore()
+
+  assert.equal(wb.hasOpenModal, false)
+  wb.openCreateWorkspaceModal()
+  assert.equal(wb.createWorkspaceModalOpen, true)
+  assert.equal(wb.hasOpenModal, true)
+
+  wb.closeCreateWorkspaceModal()
+  assert.equal(wb.createWorkspaceModalOpen, false)
+  assert.equal(wb.hasOpenModal, false)
+
+  wb.setCommandPaletteOpen(true)
+  assert.equal(wb.hasOpenModal, true)
+  wb.setCommandPaletteOpen(false)
+  assert.equal(wb.hasOpenModal, false)
+
+  wb.setSettingsModalOpen(true)
+  assert.equal(wb.hasOpenModal, true)
+  wb.setSettingsModalOpen(false)
+  assert.equal(wb.hasOpenModal, false)
+})

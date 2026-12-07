@@ -99,6 +99,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const workspaces = ref<WorkspaceSummary[]>([])
   const activeWorkspaceId = ref<string | null>(null)
   const snapshot = shallowRef<WorkspaceSnapshot | null>(null)
+  const snapshotRevision = ref<number>(0)
   const draftProject = shallowRef<SimMockProjectEnvelope | null>(null)
   const isDirty = ref<boolean>(false)
   const loading = ref<boolean>(false)
@@ -142,6 +143,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       9000,
   )
 
+  const activeBaseUrl = computed<string>(() => {
+    const slug = activeEnvSlug.value
+    const env = activeEnvironments.value.find((e) => e.slug === slug)
+    const baseVar = env?.variables.find(
+      (v) => v.key.toUpperCase() === 'BASE_URL' && !v.is_secret && v.default_value,
+    )
+    if (baseVar?.default_value) {
+      return baseVar.default_value.trim()
+    }
+    const port = activeMockStatus.value?.port ?? effectivePort.value
+    return `http://127.0.0.1:${port}`
+  })
+
   function setClient(customClient: HostClient): void {
     client = customClient
   }
@@ -180,6 +194,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     draftProject.value = cloneValue(nextSnapshot.project)
     isDirty.value = false
     externalChangeConflict.value = null
+    snapshotRevision.value += 1
   }
 
   function syncMockStatusesIntoSummaries(): void {
@@ -844,6 +859,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     workspaces,
     activeWorkspaceId,
     snapshot,
+    snapshotRevision,
     draftProject,
     isDirty,
     loading,
@@ -860,6 +876,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     parseErrors,
     activeMockStatus,
     effectivePort,
+    activeBaseUrl,
     setClient,
     clearError,
     dismissPortConflict,

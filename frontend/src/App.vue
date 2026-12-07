@@ -26,7 +26,7 @@ import StatusBar from './components/workbench/StatusBar.vue'
 import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
 import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
 import { setLocale as setI18nLocale } from './i18n/index.ts'
-import { hostClient } from './services/hostClient.ts'
+import { hostClient, isTauriRuntime } from './services/hostClient.ts'
 import { useDebugStore } from './stores/debug.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
@@ -46,11 +46,11 @@ const workspace = useWorkspaceStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
 
-const createWorkspaceOpen = ref(false)
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
 
 let unmounted = false
+let offTabsClosed: (() => void) | null = null
 const unlistenFns: UnlistenFn[] = []
 
 const commandShortcut = computed(() => formatShortcut('K'))
@@ -98,14 +98,7 @@ const quickCreateProtocols: Array<{
 ]
 
 function hasBlockingModalOpen(): boolean {
-  return (
-    createWorkspaceOpen.value ||
-    workbench.commandPaletteOpen ||
-    workbench.importExportModalOpen ||
-    workbench.parseErrorDrawerOpen ||
-    workbench.settingsModalOpen ||
-    Boolean(workspace.portConflict)
-  )
+  return workbench.hasOpenModal || Boolean(workspace.portConflict)
 }
 
 function applyThemeAttr(nextTheme: 'dark' | 'light'): void {
@@ -125,6 +118,19 @@ watch(
   () => workbench.theme,
   (nextTheme) => {
     applyThemeAttr(nextTheme)
+  },
+)
+
+watch(
+  () => workspace.snapshotRevision,
+  () => {
+    const wsId = workspace.activeWorkspaceId
+    if (!wsId || !workspace.snapshot) return
+    const { syncedTabs } = tabs.reconcileWorkspaceApis(wsId, workspace.activeApis)
+    const baseUrl = workspace.activeBaseUrl
+    for (const item of syncedTabs) {
+      debug.hydrateFromApi(item.tabId, item.api, baseUrl)
+    }
   },
 )
 
@@ -167,6 +173,10 @@ function handleQuickCreateApi(protocol: ProtocolKind): void {
 
 async function handleOpenLocalFolder(): Promise<void> {
   welcomeError.value = ''
+  if (!isTauriRuntime()) {
+    welcomeError.value = t('workbench.browserPreviewPickFolderHint')
+    return
+  }
   try {
     const picked = await hostClient.pickFolder()
     if (!picked) return
@@ -182,6 +192,18 @@ async function handleOpenLocalFolder(): Promise<void> {
     }
   } catch (err: unknown) {
     welcomeError.value = formatHostError(err, workbench.locale)
+  }
+}
+
+async function handleOpenFirstRegisteredWorkspace(): Promise<void> {
+  welcomeError.value = ''
+  const first = workspace.workspaces[0]
+  if (!first) return
+  const snap = await workspace.selectWorkspace(first.record.id)
+  if (snap) {
+    workbench.setActiveModule('collections')
+  } else if (workspace.lastError) {
+    welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
   }
 }
 
@@ -221,9 +243,7 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
     const active = tabs.activeTab
     if (!active || active.pinned) return
     event.preventDefault()
-    const closingId = active.id
-    tabs.closeTab(closingId)
-    debug.disposeTabState(closingId)
+    tabs.closeTab(active.id)
   }
 }
 
@@ -257,6 +277,11 @@ async function registerHostListeners(): Promise<void> {
 
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeyDown)
+  offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
+    for (const tabId of closedTabIds) {
+      debug.disposeTabState(tabId)
+    }
+  })
   workbench.onLocaleChange((nextLocale) => {
     setI18nLocale(nextLocale)
   })
@@ -286,6 +311,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('keydown', handleGlobalKeyDown)
+  offTabsClosed?.()
+  offTabsClosed = null
   workbench.onLocaleChange(null)
   while (unlistenFns.length > 0) {
     const dispose = unlistenFns.pop()
@@ -305,7 +332,7 @@ function badgeForApi(api: ApiSpec) {
 <template>
   <div class="sm-workbench-shell" data-testid="workbench-shell">
     <!-- Zone 1: Top Workbench Bar -->
-    <TopWorkbenchBar @open-create-workspace="createWorkspaceOpen = true" />
+    <TopWorkbenchBar />
 
     <!-- Non-blocking External Disk Change Draft Conflict Banner -->
     <div
@@ -350,10 +377,7 @@ function badgeForApi(api: ApiSpec) {
     <div class="sm-workbench-body">
       <ActivityRail />
 
-      <CollectionSidebar
-        v-if="showSidebar"
-        @open-create-workspace="createWorkspaceOpen = true"
-      />
+      <CollectionSidebar v-if="showSidebar" />
 
       <main class="sm-workbench-main" data-testid="workbench-main">
         <!-- Non-Collection Modules -->
@@ -379,7 +403,7 @@ function badgeForApi(api: ApiSpec) {
                 type="button"
                 class="sm-btn sm-btn--primary"
                 data-testid="welcome-create-workspace"
-                @click="createWorkspaceOpen = true"
+                @click="workbench.openCreateWorkspaceModal()"
               >
                 <FolderPlus :size="14" />
                 <span>{{ t('workbench.workspaceCreate') }}</span>
@@ -394,6 +418,16 @@ function badgeForApi(api: ApiSpec) {
                 <span>{{ t('workbench.workspaceOpen') }}</span>
               </button>
               <button
+                v-if="workspace.workspaces.length > 0"
+                type="button"
+                class="sm-btn"
+                data-testid="welcome-open-demo"
+                @click="handleOpenFirstRegisteredWorkspace"
+              >
+                <Layers :size="14" />
+                <span>{{ t('workbench.openDemoWorkspace') }}</span>
+              </button>
+              <button
                 type="button"
                 class="sm-btn"
                 data-testid="welcome-quick-request"
@@ -401,15 +435,6 @@ function badgeForApi(api: ApiSpec) {
               >
                 <Zap :size="14" />
                 <span>{{ t('workbench.quickRequest') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-import"
-                @click="workbench.setImportExportModalOpen(true)"
-              >
-                <ArrowLeftRight :size="14" />
-                <span>{{ t('topbar.importExport') }}</span>
               </button>
             </div>
 
@@ -517,10 +542,7 @@ function badgeForApi(api: ApiSpec) {
     <StatusBar />
 
     <!-- Global Modals & Drawers -->
-    <CreateWorkspaceModal
-      :open="createWorkspaceOpen"
-      @close="createWorkspaceOpen = false"
-    />
+    <CreateWorkspaceModal />
     <PortConflictDialog />
     <ParseErrorDrawer />
     <CommandPaletteModal />

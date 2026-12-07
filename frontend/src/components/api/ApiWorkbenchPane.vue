@@ -75,6 +75,7 @@ const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let curlCopiedTimer: ReturnType<typeof setTimeout> | null = null
+let offTabsClosed: (() => void) | null = null
 
 function showToast(tone: 'success' | 'danger', text: string): void {
   actionToast.value = { tone, text }
@@ -560,13 +561,7 @@ function onSplitMouseUp(): void {
 // Global Workbench Shortcuts (Cmd/Ctrl+Enter, Cmd/Ctrl+S)
 function handleKeyDown(event: KeyboardEvent): void {
   if (!activeTab.value) return
-  if (
-    workbench.commandPaletteOpen ||
-    workbench.importExportModalOpen ||
-    workbench.parseErrorDrawerOpen ||
-    workbench.settingsModalOpen ||
-    Boolean(workspace.portConflict)
-  ) {
+  if (workbench.hasOpenModal || Boolean(workspace.portConflict)) {
     return
   }
   const isMod = event.metaKey || event.ctrlKey
@@ -583,11 +578,18 @@ function handleKeyDown(event: KeyboardEvent): void {
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown)
+  offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
+    for (const tabId of closedTabIds) {
+      delete quickAssertionsByTab[tabId]
+    }
+  })
 })
 
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
   if (curlCopiedTimer) clearTimeout(curlCopiedTimer)
+  offTabsClosed?.()
+  offTabsClosed = null
   window.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('mousemove', onSplitMouseMove)
   document.removeEventListener('mouseup', onSplitMouseUp)

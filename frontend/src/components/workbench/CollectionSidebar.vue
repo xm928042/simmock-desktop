@@ -15,7 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-vue-next'
-import { hostClient } from '../../services/hostClient.ts'
+import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -26,10 +26,6 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-
-const emit = defineEmits<{
-  (event: 'open-create-workspace'): void
-}>()
 
 type ProtocolFilter = 'all' | ProtocolKind
 
@@ -306,6 +302,10 @@ function handleDeleteDir(dirPath: string): void {
 
 async function handleOpenFolderQuick(): Promise<void> {
   sidebarError.value = ''
+  if (!isTauriRuntime()) {
+    sidebarError.value = t('workbench.browserPreviewPickFolderHint')
+    return
+  }
   if (
     workspace.isDirty &&
     typeof window !== 'undefined' &&
@@ -506,7 +506,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="emit('open-create-workspace')"
+            @click="workbench.openCreateWorkspaceModal()"
           >
             <Plus :size="13" />
             <span>{{ t('workbench.workspaceCreate') }}</span>

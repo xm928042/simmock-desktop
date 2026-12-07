@@ -17,15 +17,42 @@ export interface WorkbenchTab {
   pinned?: boolean
 }
 
+export type TabsClosedListener = (closedTabIds: string[]) => void
+
+export interface ReconcileWorkspaceTabsResult {
+  closedTabIds: string[]
+  syncedTabs: Array<{ tabId: string; api: ApiSpec }>
+}
+
 let tabSeq = 1
 
 export const useTabsStore = defineStore('tabs', () => {
   const tabs = ref<WorkbenchTab[]>([])
   const activeTabId = ref<string | null>(null)
+  const closedListeners = new Set<TabsClosedListener>()
 
   const activeTab = computed<WorkbenchTab | null>(
     () => tabs.value.find((t) => t.id === activeTabId.value) ?? null,
   )
+
+  function onTabsClosed(listener: TabsClosedListener): () => void {
+    closedListeners.add(listener)
+    return () => {
+      closedListeners.delete(listener)
+    }
+  }
+
+  function emitTabsClosed(closedTabIds: string[]): void {
+    if (closedTabIds.length === 0) return
+    const snapshotIds = [...closedTabIds]
+    for (const listener of Array.from(closedListeners)) {
+      try {
+        listener(snapshotIds)
+      } catch {
+        // Isolate subscriber errors so all cleanup listeners still run.
+      }
+    }
+  }
 
   function openApiTab(workspaceId: string, api: ApiSpec): WorkbenchTab {
     const apiKey = computeApiKey(api)
@@ -89,25 +116,48 @@ export const useTabsStore = defineStore('tabs', () => {
       const next = tabs.value[idx] ?? tabs.value[idx - 1] ?? null
       activeTabId.value = next ? next.id : null
     }
+    emitTabsClosed([tabId])
   }
 
   function closeOtherTabs(tabId: string): void {
     const target = tabs.value.find((t) => t.id === tabId)
     if (!target) return
-    tabs.value = tabs.value.filter((t) => t.id === tabId || Boolean(t.pinned))
+    const closedIds: string[] = []
+    const kept: WorkbenchTab[] = []
+    for (const tab of tabs.value) {
+      if (tab.id === tabId || Boolean(tab.pinned)) {
+        kept.push(tab)
+      } else {
+        closedIds.push(tab.id)
+      }
+    }
+    tabs.value = kept
     activeTabId.value = tabId
+    emitTabsClosed(closedIds)
   }
 
   function closeAllTabs(includePinned = false): void {
     if (includePinned) {
+      const closedIds = tabs.value.map((t) => t.id)
       tabs.value = []
       activeTabId.value = null
+      emitTabsClosed(closedIds)
       return
     }
-    tabs.value = tabs.value.filter((t) => Boolean(t.pinned))
+    const closedIds: string[] = []
+    const kept: WorkbenchTab[] = []
+    for (const tab of tabs.value) {
+      if (tab.pinned) {
+        kept.push(tab)
+      } else {
+        closedIds.push(tab.id)
+      }
+    }
+    tabs.value = kept
     if (!tabs.value.some((t) => t.id === activeTabId.value)) {
       activeTabId.value = tabs.value[0]?.id ?? null
     }
+    emitTabsClosed(closedIds)
   }
 
   function togglePinTab(tabId: string): void {
@@ -142,16 +192,78 @@ export const useTabsStore = defineStore('tabs', () => {
   }
 
   function closeWorkspaceTabs(workspaceId: string): void {
-    tabs.value = tabs.value.filter((t) => t.workspaceId !== workspaceId)
+    const closedIds: string[] = []
+    const kept: WorkbenchTab[] = []
+    for (const tab of tabs.value) {
+      if (tab.workspaceId === workspaceId) {
+        closedIds.push(tab.id)
+      } else {
+        kept.push(tab)
+      }
+    }
+    tabs.value = kept
     if (activeTabId.value && !tabs.value.some((t) => t.id === activeTabId.value)) {
       activeTabId.value = tabs.value[0]?.id ?? null
     }
+    emitTabsClosed(closedIds)
+  }
+
+  function reconcileWorkspaceApis(
+    workspaceId: string,
+    apis: ApiSpec[],
+  ): ReconcileWorkspaceTabsResult {
+    const apiByKey = new Map<string, ApiSpec>()
+    for (const api of apis) {
+      apiByKey.set(computeApiKey(api), api)
+    }
+
+    const closedTabIds: string[] = []
+    const syncedTabs: Array<{ tabId: string; api: ApiSpec }> = []
+    const kept: WorkbenchTab[] = []
+
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'api' || tab.workspaceId !== workspaceId) {
+        kept.push(tab)
+        continue
+      }
+      const matched = tab.apiKey ? apiByKey.get(tab.apiKey) : undefined
+      if (!matched) {
+        closedTabIds.push(tab.id)
+        continue
+      }
+      const resolvedKey = computeApiKey(matched)
+      tab.apiKey = resolvedKey
+      tab.protocol = matched.protocol
+      tab.method = (matched.method || defaultMethodForProtocol(matched.protocol)).toUpperCase()
+      tab.title = matched.name.trim() || matched.path || resolvedKey
+      tab.dirty = false
+      kept.push(tab)
+      syncedTabs.push({ tabId: tab.id, api: matched })
+    }
+
+    if (closedTabIds.length > 0) {
+      const prevActiveId = activeTabId.value
+      const prevActiveIdx = prevActiveId
+        ? tabs.value.findIndex((t) => t.id === prevActiveId)
+        : -1
+      tabs.value = kept
+      if (prevActiveId && !tabs.value.some((t) => t.id === prevActiveId)) {
+        const next =
+          tabs.value[Math.min(Math.max(prevActiveIdx, 0), Math.max(tabs.value.length - 1, 0))] ??
+          null
+        activeTabId.value = next ? next.id : null
+      }
+      emitTabsClosed(closedTabIds)
+    }
+
+    return { closedTabIds, syncedTabs }
   }
 
   return {
     tabs,
     activeTabId,
     activeTab,
+    onTabsClosed,
     openApiTab,
     openQuickRequestTab,
     setActiveTab,
@@ -162,5 +274,6 @@ export const useTabsStore = defineStore('tabs', () => {
     syncTabFromApi,
     markTabDirty,
     closeWorkspaceTabs,
+    reconcileWorkspaceApis,
   }
 })
