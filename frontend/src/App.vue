@@ -1,457 +1,779 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
-import TopServiceBar from './components/TopServiceBar.vue'
-import NavRail from './components/NavRail.vue'
-import SplitResizer from './components/SplitResizer.vue'
-import PortConflictDialog from './components/PortConflictDialog.vue'
-import WorkspaceTree from './components/WorkspaceTree.vue'
-import CommandPaletteModal from './components/CommandPaletteModal.vue'
-import CurlImportModal from './components/CurlImportModal.vue'
-import ImportExportModal from './components/ImportExportModal.vue'
-import ParseErrorDrawer from './components/ParseErrorDrawer.vue'
-import UnifiedRequestBar from './components/UnifiedRequestBar.vue'
-import DebugTab from './components/DebugTab.vue'
-import QuickDebugView from './components/QuickDebugView.vue'
-import EnvironmentManagerModal from './components/EnvironmentManagerModal.vue'
-import LiveTrafficDrawer from './components/LiveTrafficDrawer.vue'
-import LogsView from './components/LogsView.vue'
-import SettingsView from './components/SettingsView.vue'
-import { pickFolder, waitForSidecarReady } from './services/desktopBridge.ts'
-import { useLayoutStore } from './stores/layout.ts'
-import { useThemeStore } from './stores/theme.ts'
-import { useWorkspacesStore } from './stores/workspaces.ts'
-import { useTrafficStore } from './stores/traffic.ts'
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  FolderOpen,
+  FolderPlus,
+  Layers,
+  Plus,
+  RefreshCw,
+  Search,
+  Zap,
+} from 'lucide-vue-next'
+import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
+import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
+import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
+import ImportExportModal from './components/modals/ImportExportModal.vue'
+import ParseErrorDrawer from './components/modals/ParseErrorDrawer.vue'
+import PortConflictDialog from './components/modals/PortConflictDialog.vue'
+import SettingsModal from './components/modals/SettingsModal.vue'
+import ActivityRail from './components/workbench/ActivityRail.vue'
+import CollectionSidebar from './components/workbench/CollectionSidebar.vue'
+import ModulePlaceholderPane from './components/workbench/ModulePlaceholderPane.vue'
+import StatusBar from './components/workbench/StatusBar.vue'
+import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
+import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
+import { setLocale as setI18nLocale } from './i18n/index.ts'
+import { hostClient } from './services/hostClient.ts'
+import { useDebugStore } from './stores/debug.ts'
+import { useTabsStore } from './stores/tabs.ts'
+import { useWorkbenchStore } from './stores/workbench.ts'
+import { useWorkspaceStore } from './stores/workspace.ts'
+import type { ApiSpec, ProtocolKind, UnlistenFn } from './types/host.ts'
+import {
+  computeApiKey,
+  createDefaultApiSpec,
+  protocolDisplayBadge,
+} from './utils/apiDraft.ts'
+import { formatHostError } from './utils/hostError.ts'
 import { formatShortcut } from './utils/shortcut.ts'
 
 const { t } = useI18n()
-const layout = useLayoutStore()
-const theme = useThemeStore()
-const wsStore = useWorkspacesStore()
-const traffic = useTrafficStore()
+const workbench = useWorkbenchStore()
+const workspace = useWorkspaceStore()
+const tabs = useTabsStore()
+const debug = useDebugStore()
 
-const shellRef = ref<HTMLElement | null>(null)
-const mainRef = ref<HTMLElement | null>(null)
-const statusNotice = ref('')
-const commandPaletteOpen = ref(false)
-const curlImportOpen = ref(false)
-const importExportOpen = ref(false)
-const parseErrorsOpen = ref(false)
-const envManagerOpen = ref(false)
-const createWsOpen = ref(false)
-const newWsName = ref('')
-const newWsFolder = ref('')
-const newWsPort = ref(9005)
-const creatingWs = ref(false)
-const bootState = ref<'booting' | 'ready' | 'error'>('booting')
-const bootError = ref('')
+const createWorkspaceOpen = ref(false)
+const welcomeError = ref('')
+const reloadingExternal = ref(false)
 
-function onPaletteAction(actionId: string): void {
-  if (actionId === 'toggle-theme') theme.toggleTheme()
-  else if (actionId === 'toggle-sidebar') layout.toggleSidebar()
-  else if (actionId === 'toggle-traffic') layout.toggleDrawer()
-  else if (actionId === 'open-curl-import') curlImportOpen.value = true
-  else if (actionId === 'open-import-export') importExportOpen.value = true
-  else if (actionId === 'open-env-manager') envManagerOpen.value = true
+let unmounted = false
+const unlistenFns: UnlistenFn[] = []
+
+const commandShortcut = computed(() => formatShortcut('K'))
+
+const showSidebar = computed(
+  () => workbench.activeModule === 'collections' && !workbench.sidebarCollapsed,
+)
+
+const showWelcome = computed(
+  () =>
+    workbench.activeModule === 'collections' &&
+    !workspace.activeWorkspaceId &&
+    tabs.tabs.length === 0,
+)
+
+const externalConflictPaths = computed(() => {
+  const conflict = workspace.externalChangeConflict
+  if (!conflict) return ''
+  return conflict.changed_relative_paths.length > 0
+    ? conflict.changed_relative_paths.join(', ')
+    : conflict.root_path
+})
+
+const quickCreateProtocols: Array<{
+  protocol: ProtocolKind
+  labelKey: string
+  badgeClass: string
+  badgeLabel: string
+}> = [
+  { protocol: 'http', labelKey: 'api.protocolHttp', badgeClass: 'sm-proto-badge--get', badgeLabel: 'HTTP' },
+  {
+    protocol: 'graphql',
+    labelKey: 'api.protocolGraphql',
+    badgeClass: 'sm-proto-badge--graphql',
+    badgeLabel: 'GQL',
+  },
+  { protocol: 'sse', labelKey: 'api.protocolSse', badgeClass: 'sm-proto-badge--sse', badgeLabel: 'SSE' },
+  {
+    protocol: 'websocket',
+    labelKey: 'api.protocolWebsocket',
+    badgeClass: 'sm-proto-badge--websocket',
+    badgeLabel: 'WS',
+  },
+  { protocol: 'grpc', labelKey: 'api.protocolGrpc', badgeClass: 'sm-proto-badge--grpc', badgeLabel: 'gRPC' },
+]
+
+function hasBlockingModalOpen(): boolean {
+  return (
+    createWorkspaceOpen.value ||
+    workbench.commandPaletteOpen ||
+    workbench.importExportModalOpen ||
+    workbench.parseErrorDrawerOpen ||
+    workbench.settingsModalOpen ||
+    Boolean(workspace.portConflict)
+  )
 }
 
-async function onBrowseNewWsFolder(): Promise<void> {
-  try {
-    const folder = await pickFolder()
-    if (folder) newWsFolder.value = folder
-  } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : String(e))
+function applyThemeAttr(nextTheme: 'dark' | 'light'): void {
+  if (typeof document === 'undefined' || !document.documentElement) return
+  document.documentElement.dataset.theme = nextTheme
+  document.documentElement.classList.toggle('dark', nextTheme === 'dark')
+}
+
+watch(
+  () => workbench.locale,
+  (nextLocale) => {
+    setI18nLocale(nextLocale)
+  },
+)
+
+watch(
+  () => workbench.theme,
+  (nextTheme) => {
+    applyThemeAttr(nextTheme)
+  },
+)
+
+function createUniqueApiSpec(protocol: ProtocolKind): ApiSpec {
+  const spec = createDefaultApiSpec(protocol)
+  const existingKeys = new Set(workspace.activeApis.map((api) => computeApiKey(api)))
+  if (!existingKeys.has(computeApiKey(spec))) {
+    return spec
   }
-}
-
-async function onOpenFolderWorkspace(): Promise<void> {
-  try {
-    const folder = await pickFolder()
-    if (!folder) return
-    await wsStore.openWorkspace(folder)
-    ElMessage.success(t('editor.saved'))
-  } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : String(e))
+  const basePath = spec.path
+  const baseGrpcMethod = spec.grpc?.method_name ?? 'UnaryCall'
+  for (let i = 2; i <= 999; i += 1) {
+    if (protocol === 'grpc' && spec.grpc) {
+      const nextMethod = `${baseGrpcMethod}${i}`
+      spec.grpc.method_name = nextMethod
+      spec.path = `/${spec.grpc.service}/${nextMethod}`
+    } else {
+      spec.path = `${basePath}-${i}`
+    }
+    if (!existingKeys.has(computeApiKey(spec))) {
+      spec.name = `${spec.name} ${i}`
+      return spec
+    }
   }
+  return spec
 }
 
-async function onInitDemoWorkspace(): Promise<void> {
-  try {
-    await wsStore.loadWorkspaces(true)
-  } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : String(e))
-  }
-}
-
-async function onCreateWorkspace(): Promise<void> {
-  if (!newWsName.value.trim()) {
-    ElMessage.warning(t('modals.workspaceNameRequired'))
+function handleQuickCreateApi(protocol: ProtocolKind): void {
+  const wsId = workspace.activeWorkspaceId
+  if (!wsId) {
+    tabs.openQuickRequestTab(protocol)
     return
   }
-  creatingWs.value = true
-  try {
-    await wsStore.createWorkspace({
-      name: newWsName.value.trim(),
-      folder_path: newWsFolder.value.trim() || undefined,
-      default_port: newWsPort.value,
-    })
-    createWsOpen.value = false
-    newWsName.value = ''
-    newWsFolder.value = ''
-    ElMessage.success(t('editor.saved'))
-  } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : String(e))
-  } finally {
-    creatingWs.value = false
+  const created = workspace.upsertApi(createUniqueApiSpec(protocol))
+  if (created) {
+    workbench.setActiveModule('collections')
+    tabs.openApiTab(wsId, created)
   }
 }
 
-async function bootstrapDesktop(): Promise<void> {
-  bootState.value = 'booting'
-  bootError.value = ''
+async function handleOpenLocalFolder(): Promise<void> {
+  welcomeError.value = ''
   try {
-    await waitForSidecarReady()
-    await wsStore.loadWorkspaces(true)
-    if (wsStore.error) {
-      throw new Error(wsStore.error)
-    }
-    bootState.value = 'ready'
-    traffic.onWorkspaceReloaded((workspaceId) => {
-      if (workspaceId === wsStore.activeWorkspaceId) {
-        void wsStore.refreshActiveTree()
-      } else {
-        void wsStore.loadWorkspaces(false)
+    const picked = await hostClient.pickFolder()
+    if (!picked) return
+    const prevWorkspaceId = workspace.activeWorkspaceId
+    const snap = await workspace.openWorkspace(picked)
+    if (snap) {
+      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
+        tabs.closeWorkspaceTabs(prevWorkspaceId)
       }
-    })
-    traffic.connect()
-  } catch (e: unknown) {
-    bootState.value = 'error'
-    bootError.value = e instanceof Error ? e.message : String(e)
+      workbench.setActiveModule('collections')
+    } else if (workspace.lastError) {
+      welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
+    }
+  } catch (err: unknown) {
+    welcomeError.value = formatHostError(err, workbench.locale)
   }
 }
 
-let roShell: ResizeObserver | null = null
-let roMain: ResizeObserver | null = null
+async function handleAcceptExternalReload(): Promise<void> {
+  if (reloadingExternal.value) return
+  reloadingExternal.value = true
+  try {
+    await workspace.acceptExternalReload()
+  } finally {
+    reloadingExternal.value = false
+  }
+}
 
-const shortcutHint = computed(() => formatShortcut('K', theme.platform))
+function handleDismissExternalReload(): void {
+  workspace.dismissExternalReload()
+}
 
-function onKeyDown(ev: KeyboardEvent): void {
-  const isMod = ev.metaKey || ev.ctrlKey
-  if (isMod && ev.key.toLowerCase() === 'k') {
-    ev.preventDefault()
-    commandPaletteOpen.value = !commandPaletteOpen.value
-  } else if (isMod && ev.key === '\\') {
-    ev.preventDefault()
-    layout.toggleSidebar()
+function handleGlobalKeyDown(event: KeyboardEvent): void {
+  const isMod = event.metaKey || event.ctrlKey
+  if (!isMod) return
+
+  const key = event.key.toLowerCase()
+  if (key === 'k') {
+    event.preventDefault()
+    workbench.setCommandPaletteOpen(!workbench.commandPaletteOpen)
+    return
+  }
+
+  if (key === 'j') {
+    event.preventDefault()
+    workbench.toggleTrafficDrawer()
+    return
+  }
+
+  if (key === 'w') {
+    if (hasBlockingModalOpen()) return
+    const active = tabs.activeTab
+    if (!active || active.pinned) return
+    event.preventDefault()
+    const closingId = active.id
+    tabs.closeTab(closingId)
+    debug.disposeTabState(closingId)
+  }
+}
+
+async function registerHostListeners(): Promise<void> {
+  try {
+    const unlistenTraffic = await hostClient.onMockTraffic((notif) => {
+      workbench.pushTrafficEvent(notif)
+    })
+    if (unmounted) {
+      unlistenTraffic()
+    } else {
+      unlistenFns.push(unlistenTraffic)
+    }
+  } catch {
+    // Non-fatal outside Tauri runtime.
+  }
+
+  try {
+    const unlistenChanged = await hostClient.onWorkspaceChanged((notif) => {
+      void workspace.handleExternalWorkspaceChanged(notif)
+    })
+    if (unmounted) {
+      unlistenChanged()
+    } else {
+      unlistenFns.push(unlistenChanged)
+    }
+  } catch {
+    // Non-fatal outside Tauri runtime.
   }
 }
 
 onMounted(async () => {
-  await theme.init()
-  void bootstrapDesktop()
+  window.addEventListener('keydown', handleGlobalKeyDown)
+  workbench.onLocaleChange((nextLocale) => {
+    setI18nLocale(nextLocale)
+  })
 
-  if (typeof ResizeObserver !== 'undefined') {
-    if (shellRef.value) {
-      layout.setShellWidth(shellRef.value.clientWidth, shellRef.value.clientHeight)
-      roShell = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-          layout.setShellWidth(entry.contentRect.width, entry.contentRect.height)
-        }
-      })
-      roShell.observe(shellRef.value)
+  await workbench.hydratePreferences()
+  applyThemeAttr(workbench.theme)
+  setI18nLocale(workbench.locale)
+
+  try {
+    const platform = await hostClient.getPlatformInfo()
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.dataset.platform = platform.os
     }
-    if (mainRef.value) {
-      layout.setMainWidth(mainRef.value.clientWidth)
-      roMain = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-          layout.setMainWidth(entry.contentRect.width)
-        }
-      })
-      roMain.observe(mainRef.value)
-    }
+  } catch {
+    // Fallback to navigator detection in shortcut helper.
   }
 
-  window.addEventListener('keydown', onKeyDown)
+  await registerHostListeners()
+
+  const list = await workspace.refreshWorkspaces()
+  await workspace.refreshMockStatuses()
+  if (!unmounted && !workspace.activeWorkspaceId && list.length > 0) {
+    await workspace.selectWorkspace(list[0].record.id)
+  }
 })
 
 onBeforeUnmount(() => {
-  traffic.disconnect()
-  roShell?.disconnect()
-  roMain?.disconnect()
-  window.removeEventListener('keydown', onKeyDown)
+  unmounted = true
+  window.removeEventListener('keydown', handleGlobalKeyDown)
+  workbench.onLocaleChange(null)
+  while (unlistenFns.length > 0) {
+    const dispose = unlistenFns.pop()
+    try {
+      dispose?.()
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
 })
+
+function badgeForApi(api: ApiSpec) {
+  return protocolDisplayBadge(api.protocol, api.method)
+}
 </script>
 
 <template>
-  <div ref="shellRef" class="ide-shell" data-testid="ide-shell">
-    <TopServiceBar
-      @open-command-palette="commandPaletteOpen = true"
-      @open-curl-import="curlImportOpen = true"
-      @open-import-export="importExportOpen = true"
-      @open-env-manager="envManagerOpen = true"
-      @open-parse-errors="parseErrorsOpen = true"
-      @open-create-workspace="createWsOpen = true"
-      @open-folder-workspace="onOpenFolderWorkspace"
-    />
+  <div class="sm-workbench-shell" data-testid="workbench-shell">
+    <!-- Zone 1: Top Workbench Bar -->
+    <TopWorkbenchBar @open-create-workspace="createWorkspaceOpen = true" />
 
-    <div class="ide-body">
-      <NavRail />
-
-      <aside
-        v-if="layout.activeNav === 'apis' && !layout.sidebarCollapsed"
-        class="ide-sidebar"
-        data-testid="ide-sidebar"
-        :style="{ width: `${layout.sidebarWidth}px` }"
-      >
-        <WorkspaceTree @open-parse-errors="parseErrorsOpen = true" />
-      </aside>
-
-      <SplitResizer
-        v-if="layout.activeNav === 'apis' && !layout.sidebarCollapsed"
-        orientation="vertical"
-        label="Resize workspace sidebar"
-        @resize-delta="(d) => layout.setSidebarWidth(layout.sidebarWidth + d)"
-      />
-
-      <div class="ide-center">
-        <main ref="mainRef" class="ide-main" data-testid="ide-main">
-          <div v-if="bootState === 'booting'" class="placeholder-main" data-testid="booting-state">
-            <p class="empty-hint">{{ t('app.startingSidecar') }}</p>
-          </div>
-          <div v-else-if="bootState === 'error'" class="placeholder-main" data-testid="boot-error-state">
-            <p class="boot-error-msg">{{ t('app.sidecarError') }}: {{ bootError }}</p>
-            <el-button type="primary" size="small" @click="bootstrapDesktop">
-              {{ t('app.retry') }}
-            </el-button>
-          </div>
-          <UnifiedRequestBar v-else-if="layout.activeNav === 'apis' && wsStore.selectedApi">
-            <template #debug>
-              <DebugTab />
-            </template>
-          </UnifiedRequestBar>
-          <QuickDebugView v-else-if="layout.activeNav === 'debug'" />
-          <LogsView v-else-if="layout.activeNav === 'logs'" />
-          <SettingsView v-else-if="layout.activeNav === 'settings'" />
-          <div v-else-if="layout.activeNav === 'apis'" class="placeholder-main">
-            <p class="empty-hint">
-              {{ t('editor.selectApiPrompt', { shortcut: shortcutHint }) }}
-            </p>
-            <div v-if="wsStore.workspaces.length === 0" class="empty-actions">
-              <el-button type="primary" size="small" @click="onInitDemoWorkspace">
-                {{ t('topbar.initDemo') }}
-              </el-button>
-              <el-button size="small" @click="createWsOpen = true">
-                {{ t('topbar.newService') }}
-              </el-button>
-              <el-button size="small" @click="onOpenFolderWorkspace">
-                {{ t('topbar.openFolder') }}
-              </el-button>
-            </div>
-          </div>
-        </main>
-
-        <SplitResizer
-          v-if="layout.drawerOpen"
-          orientation="horizontal"
-          label="Resize traffic drawer"
-          @resize-delta="(d) => layout.setDrawerHeight(layout.drawerHeight - d)"
-        />
-
-        <section
-          v-if="layout.drawerOpen"
-          class="ide-drawer"
-          data-testid="traffic-drawer"
-          :style="{ height: `${layout.drawerHeight}px` }"
+    <!-- Non-blocking External Disk Change Draft Conflict Banner -->
+    <div
+      v-if="workspace.externalChangeConflict"
+      class="external-conflict-banner"
+      role="alert"
+      data-testid="external-conflict-banner"
+    >
+      <div class="conflict-copy">
+        <AlertTriangle :size="15" class="conflict-icon" />
+        <div class="conflict-text">
+          <strong class="conflict-title">{{ t('workbench.externalReloadTitle') }}</strong>
+          <span class="conflict-desc">
+            {{ t('workbench.externalReloadDesc', { paths: externalConflictPaths }) }}
+          </span>
+        </div>
+      </div>
+      <div class="conflict-actions">
+        <button
+          type="button"
+          class="sm-btn sm-btn--sm sm-btn--primary"
+          :disabled="reloadingExternal"
+          data-testid="external-reload-accept"
+          @click="handleAcceptExternalReload"
         >
-          <LiveTrafficDrawer />
-        </section>
-
-        <footer
-          v-else
-          class="drawer-collapsed-bar"
-          data-testid="traffic-collapsed-bar"
-          @click="layout.toggleDrawer()"
+          <RefreshCw :size="12" />
+          <span>{{ t('workbench.externalReloadAccept') }}</span>
+        </button>
+        <button
+          type="button"
+          class="sm-btn sm-btn--sm"
+          :disabled="reloadingExternal"
+          data-testid="external-reload-keep"
+          @click="handleDismissExternalReload"
         >
-          <span>{{ t('traffic.title') }}</span>
-        </footer>
+          <span>{{ t('workbench.externalReloadKeep') }}</span>
+        </button>
       </div>
     </div>
 
-    <div class="sr-only" role="status" aria-atomic="true">{{ statusNotice }}</div>
+    <!-- Zones 2, 3 & 4: Activity Rail + Collapsible Collection Sidebar + Main Canvas -->
+    <div class="sm-workbench-body">
+      <ActivityRail />
 
-    <PortConflictDialog
-      :conflict="wsStore.portConflict"
-      @resolve="(p) => wsStore.resolvePortConflict(p, false)"
-      @cancel="wsStore.dismissPortConflict()"
-    />
+      <CollectionSidebar
+        v-if="showSidebar"
+        @open-create-workspace="createWorkspaceOpen = true"
+      />
 
-    <CommandPaletteModal v-model:visible="commandPaletteOpen" @run-action="onPaletteAction" />
-    <CurlImportModal v-model:visible="curlImportOpen" />
-    <ImportExportModal v-model:visible="importExportOpen" />
-    <ParseErrorDrawer v-model:visible="parseErrorsOpen" :errors="wsStore.activeParseErrors" />
-    <EnvironmentManagerModal v-model:visible="envManagerOpen" />
+      <main class="sm-workbench-main" data-testid="workbench-main">
+        <!-- Non-Collection Modules -->
+        <ModulePlaceholderPane v-if="workbench.activeModule !== 'collections'" />
 
-    <el-dialog v-model="createWsOpen" :title="t('modals.createWorkspaceTitle')" width="480px">
-      <div class="ws-form">
-        <label class="ws-field">
-          <span>{{ t('modals.workspaceName') }}</span>
-          <el-input v-model="newWsName" size="small" data-testid="create-ws-name" />
-        </label>
-        <label class="ws-field">
-          <span>{{ t('modals.workspaceFolder') }}</span>
-          <div class="ws-folder-row">
-            <el-input
-              v-model="newWsFolder"
-              size="small"
-              :placeholder="t('modals.workspaceFolderOptional')"
-              data-testid="create-ws-folder"
-            />
-            <el-button size="small" @click="onBrowseNewWsFolder">{{ t('modals.browse') }}</el-button>
+        <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
+        <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">
+          <div class="welcome-card">
+            <div class="welcome-badge">
+              <Layers :size="24" />
+            </div>
+            <h1 class="welcome-title">{{ t('workbench.workspaceEmptyTitle') }}</h1>
+            <p class="welcome-desc">{{ t('workbench.workspaceEmptyDesc') }}</p>
+            <p class="welcome-hint">{{ t('workbench.workspaceEmptyHint') }}</p>
+
+            <div v-if="welcomeError" class="sm-alert sm-alert--danger welcome-error">
+              <AlertTriangle :size="14" />
+              <span>{{ welcomeError }}</span>
+            </div>
+
+            <div class="welcome-actions">
+              <button
+                type="button"
+                class="sm-btn sm-btn--primary"
+                data-testid="welcome-create-workspace"
+                @click="createWorkspaceOpen = true"
+              >
+                <FolderPlus :size="14" />
+                <span>{{ t('workbench.workspaceCreate') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
+                data-testid="welcome-open-folder"
+                @click="handleOpenLocalFolder"
+              >
+                <FolderOpen :size="14" />
+                <span>{{ t('workbench.workspaceOpen') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
+                data-testid="welcome-quick-request"
+                @click="tabs.openQuickRequestTab('http')"
+              >
+                <Zap :size="14" />
+                <span>{{ t('workbench.quickRequest') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sm-btn"
+                data-testid="welcome-import"
+                @click="workbench.setImportExportModalOpen(true)"
+              >
+                <ArrowLeftRight :size="14" />
+                <span>{{ t('topbar.importExport') }}</span>
+              </button>
+            </div>
+
+            <div class="welcome-shortcut-row">
+              <button
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--sm"
+                @click="workbench.setCommandPaletteOpen(true)"
+              >
+                <Search :size="13" />
+                <span>{{ t('workbench.commandSearch') }}</span>
+                <kbd class="sm-kbd">{{ commandShortcut }}</kbd>
+              </button>
+            </div>
           </div>
-        </label>
-        <label class="ws-field">
-          <span>{{ t('modals.defaultPort') }}</span>
-          <el-input-number v-model="newWsPort" :min="1024" :max="65535" size="small" data-testid="create-ws-port" />
-        </label>
-      </div>
-      <template #footer>
-        <el-button @click="createWsOpen = false">{{ t('modals.cancel') }}</el-button>
-        <el-button type="primary" :loading="creatingWs" data-testid="create-ws-submit" @click="onCreateWorkspace">
-          {{ t('modals.create') }}
-        </el-button>
-      </template>
-    </el-dialog>
+        </section>
+
+        <!-- Active Workspace or Open Request Tabs -->
+        <template v-else>
+          <WorkbenchTabStrip />
+
+          <ApiWorkbenchPane v-if="tabs.activeTab" />
+
+          <!-- Workspace Ready Empty State (Workspace Open, Zero Open Tabs) -->
+          <section
+            v-else
+            class="workspace-empty-pane sm-scroll"
+            data-testid="workspace-empty-tabs"
+          >
+            <div class="workspace-empty-card">
+              <div class="empty-header">
+                <Layers :size="24" class="empty-icon" />
+                <h2 class="empty-title">{{ t('api.noActiveTabTitle') }}</h2>
+                <p class="empty-desc">{{ t('api.noActiveTabDesc') }}</p>
+              </div>
+
+              <div class="protocol-quick-grid">
+                <button
+                  v-for="item in quickCreateProtocols"
+                  :key="item.protocol"
+                  type="button"
+                  class="protocol-quick-btn"
+                  @click="handleQuickCreateApi(item.protocol)"
+                >
+                  <span class="sm-proto-badge" :class="item.badgeClass">
+                    {{ item.badgeLabel }}
+                  </span>
+                  <span class="protocol-quick-label">
+                    <Plus :size="12" />
+                    <span>{{ t(item.labelKey) }}</span>
+                  </span>
+                </button>
+              </div>
+
+              <div class="empty-secondary-actions">
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--primary"
+                  @click="tabs.openQuickRequestTab('http')"
+                >
+                  <Zap :size="14" />
+                  <span>{{ t('workbench.quickRequest') }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="sm-btn"
+                  @click="workbench.setImportExportModalOpen(true)"
+                >
+                  <ArrowLeftRight :size="14" />
+                  <span>{{ t('topbar.importExport') }}</span>
+                </button>
+              </div>
+
+              <div v-if="workspace.activeApis.length > 0" class="recent-apis-block">
+                <div class="recent-apis-heading">{{ t('workbench.commandGroupApis') }}</div>
+                <div class="recent-apis-list">
+                  <button
+                    v-for="api in workspace.activeApis.slice(0, 6)"
+                    :key="computeApiKey(api)"
+                    type="button"
+                    class="recent-api-chip"
+                    @click="
+                      workspace.activeWorkspaceId &&
+                        tabs.openApiTab(workspace.activeWorkspaceId, api)
+                    "
+                  >
+                    <span
+                      class="sm-proto-badge sm-proto-badge--sm"
+                      :class="`sm-proto-badge--${badgeForApi(api).tone}`"
+                    >
+                      {{ badgeForApi(api).label }}
+                    </span>
+                    <span class="recent-api-name">{{ api.name || api.path }}</span>
+                    <span class="recent-api-path sm-mono">{{ api.path }}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </template>
+      </main>
+    </div>
+
+    <!-- Zone 5: Bottom Status Bar & Collapsible Live Traffic Drawer -->
+    <StatusBar />
+
+    <!-- Global Modals & Drawers -->
+    <CreateWorkspaceModal
+      :open="createWorkspaceOpen"
+      @close="createWorkspaceOpen = false"
+    />
+    <PortConflictDialog />
+    <ParseErrorDrawer />
+    <CommandPaletteModal />
+    <SettingsModal />
+    <ImportExportModal />
   </div>
 </template>
 
 <style scoped>
-.ide-shell {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--sm-bg-canvas);
-  color: var(--sm-text-primary);
-  container-type: inline-size;
-  container-name: ide-shell;
-  overflow: hidden;
-}
-
-.ide-body {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-}
-
-.ide-sidebar {
-  height: 100%;
-  flex-shrink: 0;
-  min-width: 0;
-  min-height: 0;
-  background-color: var(--sm-bg-surface);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.ide-center {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.ide-main {
-  flex: 1;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background-color: var(--sm-bg-surface);
-  container-type: inline-size;
-  container-name: ide-main;
-  overflow: hidden;
-}
-
-.ide-drawer {
-  flex-shrink: 0;
-  min-width: 0;
-  min-height: 0;
-  background-color: var(--sm-bg-canvas);
-  border-top: 1px solid var(--sm-border);
-  z-index: var(--sm-z-drawer);
-  display: flex;
-  flex-direction: column;
-}
-
-.drawer-collapsed-bar {
-  height: 30px;
-  flex-shrink: 0;
+.external-conflict-banner {
   display: flex;
   align-items: center;
-  padding: 0 var(--sm-space-3);
-  border-top: 1px solid var(--sm-border);
-  background-color: var(--sm-bg-canvas);
-  color: var(--sm-text-secondary);
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--sm-wb-warning-soft);
+  border-bottom: 1px solid var(--sm-wb-warning-border);
+  color: var(--sm-wb-warning);
+  flex-shrink: 0;
+}
+
+.conflict-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.conflict-icon {
+  flex-shrink: 0;
+}
+
+.conflict-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.conflict-title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.conflict-desc {
+  color: var(--sm-wb-text-regular);
+  word-break: break-all;
+}
+
+.conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.welcome-pane,
+.workspace-empty-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 24px;
+  background: var(--sm-wb-bg);
+}
+
+.welcome-card,
+.workspace-empty-card {
+  width: 100%;
+  max-width: 620px;
+  padding: 28px 30px;
+  border-radius: var(--sm-wb-radius-lg);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.welcome-badge {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--sm-wb-radius-lg);
+  background: var(--sm-wb-accent-soft);
+  border: 1px solid var(--sm-wb-accent-border);
+  color: var(--sm-wb-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.welcome-title,
+.empty-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.welcome-desc,
+.empty-desc {
+  margin: 0;
+  max-width: 480px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--sm-wb-text-secondary);
+}
+
+.welcome-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sm-wb-text-muted);
+}
+
+.welcome-error {
+  width: 100%;
+  text-align: left;
+}
+
+.welcome-actions,
+.empty-secondary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.welcome-shortcut-row {
+  margin-top: 4px;
+}
+
+.empty-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.empty-icon {
+  color: var(--sm-wb-accent);
+}
+
+.protocol-quick-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.protocol-quick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 10px 8px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-regular);
   font-size: 12px;
   cursor: pointer;
+  transition:
+    background var(--sm-wb-ease),
+    border-color var(--sm-wb-ease),
+    color var(--sm-wb-ease);
 }
 
-.placeholder-panel,
-.placeholder-main {
-  padding: var(--sm-space-4);
+.protocol-quick-btn:hover {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-accent-border);
+  color: var(--sm-wb-text);
 }
 
-.empty-hint {
-  color: var(--sm-text-muted);
+.protocol-quick-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 500;
 }
 
-.drawer-header {
-  padding: var(--sm-space-2) var(--sm-space-3);
+.recent-apis-block {
+  width: 100%;
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--sm-wb-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+}
+
+.recent-apis-heading {
+  font-size: 11px;
   font-weight: 600;
-  font-size: 12px;
-  border-bottom: 1px solid var(--sm-border);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--sm-wb-text-muted);
 }
 
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
+.recent-apis-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px;
+}
+
+.recent-api-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-regular);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background var(--sm-wb-ease),
+    border-color var(--sm-wb-ease);
+}
+
+.recent-api-chip:hover {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-border-strong);
+}
+
+.recent-api-name {
+  font-weight: 500;
+  color: var(--sm-wb-text);
   overflow: hidden;
-  clip: rect(0, 0, 0, 0);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.ws-form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sm-space-3);
-}
-
-.ws-field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sm-space-1);
-  font-size: 12px;
-}
-
-.ws-folder-row {
-  display: flex;
-  gap: var(--sm-space-2);
-}
-
-.boot-error-msg {
-  margin: 0 0 var(--sm-space-3);
-  color: var(--sm-danger);
-}
-
-.empty-actions {
-  display: flex;
-  gap: var(--sm-space-2);
-  margin-top: var(--sm-space-3);
+.recent-api-path {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

@@ -2,8 +2,6 @@ export default {
   app: {
     title: 'SimMock',
     subtitle: '本地 Mock 与 API 调试台',
-    startingSidecar: '正在启动本地引擎…',
-    sidecarError: '本地引擎连接异常',
     retry: '重试',
   },
   nav: {

@@ -356,8 +356,10 @@ onBeforeUnmount(() => {
             :value="state.graphqlOperationName"
             placeholder="GetOrderById"
             @input="
-              state.graphqlOperationName = ($event.target as HTMLInputElement).value
-              emit('dirty')
+              ($event) => {
+                state.graphqlOperationName = ($event.target as HTMLInputElement).value
+                emit('dirty')
+              }
             "
           />
         </label>
@@ -629,8 +631,10 @@ onBeforeUnmount(() => {
           :value="state.wsSendText"
           :placeholder="t('api.wsSendPlaceholder')"
           @input="
-            state.wsSendText = ($event.target as HTMLTextAreaElement).value
-            emit('dirty')
+            ($event) => {
+              state.wsSendText = ($event.target as HTMLTextAreaElement).value
+              emit('dirty')
+            }
           "
         />
       </div>

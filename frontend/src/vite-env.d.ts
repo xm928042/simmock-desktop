@@ -1,10 +1,1 @@
 /// <reference types="vite/client" />
-
-interface ImportMetaEnv {
-  readonly VITE_SIDECAR_PORT?: string
-  readonly VITE_SIDECAR_TOKEN?: string
-}
-
-interface ImportMeta {
-  readonly env: ImportMetaEnv
-}

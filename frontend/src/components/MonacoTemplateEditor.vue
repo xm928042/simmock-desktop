@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type * as MonacoType from 'monaco-editor'
-import { useThemeStore } from '../stores/theme.ts'
+import { useWorkbenchStore } from '../stores/workbench.ts'
 import { LANG_ID, registerTplCompletion } from '../utils/tplCompletionProvider.ts'
 
 const props = withDefaults(
@@ -26,7 +26,7 @@ const emit = defineEmits<{
   (e: 'update:modelValue', val: string): void
 }>()
 
-const themeStore = useThemeStore()
+const workbench = useWorkbenchStore()
 const hostRef = ref<HTMLElement | null>(null)
 const monacoFailed = ref(false)
 
@@ -60,7 +60,7 @@ function defineThemes(m: typeof MonacoType): void {
 }
 
 function activeThemeName(): string {
-  const resolved = props.theme ?? themeStore.resolvedTheme
+  const resolved = props.theme ?? workbench.theme
   return resolved === 'dark' ? 'simmock-dark' : 'simmock-light'
 }
 
@@ -214,7 +214,7 @@ watch(
 )
 
 watch(
-  () => [props.theme, themeStore.resolvedTheme],
+  () => [props.theme, workbench.theme],
   () => {
     if (monacoMod) {
       monacoMod.editor.setTheme(activeThemeName())

@@ -209,6 +209,27 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     settingsModalOpen.value = open
   }
 
+  async function hydratePreferences(): Promise<void> {
+    const saved = readPersistedPrefs()
+    if (saved.sidebarCollapsed !== undefined) sidebarCollapsed.value = saved.sidebarCollapsed
+    if (saved.sidebarWidth !== undefined) sidebarWidth.value = saved.sidebarWidth
+    if (saved.splitDirection !== undefined) splitDirection.value = saved.splitDirection
+    if (saved.splitRatio !== undefined) splitRatio.value = saved.splitRatio
+    if (saved.trafficDrawerHeight !== undefined) {
+      trafficDrawerHeight.value = saved.trafficDrawerHeight
+    }
+    if (saved.theme !== undefined) theme.value = saved.theme
+    if (saved.locale !== undefined) locale.value = saved.locale
+
+    applyThemeToDocument(theme.value)
+    localeListener?.(locale.value)
+    try {
+      await client.setWindowThemeBg(theme.value)
+    } catch {
+      // Non-fatal in browser preview or headless test environments.
+    }
+  }
+
   async function setTheme(nextTheme: WorkbenchTheme): Promise<void> {
     theme.value = nextTheme
     applyThemeToDocument(nextTheme)
@@ -270,6 +291,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setImportExportModalOpen,
     setParseErrorDrawerOpen,
     setSettingsModalOpen,
+    hydratePreferences,
     setTheme,
     toggleTheme,
     setLocale,

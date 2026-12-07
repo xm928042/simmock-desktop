@@ -324,6 +324,8 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
 
     const wb = useWorkbenchStore()
     wb.setClient(client)
+    await wb.hydratePreferences()
+    assert.deepEqual(themeCalls, ['dark'])
 
     // Layout clamping
     wb.setSidebarWidth(50)
@@ -346,7 +348,7 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
     assert.equal(wb.activeModule, 'bank')
     await wb.setTheme('light')
     assert.equal(wb.theme, 'light')
-    assert.deepEqual(themeCalls, ['light'])
+    assert.deepEqual(themeCalls, ['dark', 'light'])
 
     const seenLocales: string[] = []
     wb.onLocaleChange((loc) => seenLocales.push(loc))

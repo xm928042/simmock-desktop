@@ -2,8 +2,6 @@ export default {
   app: {
     title: 'SimMock',
     subtitle: 'Local Mock & API Workbench',
-    startingSidecar: 'Starting local sidecar engine…',
-    sidecarError: 'Local sidecar connection error',
     retry: 'Retry',
   },
   nav: {
