@@ -1,20 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   ChevronDown,
+  Cloud,
   Columns2,
   FolderOpen,
   Play,
   Plus,
+  RefreshCw,
   Rows2,
   Search,
+  Settings2,
   Square,
   X,
 } from 'lucide-vue-next'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
+import { useSyncStore } from '../../stores/sync.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -27,6 +32,7 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const tabs = useTabsStore()
+const sync = useSyncStore()
 
 const wsMenuOpen = ref(false)
 const envMenuOpen = ref(false)
@@ -70,6 +76,55 @@ const localEnvs = computed(() =>
 
 const serverEnvs = computed(() =>
   workspace.activeEnvironments.filter((env) => env.scope === 'server'),
+)
+
+const syncPillState = computed(() => {
+  const plan = sync.syncPlan
+  if (plan) {
+    if (!sync.isPlanCurrent) {
+      return {
+        tone: 'warning' as const,
+        icon: 'stale' as const,
+        label: t('sync.topbarStale'),
+      }
+    }
+    if (plan.conflict_count > 0) {
+      return {
+        tone: 'danger' as const,
+        icon: 'conflict' as const,
+        label: t('sync.topbarConflicts', { n: plan.conflict_count }),
+      }
+    }
+    const pending = plan.pull_count + plan.push_count
+    if (pending > 0) {
+      return {
+        tone: 'accent' as const,
+        icon: 'pending' as const,
+        label: t('sync.topbarPending', { n: pending }),
+      }
+    }
+    return {
+      tone: 'success' as const,
+      icon: 'clean' as const,
+      label: t('sync.topbarClean'),
+    }
+  }
+  const hasRemote = Boolean(
+    workspace.snapshot?.record.remote_server_url?.trim() || sync.serverUrl.trim(),
+  )
+  return {
+    tone: 'neutral' as const,
+    icon: hasRemote ? ('bound' as const) : ('unbound' as const),
+    label: hasRemote ? t('sync.topbarBound') : t('sync.topbarUnbound'),
+  }
+})
+
+watch(
+  () => workspace.activeWorkspaceId,
+  () => {
+    sync.syncFromActiveWorkspace()
+  },
+  { immediate: true },
 )
 
 function closeAllMenus(): void {
@@ -251,6 +306,11 @@ async function handleSelectEnv(slug: string | null): Promise<void> {
   if (!rec && workspace.lastError) {
     actionError.value = formatHostError(workspace.lastError, workbench.locale)
   }
+}
+
+function handleOpenEnvManager(): void {
+  envMenuOpen.value = false
+  workbench.setEnvManagerModalOpen(true)
 }
 </script>
 
@@ -489,8 +549,41 @@ async function handleSelectEnv(slug: string | null): Promise<void> {
               <Check v-if="workspace.activeEnvSlug === env.slug" :size="14" class="check-icon" />
             </div>
           </template>
+
+          <div v-if="workspace.activeWorkspaceId" class="popover-footer">
+            <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--sm popover-footer-btn"
+              data-testid="env-manage-btn"
+              @click="handleOpenEnvManager"
+            >
+              <Settings2 :size="13" />
+              <span>{{ t('envManager.manageAction') }}</span>
+            </button>
+          </div>
         </div>
       </div>
+
+      <button
+        v-if="workspace.activeWorkspaceId"
+        type="button"
+        class="sync-status-pill"
+        :class="[
+          `sync-status-pill--${syncPillState.tone}`,
+          { 'is-active': workbench.activeModule === 'sync' },
+        ]"
+        :title="workspace.snapshot?.record.remote_server_url || t('sync.topbarTooltip')"
+        data-testid="topbar-sync-pill"
+        @click="workbench.setActiveModule('sync')"
+      >
+        <AlertTriangle
+          v-if="syncPillState.icon === 'conflict' || syncPillState.icon === 'stale'"
+          :size="12"
+        />
+        <Cloud v-else-if="syncPillState.icon === 'bound'" :size="12" />
+        <RefreshCw v-else :size="12" />
+        <span class="btn-label">{{ syncPillState.label }}</span>
+      </button>
 
       <button
         type="button"
@@ -748,6 +841,71 @@ async function handleSelectEnv(slug: string | null): Promise<void> {
 .popover-menu--port {
   min-width: 260px;
   padding: 10px;
+}
+
+.popover-footer {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--sm-wb-border);
+}
+
+.popover-footer-btn {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.sync-status-pill {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  border-radius: var(--sm-wb-radius-pill);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-input-bg);
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease);
+}
+
+.sync-status-pill:hover {
+  border-color: var(--sm-wb-border-strong);
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.sync-status-pill.is-active {
+  border-color: var(--sm-wb-accent-border);
+  box-shadow: 0 0 0 1px var(--sm-wb-accent-border);
+}
+
+.sync-status-pill--danger {
+  color: var(--sm-wb-danger);
+  background: var(--sm-wb-danger-soft);
+  border-color: var(--sm-wb-danger-border);
+}
+
+.sync-status-pill--warning {
+  color: var(--sm-wb-warning);
+  background: var(--sm-wb-warning-soft);
+  border-color: var(--sm-wb-warning-border);
+}
+
+.sync-status-pill--accent {
+  color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.sync-status-pill--success {
+  color: var(--sm-wb-success);
+  background: var(--sm-wb-success-soft);
+  border-color: var(--sm-wb-success-border);
 }
 
 .popover-section-label {

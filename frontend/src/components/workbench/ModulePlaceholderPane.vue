@@ -7,7 +7,6 @@ import {
   Gauge,
   GitBranch,
   KeyRound,
-  RefreshCw,
 } from 'lucide-vue-next'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -22,14 +21,6 @@ const loadPlans = computed(() => project.value?.load_plans ?? [])
 const datasources = computed(() => project.value?.bank.datasources ?? [])
 const bankVariables = computed(() => project.value?.bank.variables ?? [])
 const bankOperations = computed(() => project.value?.bank.operations ?? [])
-const localEnvs = computed(() =>
-  (project.value?.environments ?? []).filter((e) => e.scope === 'local'),
-)
-const serverEnvs = computed(() =>
-  (project.value?.environments ?? []).filter((e) => e.scope === 'server'),
-)
-
-const remoteUrl = computed(() => workspace.snapshot?.record.remote_server_url ?? '')
 
 function goBackToCollections(): void {
   workbench.setActiveModule('collections')
@@ -231,70 +222,6 @@ function goBackToCollections(): void {
                 </div>
                 <div class="card-sub sm-mono">{{ op.datasource_key }}</div>
               </article>
-            </div>
-          </div>
-        </div>
-      </template>
-
-      <!-- Sync & History Overview -->
-      <template v-else-if="workbench.activeModule === 'sync'">
-        <div class="module-hero">
-          <div class="module-icon-wrap">
-            <RefreshCw :size="22" />
-          </div>
-          <div class="module-hero-text">
-            <h2 class="module-title">{{ t('placeholder.syncTitle') }}</h2>
-            <p class="module-desc">{{ t('placeholder.syncDesc') }}</p>
-          </div>
-          <button type="button" class="sm-btn" @click="goBackToCollections">
-            <ArrowLeft :size="14" />
-            <span>{{ t('placeholder.backToCollections') }}</span>
-          </button>
-        </div>
-
-        <div class="sync-meta-card">
-          <span class="sync-meta-label">{{ t('workbench.syncRemoteUrl') }}:</span>
-          <span class="sm-mono sync-meta-val">
-            {{ remoteUrl || t('workbench.syncNotConfigured') }}
-          </span>
-        </div>
-
-        <div class="sync-columns">
-          <div class="section-block">
-            <h3 class="section-heading">
-              <span class="sm-env-pill sm-env-pill--local">{{ t('workbench.envScopeLocal') }}</span>
-              <span>{{ t('workbench.syncLocalEnvs') }} ({{ localEnvs.length }})</span>
-            </h3>
-            <div v-if="localEnvs.length === 0" class="section-empty">
-              {{ t('workbench.moduleEmptyList') }}
-            </div>
-            <div v-else class="summary-list">
-              <div v-for="env in localEnvs" :key="env.slug" class="list-row">
-                <span class="row-key">{{ env.name }}</span>
-                <span class="card-code sm-mono">{{ env.slug }}</span>
-                <span class="metric-chip sm-mono">
-                  {{ t('workbench.envVarCount', { n: env.variables.length }) }}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div class="section-block">
-            <h3 class="section-heading">
-              <span class="sm-env-pill sm-env-pill--server">{{ t('workbench.envScopeServer') }}</span>
-              <span>{{ t('workbench.syncServerEnvs') }} ({{ serverEnvs.length }})</span>
-            </h3>
-            <div v-if="serverEnvs.length === 0" class="section-empty">
-              {{ t('workbench.moduleEmptyList') }}
-            </div>
-            <div v-else class="summary-list">
-              <div v-for="env in serverEnvs" :key="env.slug" class="list-row">
-                <span class="row-key">{{ env.name }}</span>
-                <span class="card-code sm-mono">{{ env.slug }}</span>
-                <span class="metric-chip sm-mono">
-                  {{ t('workbench.envVarCount', { n: env.variables.length }) }}
-                </span>
-              </div>
             </div>
           </div>
         </div>

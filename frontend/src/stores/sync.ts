@@ -277,6 +277,7 @@ export const useSyncStore = defineStore('sync', () => {
     const seq = ++pullSeq
     pulling.value = true
     lastError.value = null
+    lastOutcome.value = null
     try {
       const revBeforePlan = workspace.persistedRevision
       const plan = await client.syncComputePlan(wsId, remote, includeLocalEnvs.value)
@@ -365,6 +366,7 @@ export const useSyncStore = defineStore('sync', () => {
     const seq = ++commitSeq
     committing.value = true
     lastError.value = null
+    lastOutcome.value = null
     try {
       const snap = await client.syncCommitResolution({
         workspace_id: wsId,
@@ -475,6 +477,7 @@ export const useSyncStore = defineStore('sync', () => {
           }
         }
       } else {
+        remoteProject.value = null
         syncPlan.value = outcome.plan
         planSnapshotRevision.value = revAtStart
         syncSelectionAndResolutions(outcome.plan)

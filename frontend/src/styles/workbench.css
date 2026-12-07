@@ -1058,3 +1058,119 @@ html.dark {
   accent-color: var(--sm-wb-accent);
   cursor: pointer;
 }
+
+/* ============================================================================
+ * Three-Way Sync Diff Table & Semantic Badges
+ * ============================================================================ */
+
+.sm-diff-wrap {
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-md);
+  background: var(--sm-wb-input-bg);
+  overflow: auto;
+}
+
+.sm-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--sm-font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.sm-diff-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 5px 8px;
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-muted);
+  font-family: var(--sm-font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: left;
+  border-bottom: 1px solid var(--sm-wb-border);
+}
+
+.sm-diff-table td {
+  padding: 1px 8px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+}
+
+.sm-diff-ln {
+  width: 44px;
+  min-width: 44px;
+  text-align: right;
+  color: var(--sm-wb-text-muted);
+  user-select: none;
+  border-right: 1px solid var(--sm-wb-border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.sm-diff-marker {
+  width: 20px;
+  min-width: 20px;
+  text-align: center;
+  font-weight: 700;
+  user-select: none;
+}
+
+.sm-diff-code {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--sm-wb-text);
+}
+
+.sm-diff-row--same {
+  background: transparent;
+}
+
+.sm-diff-row--added {
+  background: var(--sm-wb-success-soft);
+}
+
+.sm-diff-row--added .sm-diff-marker,
+.sm-diff-row--added .sm-diff-code {
+  color: var(--sm-wb-success);
+}
+
+.sm-diff-row--removed {
+  background: var(--sm-wb-danger-soft);
+}
+
+.sm-diff-row--removed .sm-diff-marker,
+.sm-diff-row--removed .sm-diff-code {
+  color: var(--sm-wb-danger);
+}
+
+.sm-sync-pill--conflict {
+  color: var(--sm-wb-danger);
+  background: var(--sm-wb-danger-soft);
+  border-color: var(--sm-wb-danger-border);
+}
+
+.sm-sync-pill--local_modified {
+  color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.sm-sync-pill--remote_modified {
+  color: var(--sm-wb-warning);
+  background: var(--sm-wb-warning-soft);
+  border-color: var(--sm-wb-warning-border);
+}
+
+.sm-sync-pill--converged {
+  color: var(--sm-wb-success);
+  background: var(--sm-wb-success-soft);
+  border-color: var(--sm-wb-success-border);
+}
+
+.sm-sync-pill--unchanged {
+  color: var(--sm-wb-text-muted);
+  background: var(--sm-wb-panel-alt);
+  border-color: var(--sm-wb-border);
+}
+

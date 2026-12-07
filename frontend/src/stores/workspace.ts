@@ -130,6 +130,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let draftEditSeq = 0
   let pendingLoads = 0
   let pendingSaves = 0
+  let pendingActiveEnvTarget: string | null | undefined = undefined
 
   const workspaces = ref<WorkspaceSummary[]>([])
   const activeWorkspaceId = ref<string | null>(null)
@@ -247,6 +248,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     draftProject.value = cloneValue(nextSnapshot.project)
     isDirty.value = false
     externalChangeConflict.value = null
+    pendingActiveEnvTarget = undefined
     snapshotRevision.value += 1
     persistedRevision.value += 1
   }
@@ -410,6 +412,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         isDirty.value = false
         externalChangeConflict.value = null
       }
+      pendingActiveEnvTarget = undefined
       if (portConflict.value?.workspaceId === workspaceId) {
         portConflict.value = null
       }
@@ -559,6 +562,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         project.environments.push(cloned)
       }
     })
+    const activeSlug = snapshot.value?.record.active_env_slug ?? null
+    if (existingIdx >= 0 && targetSlug !== slug) {
+      if (pendingActiveEnvTarget === targetSlug) {
+        pendingActiveEnvTarget = slug
+      } else if (pendingActiveEnvTarget === undefined && activeSlug === targetSlug) {
+        pendingActiveEnvTarget = slug
+      }
+    }
     return cloned
   }
 
@@ -569,6 +580,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     mutateDraftProject((project) => {
       project.environments.splice(idx, 1)
     })
+    const activeSlug = snapshot.value?.record.active_env_slug ?? null
+    if (pendingActiveEnvTarget === slug) {
+      pendingActiveEnvTarget = null
+    } else if (pendingActiveEnvTarget === undefined && activeSlug === slug) {
+      pendingActiveEnvTarget = null
+    }
     return true
   }
 
@@ -975,6 +992,23 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           isDirty.value = false
           externalChangeConflict.value = null
         }
+
+        const currentActiveSlug = saved.record.active_env_slug
+        if (
+          currentActiveSlug &&
+          !saved.project.environments.some((env) => env.slug === currentActiveSlug)
+        ) {
+          const reconciledTarget =
+            pendingActiveEnvTarget &&
+            saved.project.environments.some((env) => env.slug === pendingActiveEnvTarget)
+              ? pendingActiveEnvTarget
+              : null
+          const reconciledRecord = await setActiveEnv(reconciledTarget)
+          if (reconciledRecord) {
+            saved.record = cloneValue(reconciledRecord)
+          }
+        }
+        pendingActiveEnvTarget = undefined
       }
       return saved
     } catch (err: unknown) {
@@ -1058,6 +1092,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (summary) {
         summary.record = cloneValue(record)
       }
+      pendingActiveEnvTarget = undefined
       return record
     } catch (err: unknown) {
       lastError.value = parseHostError(err)

@@ -15,10 +15,12 @@ import {
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
+import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
 import ImportExportModal from './components/modals/ImportExportModal.vue'
 import ParseErrorDrawer from './components/modals/ParseErrorDrawer.vue'
 import PortConflictDialog from './components/modals/PortConflictDialog.vue'
 import SettingsModal from './components/modals/SettingsModal.vue'
+import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
 import CollectionSidebar from './components/workbench/CollectionSidebar.vue'
 import ModulePlaceholderPane from './components/workbench/ModulePlaceholderPane.vue'
@@ -380,8 +382,11 @@ function badgeForApi(api: ApiSpec) {
       <CollectionSidebar v-if="showSidebar" />
 
       <main class="sm-workbench-main" data-testid="workbench-main">
+        <!-- Three-Way Sync & Conflict Diff Workbench -->
+        <SyncWorkbenchPane v-if="workbench.activeModule === 'sync'" />
+
         <!-- Non-Collection Modules -->
-        <ModulePlaceholderPane v-if="workbench.activeModule !== 'collections'" />
+        <ModulePlaceholderPane v-else-if="workbench.activeModule !== 'collections'" />
 
         <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
         <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">
@@ -548,6 +553,7 @@ function badgeForApi(api: ApiSpec) {
     <CommandPaletteModal />
     <SettingsModal />
     <ImportExportModal />
+    <EnvironmentManagerModal />
   </div>
 </template>
 

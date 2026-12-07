@@ -110,60 +110,107 @@ export function defaultSyncTokenSecretRef(projectCode?: string | null): string {
 function validateSegments(segments: string[]): boolean {
   return segments.every((seg) => {
     const trimmed = seg.trim()
-    return trimmed.length > 0 && trimmed !== '.' && trimmed !== '..'
+    return trimmed.length > 0 && seg !== '.' && seg !== '..'
   })
 }
 
-export function parseSecretRefTarget(
-  secretRef: string,
-): { scope: string; key: string } | null {
-  if (typeof secretRef !== 'string') return null
+export interface SecretRefTarget {
+  scope: string
+  key: string
+}
+
+function pushUniqueSecretCandidate(
+  candidates: SecretRefTarget[],
+  scope: string,
+  key: string,
+): void {
+  if (!scope.trim() || !key.trim()) return
+  if (!candidates.some((item) => item.scope === scope && item.key === key)) {
+    candidates.push({ scope, key })
+  }
+}
+
+export function parseSecretRefCandidates(secretRef: string): SecretRefTarget[] {
+  if (typeof secretRef !== 'string') return []
   const trimmed = secretRef.trim()
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
-    return null
+    return []
   }
+
+  const candidates: SecretRefTarget[] = []
 
   if (trimmed.startsWith('keychain://')) {
     const prefix = 'keychain://simmock/'
     if (!trimmed.startsWith(prefix)) {
-      return null
+      return []
     }
     const rest = trimmed.slice(prefix.length)
-    if (!rest) return null
+    if (!rest) return []
     const parts = rest.split('/')
     if (parts.length < 2 || !validateSegments(parts)) {
-      return null
+      return []
     }
     const key = parts[parts.length - 1]
     const scope = parts.slice(0, -1).join('/')
-    return { scope, key }
+    pushUniqueSecretCandidate(candidates, scope, key)
+    pushUniqueSecretCandidate(candidates, 'refs', trimmed)
+    return candidates
+  }
+
+  if (trimmed.startsWith('env://')) {
+    const rest = trimmed.slice('env://'.length)
+    if (!rest) return []
+    const parts = rest.split('/')
+    if (parts.length < 3 || !validateSegments(parts)) {
+      return []
+    }
+    const key = parts[parts.length - 1]
+    const env = parts[parts.length - 2]
+    const project = parts.slice(0, -2).join('/')
+    pushUniqueSecretCandidate(candidates, `env:${project}:${env}`, key)
+    pushUniqueSecretCandidate(candidates, `simmock:${project}:${env}`, key)
+    pushUniqueSecretCandidate(candidates, `${project}/${env}`, key)
+    pushUniqueSecretCandidate(candidates, 'refs', trimmed)
+    return candidates
   }
 
   if (trimmed.includes('://')) {
-    return null
+    return []
   }
 
   if (trimmed.includes('/')) {
     const parts = trimmed.split('/')
     if (parts.length < 2 || !validateSegments(parts)) {
-      return null
+      return []
     }
     const key = parts[parts.length - 1]
     const scope = parts.slice(0, -1).join('/')
-    return { scope, key }
+    pushUniqueSecretCandidate(candidates, scope, key)
+    pushUniqueSecretCandidate(candidates, 'refs', trimmed)
+    return candidates
   }
 
   if (trimmed.includes(':')) {
     const parts = trimmed.split(':')
     if (parts.length < 2 || !validateSegments(parts)) {
-      return null
+      return []
     }
     const key = parts[parts.length - 1]
     const scope = parts.slice(0, -1).join(':')
-    return { scope, key }
+    pushUniqueSecretCandidate(candidates, scope, key)
+    pushUniqueSecretCandidate(candidates, 'refs', trimmed)
+    return candidates
   }
 
-  return null
+  if (trimmed === '.' || trimmed === '..') {
+    return []
+  }
+  pushUniqueSecretCandidate(candidates, 'refs', trimmed)
+  return candidates
+}
+
+export function parseSecretRefTarget(secretRef: string): SecretRefTarget | null {
+  return parseSecretRefCandidates(secretRef)[0] ?? null
 }
 
 export function createDefaultDataSource(

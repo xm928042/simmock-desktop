@@ -39,6 +39,7 @@ import {
   envSecretScope,
   isValidEntityKey,
   isValidEnvSlug,
+  parseSecretRefCandidates,
   parseSecretRefTarget,
   sanitizeEnvSlug,
 } from '../src/utils/envBankDraft.ts'
@@ -262,7 +263,28 @@ test('envBankDraft validates slugs/keys, ports, defaults, and Keyring scope/ref 
     scope: 'server-sync',
     key: 'token',
   })
+  assert.deepEqual(parseSecretRefTarget('env://demo/staging/API_KEY'), {
+    scope: 'env:demo:staging',
+    key: 'API_KEY',
+  })
+  assert.deepEqual(parseSecretRefCandidates('env://demo/staging/API_KEY'), [
+    { scope: 'env:demo:staging', key: 'API_KEY' },
+    { scope: 'simmock:demo:staging', key: 'API_KEY' },
+    { scope: 'demo/staging', key: 'API_KEY' },
+    { scope: 'refs', key: 'env://demo/staging/API_KEY' },
+  ])
+  assert.deepEqual(parseSecretRefTarget('plain_token_key'), {
+    scope: 'refs',
+    key: 'plain_token_key',
+  })
+  assert.deepEqual(parseSecretRefCandidates('keychain://simmock/server-sync/payments'), [
+    { scope: 'server-sync', key: 'payments' },
+    { scope: 'refs', key: 'keychain://simmock/server-sync/payments' },
+  ])
   assert.equal(parseSecretRefTarget(''), null)
+  assert.equal(parseSecretRefTarget('.'), null)
+  assert.equal(parseSecretRefTarget('..'), null)
+  assert.equal(parseSecretRefTarget('env://demo/only-two'), null)
   assert.equal(parseSecretRefTarget('keychain://simmock/bank/../password'), null)
   assert.equal(parseSecretRefTarget('keychain://simmock/bank/./password'), null)
   assert.equal(parseSecretRefTarget('keychain://simmock/bank/'), null)
@@ -600,6 +622,21 @@ test('workspace store CRUD mutators enforce managed_by_server and secret hygiene
   assert.equal(workspace.deleteEnvironment('qa-server'), true)
   assert.equal(workspace.deleteEnvironment('nonexistent'), false)
 
+  // Reconcile activeEnvSlug on rename and deletion after saveWorkspace
+  await workspace.saveWorkspace()
+  await workspace.setActiveEnv('local-mock')
+  assert.equal(workspace.activeEnvSlug, 'local-mock')
+  const existingLocal = workspace.activeEnvironments.find((e) => e.slug === 'local-mock')!
+  assert.ok(workspace.upsertEnvironment({ ...existingLocal, slug: 'local-renamed' }, 'local-mock'))
+  const savedAfterRename = await workspace.saveWorkspace()
+  assert.equal(savedAfterRename?.record.active_env_slug, 'local-renamed')
+  assert.equal(workspace.activeEnvSlug, 'local-renamed')
+
+  assert.equal(workspace.deleteEnvironment('local-renamed'), true)
+  const savedAfterDelete = await workspace.saveWorkspace()
+  assert.equal(savedAfterDelete?.record.active_env_slug, null)
+  assert.equal(workspace.activeEnvSlug, null)
+
   // Datasource CRUD + managed_by_server protection
   workspace.mutateDraftProject((proj) => {
     proj.bank.datasources.push({
@@ -875,6 +912,59 @@ test('sync store executes pull -> conflict -> resolve -> commit -> push and enfo
   const finishedSlowPull = await slowPull
   assert.ok(finishedSlowPull !== null)
   assert.equal(syncStore.pulling, false)
+
+  // Blocked push (pushed === false) clears stale remoteProject and leaves plan ready for review
+  let blockNextPush = false
+  const origInvoke = transport.invoke.bind(transport)
+  transport.invoke = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+    if (cmd === HOST_IPC_COMMANDS.syncPush && blockNextPush) {
+      return {
+        plan: {
+          items: [
+            {
+              kind: 'api',
+              entity_key: 'api:http:GET:/orders/:id',
+              status: 'conflict',
+              action: 'resolve_conflict',
+              base_hash: 'h-base',
+              local_hash: 'h-local',
+              remote_hash: 'h-remote-2',
+              readonly_server_managed: false,
+            },
+          ],
+          unchanged_count: 0,
+          push_count: 0,
+          pull_count: 0,
+          converged_count: 0,
+          conflict_count: 1,
+          skipped_local_envs: ['local-mock'],
+        },
+        pushed: false,
+        updated_base_hashes: {},
+        server_response: null,
+      } as T
+    }
+    return origInvoke<T>(cmd, args)
+  }
+
+  // Pull a remote snapshot first, then hit a blocked push
+  syncStore.projectId = 'proj-1'
+  await syncStore.pullAndComputePlan()
+  assert.ok(syncStore.remoteProject !== null)
+  blockNextPush = true
+  const blockedOutcome = await syncStore.pushToServer()
+  assert.equal(blockedOutcome?.pushed, false)
+  assert.equal(syncStore.remoteProject, null)
+  assert.equal(syncStore.syncPlan?.conflict_count, 1)
+  assert.equal(syncStore.lastOutcome?.pushed, false)
+  blockNextPush = false
+
+  // Re-pull & recompute clears prior push outcome
+  await syncStore.pullAndComputePlan()
+  assert.equal(syncStore.lastOutcome, null)
+  syncStore.lastOutcome = blockedOutcome
+  await syncStore.recomputePlan()
+  assert.equal(syncStore.lastOutcome, null)
 
   // Stale pull cancellation when reset/workspace changes
   syncStore.projectId = 'slow-proj'
