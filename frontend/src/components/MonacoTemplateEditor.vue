@@ -9,11 +9,15 @@ const props = withDefaults(
     modelValue: string
     language?: string
     readonly?: boolean
+    readOnly?: boolean
+    theme?: 'dark' | 'light'
     minHeight?: number
   }>(),
   {
     language: 'json',
     readonly: false,
+    readOnly: false,
+    theme: undefined,
     minHeight: 240,
   },
 )
@@ -56,7 +60,12 @@ function defineThemes(m: typeof MonacoType): void {
 }
 
 function activeThemeName(): string {
-  return themeStore.resolvedTheme === 'dark' ? 'simmock-dark' : 'simmock-light'
+  const resolved = props.theme ?? themeStore.resolvedTheme
+  return resolved === 'dark' ? 'simmock-dark' : 'simmock-light'
+}
+
+function isEditorReadOnly(): boolean {
+  return Boolean(props.readonly || props.readOnly)
 }
 
 function effectiveLanguage(): string {
@@ -103,9 +112,53 @@ onMounted(async () => {
           signature: 'faker.uuid()',
           signature_en: 'faker.uuid()',
           returns: 'str',
-          description: '生成 UUID v4 字符串',
-          description_en: 'Generate UUID v4',
+          description: '生成 UUID 字符串',
+          description_en: 'Generate UUID string',
           example: '${faker.uuid()}',
+        },
+        {
+          name: 'faker.phone',
+          name_en: 'faker.phone',
+          category: 'faker',
+          signature: 'faker.phone()',
+          signature_en: 'faker.phone()',
+          returns: 'str',
+          description: '生成合法手机号',
+          description_en: 'Generate a valid mobile phone number',
+          example: '${faker.phone()}',
+        },
+        {
+          name: 'faker.email',
+          name_en: 'faker.email',
+          category: 'faker',
+          signature: 'faker.email()',
+          signature_en: 'faker.email()',
+          returns: 'str',
+          description: '生成随机邮箱地址',
+          description_en: 'Generate a random email address',
+          example: '${faker.email()}',
+        },
+        {
+          name: 'faker.id_card',
+          name_en: 'faker.id_card',
+          category: 'faker',
+          signature: 'faker.id_card()',
+          signature_en: 'faker.id_card()',
+          returns: 'str',
+          description: '生成带真实校验位的身份证号',
+          description_en: 'Generate Chinese ID card with valid checksum',
+          example: '${faker.id_card()}',
+        },
+        {
+          name: 'repeat',
+          name_en: 'repeat',
+          category: 'directive',
+          signature: 'repeat(min, max)',
+          signature_en: 'repeat(min, max)',
+          returns: 'list',
+          description: '重复生成数组元素',
+          description_en: 'Repeat array element template',
+          example: 'repeat(3, 5)',
         },
         {
           name: 'now_iso',
@@ -125,7 +178,7 @@ onMounted(async () => {
       value: props.modelValue,
       language: effectiveLanguage(),
       theme: activeThemeName(),
-      readOnly: props.readonly,
+      readOnly: isEditorReadOnly(),
       automaticLayout: true,
       fixedOverflowWidgets: true,
       minimap: { enabled: false },
@@ -161,11 +214,18 @@ watch(
 )
 
 watch(
-  () => themeStore.resolvedTheme,
+  () => [props.theme, themeStore.resolvedTheme],
   () => {
     if (monacoMod) {
       monacoMod.editor.setTheme(activeThemeName())
     }
+  },
+)
+
+watch(
+  () => isEditorReadOnly(),
+  (ro) => {
+    editor?.updateOptions({ readOnly: ro })
   },
 )
 
@@ -192,7 +252,7 @@ onBeforeUnmount(() => {
       v-else
       class="monaco-fallback sm-mono-num"
       :value="modelValue"
-      :readonly="readonly"
+      :readonly="isEditorReadOnly()"
       @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)"
     />
   </div>

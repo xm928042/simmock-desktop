@@ -1,0 +1,1263 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import {
+  Activity,
+  Check,
+  CheckCircle2,
+  Copy,
+  GitCompare,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-vue-next'
+import {
+  useDebugStore,
+  type DebugResponseTab,
+  type TabDebugState,
+} from '../../stores/debug.ts'
+import { useWorkbenchStore } from '../../stores/workbench.ts'
+import type {
+  ApiSpec,
+  AssertionOutcome,
+  ExampleStub,
+  HttpTimingBreakdown,
+  SchemaDiffKind,
+} from '../../types/host.ts'
+import { createDefaultExampleStub } from '../../utils/apiDraft.ts'
+import { formatHostError } from '../../utils/hostError.ts'
+import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
+
+const props = defineProps<{
+  tabId: string
+  state: TabDebugState
+  api: ApiSpec | null
+  theme: 'dark' | 'light'
+}>()
+
+const emit = defineEmits<{
+  (event: 'append-stub', stub: ExampleStub): void
+}>()
+
+const { t } = useI18n()
+const debug = useDebugStore()
+const workbench = useWorkbenchStore()
+
+const bodyViewMode = ref<'pretty' | 'raw'>('pretty')
+const copiedNotice = ref(false)
+const streamFilter = ref('')
+
+// Schema Diff State
+const expectedSourceKey = ref('__manual__')
+const manualExpectedJson = ref('{\n  \n}')
+const reportExtraFields = ref(true)
+
+// Templatize Preview Drawer State
+const templatizeOpen = ref(false)
+const templatizeStubName = ref('')
+const templatizeRunning = ref(false)
+
+watch(
+  () => [props.tabId, props.api?.examples.length],
+  () => {
+    const firstStub = props.api?.examples[0]
+    if (firstStub) {
+      expectedSourceKey.value = `stub:0`
+    } else {
+      expectedSourceKey.value = '__manual__'
+    }
+    templatizeOpen.value = false
+  },
+  { immediate: true },
+)
+
+const hasAnyResponse = computed<boolean>(() =>
+  Boolean(
+    props.state.httpResult ||
+      props.state.graphqlResult ||
+      props.state.sseResult ||
+      props.state.sseEvents.length > 0 ||
+      props.state.wsResult ||
+      props.state.wsFrames.length > 0 ||
+      props.state.grpcResult ||
+      props.state.graphqlSchema,
+  ),
+)
+
+const statusSummary = computed<{
+  label: string
+  tone: 'success' | 'accent' | 'warning' | 'danger' | 'neutral'
+} | null>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    const code = props.state.httpResult.status
+    return { label: `${code}`, tone: statusToneForHttp(code) }
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    const code = props.state.graphqlResult.status
+    const hasGqlErr = props.state.graphqlResult.errors.length > 0
+    return {
+      label: hasGqlErr ? `${code} · ${props.state.graphqlResult.errors.length} err` : `${code}`,
+      tone: hasGqlErr ? 'warning' : statusToneForHttp(code),
+    }
+  }
+  if (props.state.protocol === 'sse' && props.state.sseResult) {
+    const code = props.state.sseResult.status
+    return { label: `SSE ${code}`, tone: statusToneForHttp(code) }
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsResult) {
+    const code = props.state.wsResult.status_code
+    return {
+      label: `WS ${code}`,
+      tone: code === 101 || (code >= 200 && code < 300) ? 'success' : statusToneForHttp(code),
+    }
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    const ok = props.state.grpcResult.grpc_status === 0
+    return {
+      label: `${props.state.grpcResult.grpc_status_name} (${props.state.grpcResult.grpc_status})`,
+      tone: ok ? 'success' : 'danger',
+    }
+  }
+  return null
+})
+
+function statusToneForHttp(code: number): 'success' | 'accent' | 'warning' | 'danger' | 'neutral' {
+  if (code >= 200 && code < 300) return 'success'
+  if (code >= 300 && code < 400) return 'accent'
+  if (code >= 400 && code < 500) return 'warning'
+  if (code >= 500) return 'danger'
+  return 'neutral'
+}
+
+const totalDurationMs = computed<number | null>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return props.state.httpResult.timings.total_ms
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    return props.state.graphqlResult.timings.total_ms
+  }
+  if (props.state.protocol === 'sse' && props.state.sseResult) {
+    return props.state.sseResult.total_ms
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsResult) {
+    return props.state.wsResult.total_ms
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    return props.state.grpcResult.total_ms
+  }
+  return null
+})
+
+const timingsBreakdown = computed<HttpTimingBreakdown | null>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return props.state.httpResult.timings
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    return props.state.graphqlResult.timings
+  }
+  return null
+})
+
+const timingSegments = computed<
+  Array<{ key: string; cls: string; label: string; ms: number; pct: number }>
+>(() => {
+  const b = timingsBreakdown.value
+  if (!b) return []
+  const denom = Math.max(
+    1,
+    b.dns_ms + b.tcp_ms + b.tls_ms + b.ttfb_ms + b.download_ms,
+    b.total_ms,
+  )
+  return [
+    { key: 'dns', cls: 'sm-timing-seg--dns', label: t('api.timingDns'), ms: b.dns_ms, pct: (b.dns_ms / denom) * 100 },
+    { key: 'tcp', cls: 'sm-timing-seg--tcp', label: t('api.timingTcp'), ms: b.tcp_ms, pct: (b.tcp_ms / denom) * 100 },
+    { key: 'tls', cls: 'sm-timing-seg--tls', label: t('api.timingTls'), ms: b.tls_ms, pct: (b.tls_ms / denom) * 100 },
+    { key: 'ttfb', cls: 'sm-timing-seg--ttfb', label: t('api.timingTtfb'), ms: b.ttfb_ms, pct: (b.ttfb_ms / denom) * 100 },
+    { key: 'download', cls: 'sm-timing-seg--download', label: t('api.timingDownload'), ms: b.download_ms, pct: (b.download_ms / denom) * 100 },
+  ]
+})
+
+const timingTooltip = computed<string>(() =>
+  timingSegments.value.map((s) => `${s.label}: ${s.ms}ms`).join(' | '),
+)
+
+const rawBodyText = computed<string>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return props.state.httpResult.body_text
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    if (props.state.graphqlResult.raw_body) {
+      return props.state.graphqlResult.raw_body
+    }
+    return JSON.stringify(
+      {
+        data: props.state.graphqlResult.data,
+        errors: props.state.graphqlResult.errors,
+        extensions: props.state.graphqlResult.extensions,
+      },
+      null,
+      2,
+    )
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    const msgs = props.state.grpcResult.response_messages
+    return JSON.stringify(msgs.length === 1 ? msgs[0] : msgs, null, 2)
+  }
+  if (props.state.protocol === 'sse' && props.state.sseEvents.length > 0) {
+    return props.state.sseEvents
+      .map((ev) => `${ev.event ? `event: ${ev.event}\n` : ''}data: ${ev.data}`)
+      .join('\n\n')
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsFrames.length > 0) {
+    return props.state.wsFrames
+      .map((f, i) => `#${i + 1} [${f.frame_type}] ${f.payload}`)
+      .join('\n')
+  }
+  return ''
+})
+
+const prettyBodyText = computed<string>(() => {
+  const raw = rawBodyText.value
+  if (!raw.trim()) return ''
+  return prettyJsonLossless(raw)
+})
+
+const displayedBody = computed<string>(() =>
+  bodyViewMode.value === 'pretty' ? prettyBodyText.value : rawBodyText.value,
+)
+
+const payloadBytes = computed<number | null>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return props.state.httpResult.body_size_bytes
+  }
+  const raw = rawBodyText.value
+  if (!raw) return null
+  return new TextEncoder().encode(raw).length
+})
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const canTemplatize = computed<boolean>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    if (props.state.httpResult.body_json !== null) return true
+    const trimmed = props.state.httpResult.body_text.trim()
+    if (!trimmed) return false
+    try {
+      JSON.parse(trimmed)
+      return true
+    } catch {
+      return false
+    }
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    return props.state.graphqlResult.data !== null
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    return props.state.grpcResult.response_messages.length > 0
+  }
+  return false
+})
+
+const responseHeadersEntries = computed<Array<[string, string]>>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return Object.entries(props.state.httpResult.headers)
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    return Object.entries(props.state.graphqlResult.headers)
+  }
+  if (props.state.protocol === 'sse' && props.state.sseResult) {
+    return Object.entries(props.state.sseResult.headers)
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsResult) {
+    return Object.entries(props.state.wsResult.response_headers)
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    return Object.entries(props.state.grpcResult.response_headers)
+  }
+  return []
+})
+
+const grpcTrailersEntries = computed<Array<[string, string]>>(() => {
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    return Object.entries(props.state.grpcResult.response_trailers)
+  }
+  return []
+})
+
+const assertionOutcomes = computed<AssertionOutcome[]>(() =>
+  props.state.protocol === 'http' && props.state.httpResult
+    ? props.state.httpResult.assertions
+    : [],
+)
+
+const passedAssertionsCount = computed<number>(
+  () => assertionOutcomes.value.filter((a) => a.passed).length,
+)
+
+const streamItems = computed<
+  Array<{ seq: number; kind: string; meta: string; payload: string }>
+>(() => {
+  const q = streamFilter.value.trim().toLowerCase()
+  if (props.state.protocol === 'sse') {
+    return props.state.sseEvents
+      .map((ev, i) => ({
+        seq: i + 1,
+        kind: ev.event || 'message',
+        meta: ev.id ? `id=${ev.id}` : '',
+        payload: ev.data,
+      }))
+      .filter(
+        (item) =>
+          !q ||
+          item.kind.toLowerCase().includes(q) ||
+          item.payload.toLowerCase().includes(q),
+      )
+  }
+  return props.state.wsFrames
+    .map((f, i) => ({
+      seq: i + 1,
+      kind: f.frame_type,
+      meta: '',
+      payload: f.payload,
+    }))
+    .filter(
+      (item) =>
+        !q ||
+        item.kind.toLowerCase().includes(q) ||
+        item.payload.toLowerCase().includes(q),
+    )
+})
+
+const streamTotalCount = computed<number>(() =>
+  props.state.protocol === 'sse'
+    ? props.state.sseEvents.length
+    : props.state.wsFrames.length,
+)
+
+const formattedTemplatizePreview = computed<string>(() => {
+  if (props.state.templatizeResult === null) return ''
+  return JSON.stringify(props.state.templatizeResult, null, 2)
+})
+
+const formattedGraphqlSchema = computed<string>(() => {
+  if (!props.state.graphqlSchema) return ''
+  return JSON.stringify(props.state.graphqlSchema, null, 2)
+})
+
+function setActiveTab(tab: DebugResponseTab): void {
+  props.state.activeResponseTab = tab
+}
+
+async function handleCopyResponse(): Promise<void> {
+  const text = displayedBody.value
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedNotice.value = true
+    setTimeout(() => {
+      copiedNotice.value = false
+    }, 1800)
+  } catch {
+    // Clipboard unavailable in restricted environment.
+  }
+}
+
+function handleClearStream(): void {
+  if (props.state.protocol === 'sse') {
+    props.state.sseEvents = []
+  } else if (props.state.protocol === 'websocket') {
+    props.state.wsFrames = []
+  }
+}
+
+async function handleRunSchemaDiff(): Promise<void> {
+  let expectedPayload: string = manualExpectedJson.value
+  if (expectedSourceKey.value.startsWith('stub:') && props.api) {
+    const idx = Number(expectedSourceKey.value.slice(5))
+    const stub = props.api.examples[idx]
+    if (stub) {
+      expectedPayload = stub.response_body
+    }
+  }
+  await debug.runSchemaDiff(props.tabId, expectedPayload, reportExtraFields.value)
+}
+
+function diffKindLabel(kind: SchemaDiffKind): string {
+  if (kind === 'missing_field') return t('api.schemaDiffMissing')
+  if (kind === 'type_mismatch') return t('api.schemaDiffTypeMismatch')
+  return t('api.schemaDiffExtra')
+}
+
+function diffKindBadgeClass(kind: SchemaDiffKind): string {
+  if (kind === 'missing_field') return 'sm-pill-badge--danger'
+  if (kind === 'type_mismatch') return 'sm-pill-badge--warning'
+  return 'sm-pill-badge--accent'
+}
+
+async function handleRunTemplatize(): Promise<void> {
+  templatizeRunning.value = true
+  try {
+    const res = await debug.runTemplatize(props.tabId)
+    if (res !== null) {
+      const nextNum = (props.api?.examples.length ?? 0) + 1
+      templatizeStubName.value = `Templatized Stub ${nextNum}`
+      templatizeOpen.value = true
+    }
+  } finally {
+    templatizeRunning.value = false
+  }
+}
+
+function handleConfirmAppendStub(): void {
+  if (props.state.templatizeResult === null) return
+  const base = createDefaultExampleStub(props.state.protocol, props.api?.examples.length ?? 0)
+  base.name = templatizeStubName.value.trim() || base.name
+  base.is_default = (props.api?.examples.length ?? 0) === 0
+  base.is_recorded = true
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    base.status_code = props.state.httpResult.status
+  }
+  base.response_body = JSON.stringify(props.state.templatizeResult, null, 2)
+  base.response_format = 'json'
+  emit('append-stub', base)
+  templatizeOpen.value = false
+}
+</script>
+
+<template>
+  <div class="response-pane">
+    <!-- Top Response Summary Bar -->
+    <div class="response-header">
+      <div class="response-metrics">
+        <span class="response-title">{{ t('debug.response') }}</span>
+
+        <span
+          v-if="statusSummary"
+          class="sm-pill-badge"
+          :class="`sm-pill-badge--${statusSummary.tone}`"
+        >
+          {{ statusSummary.label }}
+        </span>
+
+        <span v-if="totalDurationMs !== null" class="metric-item sm-mono">
+          {{ totalDurationMs }} ms
+        </span>
+
+        <span v-if="payloadBytes !== null" class="metric-item sm-mono">
+          {{ formatBytes(payloadBytes) }}
+        </span>
+
+        <!-- Inline Timing Waterfall Mini Bar -->
+        <div
+          v-if="timingsBreakdown"
+          class="sm-timing-bar"
+          :title="timingTooltip"
+          @click="setActiveTab('timing')"
+        >
+          <span
+            v-for="seg in timingSegments"
+            :key="seg.key"
+            :class="seg.cls"
+            :style="{ width: `${Math.max(seg.ms > 0 ? 4 : 0, seg.pct)}%` }"
+          />
+        </div>
+      </div>
+
+      <div class="response-actions">
+        <button
+          v-if="api"
+          type="button"
+          class="sm-btn sm-btn--sm"
+          :disabled="!canTemplatize || templatizeRunning"
+          :title="canTemplatize ? t('api.templatize') : t('api.templatizeNoJson')"
+          @click="handleRunTemplatize"
+        >
+          <Sparkles :size="12" />
+          <span>{{ t('api.templatize') }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Error Banner -->
+    <div v-if="state.lastError" class="response-banner">
+      <div class="sm-alert sm-alert--danger" role="alert">
+        <XCircle :size="15" class="banner-icon" />
+        <span>{{ formatHostError(state.lastError, workbench.locale) }}</span>
+      </div>
+    </div>
+
+    <!-- Templatize Preview Card -->
+    <div v-if="templatizeOpen && state.templatizeResult !== null" class="templatize-drawer">
+      <div class="templatize-header">
+        <span class="templatize-title">
+          <Sparkles :size="13" class="accent-icon" />
+          <span>{{ t('api.templatizePreviewTitle') }}</span>
+        </span>
+        <button
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+          @click="templatizeOpen = false"
+        >
+          <X :size="13" />
+        </button>
+      </div>
+      <pre class="sm-code-pre sm-scroll templatize-pre">{{ formattedTemplatizePreview }}</pre>
+      <div class="templatize-footer">
+        <input
+          v-model="templatizeStubName"
+          type="text"
+          class="sm-input compact-input templatize-name-input"
+          :placeholder="t('api.templatizeStubNamePlaceholder')"
+        />
+        <button type="button" class="sm-btn sm-btn--sm" @click="templatizeOpen = false">
+          {{ t('api.templatizeCancel') }}
+        </button>
+        <button
+          type="button"
+          class="sm-btn sm-btn--primary sm-btn--sm"
+          @click="handleConfirmAppendStub"
+        >
+          <Check :size="12" />
+          <span>{{ t('api.templatizeAppendStub') }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Response Sub-Tabs -->
+    <div class="sm-subtabs">
+      <button
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'body' }"
+        @click="setActiveTab('body')"
+      >
+        <span>{{ bodyViewMode === 'pretty' ? t('api.responsePretty') : t('api.responseRaw') }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'headers' }"
+        @click="setActiveTab('headers')"
+      >
+        <span>{{ t('api.responseHeaders') }}</span>
+        <span v-if="responseHeadersEntries.length > 0" class="sm-subtab-count">
+          {{ responseHeadersEntries.length }}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'assertions' }"
+        @click="setActiveTab('assertions')"
+      >
+        <span>{{ t('api.responseAssertions') }}</span>
+        <span v-if="assertionOutcomes.length > 0" class="sm-subtab-count">
+          {{ passedAssertionsCount }}/{{ assertionOutcomes.length }}
+        </span>
+      </button>
+
+      <button
+        v-if="state.protocol === 'sse' || state.protocol === 'websocket'"
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'stream' }"
+        @click="setActiveTab('stream')"
+      >
+        <span>{{ t('api.responseStream') }}</span>
+        <span v-if="streamTotalCount > 0" class="sm-subtab-count">{{ streamTotalCount }}</span>
+      </button>
+
+      <button
+        v-if="timingsBreakdown"
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'timing' }"
+        @click="setActiveTab('timing')"
+      >
+        <span>{{ t('api.responseTiming') }}</span>
+      </button>
+
+      <button
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'schema_diff' }"
+        @click="setActiveTab('schema_diff')"
+      >
+        <span>{{ t('api.responseSchemaDiff') }}</span>
+        <span v-if="state.schemaDiffResult" class="sm-subtab-count">
+          {{ state.schemaDiffResult.diff_count }}
+        </span>
+      </button>
+
+      <button
+        v-if="state.protocol === 'graphql' || state.graphqlSchema"
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'schema' }"
+        @click="setActiveTab('schema')"
+      >
+        <span>{{ t('api.responseSchema') }}</span>
+      </button>
+    </div>
+
+    <!-- Response Body Content -->
+    <div class="response-body sm-scroll">
+      <!-- Empty State -->
+      <div
+        v-if="
+          !hasAnyResponse &&
+          state.activeResponseTab !== 'schema_diff' &&
+          state.activeResponseTab !== 'stream'
+        "
+        class="sm-empty-state response-empty"
+      >
+        <Activity :size="26" class="empty-icon" />
+        <div class="empty-title">{{ t('api.responseEmptyTitle') }}</div>
+        <div class="empty-desc">{{ t('api.responseEmptyDesc') }}</div>
+      </div>
+
+      <!-- Pretty / Raw Body -->
+      <div v-else-if="state.activeResponseTab === 'body'" class="body-tab-content">
+        <div class="body-tab-toolbar">
+          <div class="mode-pills">
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ 'is-active': bodyViewMode === 'pretty' }"
+              @click="bodyViewMode = 'pretty'"
+            >
+              {{ t('api.responsePretty') }}
+            </button>
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ 'is-active': bodyViewMode === 'raw' }"
+              @click="bodyViewMode = 'raw'"
+            >
+              {{ t('api.responseRaw') }}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            :disabled="!displayedBody"
+            @click="handleCopyResponse"
+          >
+            <Check v-if="copiedNotice" :size="12" />
+            <Copy v-else :size="12" />
+            <span>{{ copiedNotice ? t('api.copied') : t('api.responseCopy') }}</span>
+          </button>
+        </div>
+
+        <pre class="sm-code-pre sm-scroll response-pre">{{ displayedBody }}</pre>
+      </div>
+
+      <!-- Response Headers (& gRPC Trailers) -->
+      <div v-else-if="state.activeResponseTab === 'headers'" class="headers-tab">
+        <table class="sm-table">
+          <thead>
+            <tr>
+              <th>{{ t('api.keyPlaceholder') }}</th>
+              <th>{{ t('api.valuePlaceholder') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="responseHeadersEntries.length === 0">
+              <td colspan="2" class="empty-cell">-</td>
+            </tr>
+            <tr v-for="[k, v] in responseHeadersEntries" :key="k">
+              <td class="sm-mono header-key">{{ k }}</td>
+              <td class="sm-mono header-val">{{ v }}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <template v-if="grpcTrailersEntries.length > 0">
+          <div class="trailers-heading">{{ t('api.responseTrailers') }}</div>
+          <table class="sm-table">
+            <tbody>
+              <tr v-for="[k, v] in grpcTrailersEntries" :key="k">
+                <td class="sm-mono header-key">{{ k }}</td>
+                <td class="sm-mono header-val">{{ v }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </div>
+
+      <!-- Assertions Outcomes -->
+      <div v-else-if="state.activeResponseTab === 'assertions'" class="assertions-tab">
+        <div v-if="assertionOutcomes.length === 0" class="empty-muted">
+          {{ t('api.assertionsEmpty') }}
+        </div>
+        <template v-else>
+          <div
+            class="sm-alert"
+            :class="
+              passedAssertionsCount === assertionOutcomes.length
+                ? 'sm-alert--success'
+                : 'sm-alert--danger'
+            "
+          >
+            <CheckCircle2
+              v-if="passedAssertionsCount === assertionOutcomes.length"
+              :size="15"
+              class="banner-icon"
+            />
+            <XCircle v-else :size="15" class="banner-icon" />
+            <span>
+              {{
+                passedAssertionsCount === assertionOutcomes.length
+                  ? t('api.assertionsPassed', {
+                      passed: passedAssertionsCount,
+                      total: assertionOutcomes.length,
+                    })
+                  : t('api.assertionsFailed', {
+                      passed: passedAssertionsCount,
+                      total: assertionOutcomes.length,
+                    })
+              }}
+            </span>
+          </div>
+
+          <table class="sm-table">
+            <thead>
+              <tr>
+                <th>{{ t('api.assertionStatusCol') }}</th>
+                <th>{{ t('api.assertionTargetCol') }}</th>
+                <th>{{ t('api.assertionExpectedCol') }}</th>
+                <th>{{ t('api.assertionActualCol') }}</th>
+                <th>{{ t('api.schemaDiffMessageCol') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(outcome, idx) in assertionOutcomes" :key="idx">
+                <td>
+                  <span
+                    class="sm-pill-badge"
+                    :class="outcome.passed ? 'sm-pill-badge--success' : 'sm-pill-badge--danger'"
+                  >
+                    {{ outcome.passed ? t('api.assertionPass') : t('api.assertionFail') }}
+                  </span>
+                </td>
+                <td class="sm-mono">{{ outcome.target }} ({{ outcome.operator }})</td>
+                <td class="sm-mono">{{ outcome.expected ?? '-' }}</td>
+                <td class="sm-mono">{{ outcome.actual ?? '-' }}</td>
+                <td>
+                  {{ workbench.locale === 'en-US' ? outcome.message_en : outcome.message_zh }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </div>
+
+      <!-- Live Stream (SSE / WebSocket, bounded 500 items) -->
+      <div v-else-if="state.activeResponseTab === 'stream'" class="stream-tab">
+        <div class="stream-toolbar">
+          <input
+            v-model="streamFilter"
+            type="text"
+            class="sm-input compact-input stream-filter"
+            :placeholder="t('api.streamFilterPlaceholder')"
+          />
+          <span class="stream-meta sm-mono">
+            {{ t('api.streamCount', { n: streamTotalCount }) }}
+          </span>
+          <span
+            v-if="state.sseResult?.truncated_by_max_events"
+            class="sm-pill-badge sm-pill-badge--warning"
+          >
+            {{ t('api.streamTruncated') }}
+          </span>
+          <span
+            v-if="state.sseResult?.timed_out || state.wsResult?.timed_out"
+            class="sm-pill-badge sm-pill-badge--warning"
+          >
+            {{ t('api.streamTimedOut') }}
+          </span>
+          <button
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            :disabled="streamTotalCount === 0"
+            @click="handleClearStream"
+          >
+            <Trash2 :size="12" />
+            <span>{{ t('api.streamClear') }}</span>
+          </button>
+        </div>
+
+        <div v-if="streamItems.length === 0" class="empty-muted stream-empty">
+          {{ t('api.streamEmpty') }}
+        </div>
+
+        <table v-else class="sm-table">
+          <thead>
+            <tr>
+              <th class="col-seq">{{ t('api.streamSeq') }}</th>
+              <th class="col-type">{{ t('api.streamType') }}</th>
+              <th>{{ t('api.streamPayload') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in streamItems" :key="item.seq">
+              <td class="sm-mono col-seq">{{ item.seq }}</td>
+              <td class="col-type">
+                <span class="sm-pill-badge sm-pill-badge--accent">{{ item.kind }}</span>
+                <span v-if="item.meta" class="stream-item-meta sm-mono">{{ item.meta }}</span>
+              </td>
+              <td class="sm-mono stream-payload-cell">{{ item.payload }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Detailed Timing Waterfall Tab -->
+      <div v-else-if="state.activeResponseTab === 'timing' && timingsBreakdown" class="timing-tab">
+        <div class="timing-rows">
+          <div v-for="seg in timingSegments" :key="seg.key" class="timing-row">
+            <span class="timing-label">{{ seg.label }}</span>
+            <div class="timing-track">
+              <div
+                class="timing-fill"
+                :class="seg.cls"
+                :style="{ width: `${Math.max(seg.ms > 0 ? 2 : 0, seg.pct)}%` }"
+              />
+            </div>
+            <span class="timing-ms sm-mono">{{ seg.ms }} ms</span>
+          </div>
+          <div class="timing-row timing-row--total">
+            <span class="timing-label">{{ t('api.timingTotal') }}</span>
+            <div class="timing-track" />
+            <span class="timing-ms sm-mono">{{ timingsBreakdown.total_ms }} ms</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Schema Diff Tab -->
+      <div v-else-if="state.activeResponseTab === 'schema_diff'" class="schema-diff-tab">
+        <div class="diff-controls">
+          <label class="sm-field diff-source-field">
+            <span class="sm-field-label">{{ t('api.schemaDiffExpectedSource') }}</span>
+            <select v-model="expectedSourceKey" class="sm-select compact-input">
+              <option
+                v-for="(stub, idx) in api?.examples ?? []"
+                :key="idx"
+                :value="`stub:${idx}`"
+              >
+                Stub: {{ stub.name }} ({{ stub.status_code }})
+              </option>
+              <option value="__manual__">{{ t('api.schemaDiffManualJson') }}</option>
+            </select>
+          </label>
+
+          <label class="sm-checkbox-label diff-checkbox">
+            <input v-model="reportExtraFields" type="checkbox" class="sm-checkbox" />
+            <span>{{ t('api.schemaDiffReportExtra') }}</span>
+          </label>
+
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            @click="handleRunSchemaDiff"
+          >
+            <GitCompare :size="12" />
+            <span>{{ t('api.schemaDiffRun') }}</span>
+          </button>
+        </div>
+
+        <textarea
+          v-if="expectedSourceKey === '__manual__'"
+          v-model="manualExpectedJson"
+          rows="5"
+          class="sm-textarea sm-mono"
+          :placeholder="t('api.schemaDiffExpectedPlaceholder')"
+        />
+
+        <div v-if="state.schemaDiffResult" class="diff-results">
+          <div
+            class="sm-alert"
+            :class="state.schemaDiffResult.clean ? 'sm-alert--success' : 'sm-alert--warning'"
+          >
+            <CheckCircle2 v-if="state.schemaDiffResult.clean" :size="15" class="banner-icon" />
+            <GitCompare v-else :size="15" class="banner-icon" />
+            <span>
+              {{
+                state.schemaDiffResult.clean
+                  ? t('api.schemaDiffClean')
+                  : t('api.schemaDiffFound', { n: state.schemaDiffResult.diff_count })
+              }}
+            </span>
+          </div>
+
+          <table v-if="state.schemaDiffResult.diffs.length > 0" class="sm-table">
+            <thead>
+              <tr>
+                <th>{{ t('api.schemaDiffPathCol') }}</th>
+                <th>{{ t('api.schemaDiffKindCol') }}</th>
+                <th>{{ t('api.schemaDiffExpectedCol') }}</th>
+                <th>{{ t('api.schemaDiffActualCol') }}</th>
+                <th>{{ t('api.schemaDiffMessageCol') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(diff, idx) in state.schemaDiffResult.diffs" :key="idx">
+                <td class="sm-mono">{{ diff.path }}</td>
+                <td>
+                  <span class="sm-pill-badge" :class="diffKindBadgeClass(diff.kind)">
+                    {{ diffKindLabel(diff.kind) }}
+                  </span>
+                </td>
+                <td class="sm-mono">{{ diff.expected }}</td>
+                <td class="sm-mono">{{ diff.actual }}</td>
+                <td>
+                  {{ workbench.locale === 'en-US' ? diff.message_en : diff.message_zh }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- GraphQL Introspected Schema JSON Tab -->
+      <div v-else-if="state.activeResponseTab === 'schema'" class="body-tab-content">
+        <div v-if="!formattedGraphqlSchema" class="empty-muted">
+          {{ t('api.graphqlSchemaEmpty') }}
+        </div>
+        <pre v-else class="sm-code-pre sm-scroll response-pre">{{ formattedGraphqlSchema }}</pre>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.response-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  background: var(--sm-wb-bg);
+  overflow: hidden;
+}
+
+.response-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  flex-wrap: wrap;
+}
+
+.response-metrics {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.response-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.metric-item {
+  font-size: 11.5px;
+  color: var(--sm-wb-text-secondary);
+}
+
+.response-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.response-banner {
+  padding: 8px 12px 0;
+}
+
+.banner-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.templatize-drawer {
+  margin: 8px 12px 0;
+  padding: 10px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-accent-border);
+  background: var(--sm-wb-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.templatize-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.templatize-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.accent-icon {
+  color: var(--sm-wb-accent);
+}
+
+.templatize-pre {
+  max-height: 160px;
+}
+
+.templatize-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.templatize-name-input {
+  flex: 1 1 auto;
+}
+
+.compact-input {
+  height: 27px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.response-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.response-empty {
+  margin: auto;
+}
+
+.empty-icon {
+  color: var(--sm-wb-text-muted);
+}
+
+.empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.empty-desc {
+  max-width: 340px;
+  font-size: 12px;
+  color: var(--sm-wb-text-secondary);
+}
+
+.body-tab-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 8px;
+}
+
+.body-tab-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mode-pills {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  gap: 2px;
+}
+
+.mode-pill {
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.mode-pill.is-active {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  font-weight: 600;
+}
+
+.response-pre {
+  flex: 1 1 auto;
+  min-height: 140px;
+}
+
+.headers-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.header-key {
+  font-weight: 600;
+  color: var(--sm-wb-text);
+  width: 36%;
+}
+
+.header-val {
+  word-break: break-all;
+}
+
+.trailers-heading {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sm-wb-text-secondary);
+}
+
+.assertions-tab,
+.stream-tab,
+.schema-diff-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stream-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.stream-filter {
+  flex: 1 1 180px;
+}
+
+.stream-meta {
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+}
+
+.stream-empty {
+  padding: 18px 0;
+  text-align: center;
+}
+
+.col-seq {
+  width: 48px;
+}
+
+.col-type {
+  width: 140px;
+}
+
+.stream-item-meta {
+  margin-left: 4px;
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+}
+
+.stream-payload-cell {
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.timing-tab {
+  padding: 4px 0;
+}
+
+.timing-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.timing-row {
+  display: grid;
+  grid-template-columns: 120px 1fr 72px;
+  align-items: center;
+  gap: 10px;
+}
+
+.timing-row--total {
+  padding-top: 8px;
+  border-top: 1px solid var(--sm-wb-border);
+  font-weight: 600;
+}
+
+.timing-label {
+  font-size: 12px;
+  color: var(--sm-wb-text-regular);
+}
+
+.timing-track {
+  height: 10px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-panel-alt);
+  overflow: hidden;
+}
+
+.timing-fill {
+  height: 100%;
+  border-radius: var(--sm-wb-radius-pill);
+}
+
+.timing-ms {
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--sm-wb-text);
+}
+
+.diff-controls {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.diff-source-field {
+  flex: 1 1 200px;
+}
+
+.diff-checkbox {
+  padding-bottom: 4px;
+}
+
+.diff-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.empty-cell,
+.empty-muted {
+  color: var(--sm-wb-text-muted);
+  font-size: 12px;
+}
+</style>
