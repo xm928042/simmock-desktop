@@ -4,7 +4,6 @@ import { useI18n } from 'vue-i18n'
 import {
   ArrowLeft,
   Gauge,
-  GitBranch,
 } from 'lucide-vue-next'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -14,7 +13,6 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
 const project = computed(() => workspace.draftProject)
-const scenarios = computed(() => project.value?.scenarios ?? [])
 const loadPlans = computed(() => project.value?.load_plans ?? [])
 
 function goBackToCollections(): void {
@@ -25,52 +23,8 @@ function goBackToCollections(): void {
 <template>
   <section class="placeholder-pane sm-scroll">
     <div class="placeholder-inner">
-      <!-- Scenarios Overview -->
-      <template v-if="workbench.activeModule === 'scenarios'">
-        <div class="module-hero">
-          <div class="module-icon-wrap">
-            <GitBranch :size="22" />
-          </div>
-          <div class="module-hero-text">
-            <h2 class="module-title">{{ t('placeholder.scenariosTitle') }}</h2>
-            <p class="module-desc">
-              {{ t('placeholder.scenariosDesc', { n: scenarios.length }) }}
-            </p>
-          </div>
-          <button type="button" class="sm-btn" @click="goBackToCollections">
-            <ArrowLeft :size="14" />
-            <span>{{ t('placeholder.backToCollections') }}</span>
-          </button>
-        </div>
-
-        <div v-if="scenarios.length === 0" class="sm-empty-state module-empty">
-          <span>{{ t('workbench.moduleEmptyList') }}</span>
-        </div>
-
-        <div v-else class="summary-grid">
-          <article v-for="sc in scenarios" :key="sc.id" class="summary-card">
-            <div class="card-header">
-              <span class="card-title">{{ sc.name || sc.id }}</span>
-              <span class="card-code sm-mono">{{ sc.id }}</span>
-            </div>
-            <p v-if="sc.description" class="card-desc">{{ sc.description }}</p>
-            <div class="card-metrics">
-              <span class="metric-chip sm-mono">
-                {{ t('workbench.scenarioSetup') }}: {{ sc.setup_steps.length }}
-              </span>
-              <span class="metric-chip sm-mono">
-                {{ t('workbench.scenarioMain') }}: {{ sc.main_steps.length }}
-              </span>
-              <span class="metric-chip sm-mono">
-                {{ t('workbench.scenarioTeardown') }}: {{ sc.teardown_steps.length }}
-              </span>
-            </div>
-          </article>
-        </div>
-      </template>
-
       <!-- Load Runner Overview -->
-      <template v-else-if="workbench.activeModule === 'load'">
+      <template v-if="workbench.activeModule === 'load'">
         <div class="module-hero">
           <div class="module-icon-wrap">
             <Gauge :size="22" />

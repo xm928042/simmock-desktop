@@ -1368,3 +1368,251 @@ html.dark {
   }
 }
 
+/* ============================================================================
+ * Scenario Orchestration Workbench, 3-Phase Lanes & Diagnostics Timeline
+ * ============================================================================ */
+
+.sm-scenario-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--sm-wb-bg);
+}
+
+.sm-scenario-header {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  flex-shrink: 0;
+}
+
+.sm-scenario-split {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  overflow: hidden;
+}
+
+.sm-scenario-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  overflow: hidden;
+}
+
+.sm-scenario-sidebar-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+  flex-shrink: 0;
+}
+
+.sm-scenario-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sm-scenario-list-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-regular);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--sm-wb-ease),
+    border-color var(--sm-wb-ease);
+}
+
+.sm-scenario-list-item:hover {
+  background: var(--sm-wb-hover);
+  border-color: var(--sm-wb-border-strong);
+}
+
+.sm-scenario-list-item.is-selected {
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+}
+
+.sm-scenario-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  background: var(--sm-wb-bg);
+}
+
+.sm-scenario-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sm-scenario-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease);
+}
+
+.sm-scenario-lane--setup {
+  border-left: 3px solid var(--sm-wb-accent);
+}
+
+.sm-scenario-lane--main {
+  border-left: 3px solid var(--sm-wb-warning);
+}
+
+.sm-scenario-lane--teardown {
+  border-left: 3px solid var(--sm-wb-success);
+}
+
+.sm-scenario-lane.is-drop-target {
+  border-color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+}
+
+.sm-scenario-lane-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sm-scenario-step-card {
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  overflow: hidden;
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease);
+}
+
+.sm-scenario-step-card.is-drop-before {
+  border-top: 2px solid var(--sm-wb-accent);
+}
+
+.sm-scenario-step-card.is-dragging {
+  opacity: 0.6;
+}
+
+.sm-scenario-step-card--main-bank-risk {
+  border-color: var(--sm-wb-warning-border);
+}
+
+.sm-scenario-step-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: var(--sm-wb-elevated);
+  border-bottom: 1px solid var(--sm-wb-border-subtle);
+}
+
+.sm-scenario-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--sm-wb-text-muted);
+  cursor: grab;
+  padding: 2px;
+  border-radius: var(--sm-wb-radius-xs);
+}
+
+.sm-scenario-drag-handle:hover {
+  color: var(--sm-wb-text);
+  background: var(--sm-wb-hover);
+}
+
+.sm-scenario-step-body {
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--sm-wb-panel);
+}
+
+.sm-scenario-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+}
+
+.sm-scenario-timeline-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+}
+
+.sm-scenario-timeline-item--pass {
+  border-left: 3px solid var(--sm-wb-success);
+}
+
+.sm-scenario-timeline-item--fail {
+  border-left: 3px solid var(--sm-wb-danger);
+}
+
+.sm-scenario-assertion-pass {
+  color: var(--sm-wb-success);
+  font-weight: 600;
+}
+
+.sm-scenario-assertion-fail {
+  color: var(--sm-wb-danger);
+  font-weight: 600;
+}
+
+@media (max-width: 960px) {
+  .sm-scenario-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: 220px 1fr;
+  }
+
+  .sm-scenario-sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--sm-wb-border);
+  }
+}
+

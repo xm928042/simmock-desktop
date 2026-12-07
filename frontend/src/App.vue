@@ -21,6 +21,7 @@ import ImportExportModal from './components/modals/ImportExportModal.vue'
 import ParseErrorDrawer from './components/modals/ParseErrorDrawer.vue'
 import PortConflictDialog from './components/modals/PortConflictDialog.vue'
 import SettingsModal from './components/modals/SettingsModal.vue'
+import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.vue'
 import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
 import CollectionSidebar from './components/workbench/CollectionSidebar.vue'
@@ -389,8 +390,11 @@ function badgeForApi(api: ApiSpec) {
         <!-- Data Bank Manager Workbench -->
         <DataBankWorkbenchPane v-else-if="workbench.activeModule === 'bank'" />
 
-        <!-- Non-Collection Modules -->
-        <ModulePlaceholderPane v-else-if="workbench.activeModule !== 'collections'" />
+        <!-- Three-Phase Scenario Orchestration Workbench -->
+        <ScenarioWorkbenchPane v-else-if="workbench.activeModule === 'scenarios'" />
+
+        <!-- Load Runner Module -->
+        <ModulePlaceholderPane v-else-if="workbench.activeModule === 'load'" />
 
         <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
         <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">

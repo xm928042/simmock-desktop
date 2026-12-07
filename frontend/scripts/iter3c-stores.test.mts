@@ -1076,4 +1076,21 @@ test('bank and scenarios stores run operations/scenarios and guard against stale
   })
   assert.equal(await slowScPromise, null)
   assert.equal(scenariosStore.bundleById['slow-sc'], undefined)
+
+  // Rename and delete scenario state cleanup
+  scenariosStore.selectScenario('order-smoke')
+  scenariosStore.setOverrideVarsDraft('order-smoke', '{"k":1}')
+  await scenariosStore.runScenario('order-smoke', 'local-mock', { k: 1 })
+  assert.ok(scenariosStore.bundleById['order-smoke'])
+  scenariosStore.renameScenarioState('order-smoke', 'order-renamed')
+  assert.equal(scenariosStore.selectedScenarioId, 'order-renamed')
+  assert.equal(scenariosStore.overrideVarsDraftById['order-smoke'], undefined)
+  assert.equal(scenariosStore.overrideVarsDraftById['order-renamed'], '{"k":1}')
+  assert.equal(scenariosStore.bundleById['order-smoke'], undefined)
+  assert.ok(scenariosStore.bundleById['order-renamed'])
+
+  scenariosStore.deleteScenarioState('order-renamed')
+  assert.equal(scenariosStore.selectedScenarioId, null)
+  assert.equal(scenariosStore.overrideVarsDraftById['order-renamed'], undefined)
+  assert.equal(scenariosStore.bundleById['order-renamed'], undefined)
 })

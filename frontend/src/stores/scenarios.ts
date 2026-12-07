@@ -53,6 +53,75 @@ export const useScenariosStore = defineStore('scenarios', () => {
     }
   }
 
+  function renameScenarioState(oldId: string, newId: string): void {
+    if (!oldId || !newId || oldId === newId) return
+
+    if (oldId in overrideVarsDraftById.value) {
+      const nextDrafts = { ...overrideVarsDraftById.value }
+      nextDrafts[newId] = nextDrafts[oldId]
+      delete nextDrafts[oldId]
+      overrideVarsDraftById.value = nextDrafts
+    }
+
+    if (oldId in bundleById.value) {
+      const nextBundles = { ...bundleById.value }
+      nextBundles[newId] = nextBundles[oldId]
+      delete nextBundles[oldId]
+      bundleById.value = nextBundles
+    }
+
+    if (oldId in errorById.value) {
+      const nextErrors = { ...errorById.value }
+      nextErrors[newId] = nextErrors[oldId]
+      delete nextErrors[oldId]
+      errorById.value = nextErrors
+    }
+
+    if (oldId in runningById.value) {
+      const nextRunning = { ...runningById.value }
+      nextRunning[newId] = nextRunning[oldId]
+      delete nextRunning[oldId]
+      runningById.value = nextRunning
+    }
+
+    if (selectedScenarioId.value === oldId) {
+      selectedScenarioId.value = newId
+    }
+  }
+
+  function deleteScenarioState(scenarioId: string): void {
+    if (!scenarioId) return
+    perScenarioSeq.delete(scenarioId)
+
+    if (scenarioId in overrideVarsDraftById.value) {
+      const nextDrafts = { ...overrideVarsDraftById.value }
+      delete nextDrafts[scenarioId]
+      overrideVarsDraftById.value = nextDrafts
+    }
+
+    if (scenarioId in bundleById.value) {
+      const nextBundles = { ...bundleById.value }
+      delete nextBundles[scenarioId]
+      bundleById.value = nextBundles
+    }
+
+    if (scenarioId in errorById.value) {
+      const nextErrors = { ...errorById.value }
+      delete nextErrors[scenarioId]
+      errorById.value = nextErrors
+    }
+
+    if (scenarioId in runningById.value) {
+      const nextRunning = { ...runningById.value }
+      delete nextRunning[scenarioId]
+      runningById.value = nextRunning
+    }
+
+    if (selectedScenarioId.value === scenarioId) {
+      selectedScenarioId.value = null
+    }
+  }
+
   async function runScenario(
     scenarioId: string,
     envSlug?: string | null,
@@ -124,6 +193,8 @@ export const useScenariosStore = defineStore('scenarios', () => {
     resetForWorkspace,
     selectScenario,
     setOverrideVarsDraft,
+    renameScenarioState,
+    deleteScenarioState,
     runScenario,
   }
 })
