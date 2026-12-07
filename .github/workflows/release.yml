@@ -80,6 +80,7 @@ jobs:
           cp "$src" "$dest"
           chmod +x "$dest"
           echo "SIMMOCK_CLI_PATH=$dest" >> "$GITHUB_ENV"
+          echo "${{ runner.temp }}/simmock-cli-stage/bin" >> "$GITHUB_PATH"
 
       - name: Stage simmock-cli sidecar binary (Windows)
         if: runner.os == 'Windows'
@@ -90,6 +91,7 @@ jobs:
           $dest = "$PWD/src-tauri/binaries/simmock-cli-${{ matrix.target }}.exe"
           Copy-Item -Path $src -Destination $dest -Force
           Add-Content -Path $env:GITHUB_ENV -Value "SIMMOCK_CLI_PATH=$dest"
+          Add-Content -Path $env:GITHUB_PATH -Value "${{ runner.temp }}\simmock-cli-stage\bin"
 
       - name: Verify and build Frontend
         working-directory: frontend
