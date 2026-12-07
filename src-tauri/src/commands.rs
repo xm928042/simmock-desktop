@@ -24,8 +24,8 @@ use crate::error::DesktopHostError;
 use crate::host_runtime::{
     DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult, DebugSseRequest,
     DebugWsRequest, DesktopHostRuntime, ExportFormatKind, MockServerStatus, ProtoMethodSummary,
-    ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome, WorkspaceSnapshot,
-    WorkspaceSummary,
+    ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome, SyncResolutionRequest,
+    WorkspaceSnapshot, WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
 use crate::load_worker::{
@@ -822,6 +822,14 @@ pub async fn sync_push(
             include_local_envs,
         )
         .await
+}
+
+#[tauri::command]
+pub async fn sync_commit_resolution(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: SyncResolutionRequest,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    runtime.sync_commit_resolution(req).await
 }
 
 // =============================================================================

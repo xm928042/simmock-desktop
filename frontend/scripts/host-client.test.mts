@@ -39,6 +39,10 @@ const FRONTEND_DIR = resolve(THIS_DIR, '..')
 const DESKTOP_ROOT = resolve(FRONTEND_DIR, '..')
 const WORKSPACE_ROOT = resolve(DESKTOP_ROOT, '..')
 
+function cloneDeepForTest<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 function makeSampleStub(name = 'Default'): ExampleStub {
   return {
     name,
@@ -112,11 +116,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 53 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 54 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 53)
+  assert.equal(commands.length, 54)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -125,7 +129,7 @@ test('all 53 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 53 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 54 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -223,10 +227,17 @@ test('HostClient maps all 53 IPC commands, camelCase Tauri arguments, Channels, 
   await client.loadReportDelete('ws-1', 'rep-1')
   await client.loadReportsCompare('ws-1', 'rep-1', 'rep-2')
 
-  // Sync (3)
+  // Sync (4)
   await client.syncComputePlan('ws-1', sampleProject, true)
   await client.syncPull('ws-1', 'https://server.local', 'proj-1', 'keychain://sync/tok')
   await client.syncPush('ws-1', 'https://server.local', 'proj-1', 'keychain://sync/tok', false)
+  await client.syncCommitResolution({
+    workspace_id: 'ws-1',
+    merged_project: sampleProject,
+    remote_project: sampleProject,
+    acknowledged_entity_keys: ['dir:orders'],
+    include_local_envs: false,
+  })
 
   // Credentials (4)
   await client.secretSet('ws-1', 'API_KEY', 'secret-val')
@@ -244,7 +255,7 @@ test('HostClient maps all 53 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 53)
+  assert.equal(recorded.length, 54)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -279,6 +290,7 @@ test('HostClient maps all 53 IPC commands, camelCase Tauri arguments, Channels, 
     'tokenSecretRef',
     'workspaceId',
   ])
+  assert.deepEqual(Object.keys(byCmd('sync_commit_resolution')), ['req'])
   assert.deepEqual(byCmd('load_reports_compare'), {
     workspaceId: 'ws-1',
     baselineReportId: 'rep-1',
@@ -535,6 +547,70 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
     await client.secretDelete('demo-scope', 'API_TOKEN')
     assert.equal(await client.secretHas('demo-scope', 'API_TOKEN'), false)
     assert.equal(storageWrites.length, 0, 'Secrets must never be persisted into Web Storage')
+
+    // Demo syncPull, syncCommitResolution (managed_by_server preservation & secret guard)
+    const pulledDemo = await client.syncPull(
+      demoId,
+      'https://sync.simmock.dev/',
+      'demo-proj',
+      'keychain://simmock/server-sync/demo',
+    )
+    assert.equal(pulledDemo.project.code, demoSnap.project.project.code)
+
+    const remoteWithManaged = cloneDeepForTest(pulledDemo)
+    remoteWithManaged.bank.datasources.push({
+      key: 'server_preset_pg',
+      name: 'Server Preset PG',
+      scope: 'server',
+      managed_by_server: true,
+      db_type: 'postgres',
+      host: 'pg.internal',
+      port: 5432,
+      database_name: 'prod',
+      username: 'ro',
+      secret_ref: 'server-preset://bank/server_preset_pg',
+      is_enabled: true,
+    })
+    const mergedWithoutManaged = cloneDeepForTest(pulledDemo)
+    mergedWithoutManaged.project.name = 'Committed Demo'
+    const committedDemo = await client.syncCommitResolution({
+      workspace_id: demoId,
+      merged_project: mergedWithoutManaged,
+      remote_project: remoteWithManaged,
+      acknowledged_entity_keys: ['bank:bank'],
+      include_local_envs: false,
+    })
+    assert.equal(committedDemo.record.name, 'Committed Demo')
+    assert.equal(committedDemo.record.remote_server_url, 'https://sync.simmock.dev')
+    assert.equal(committedDemo.record.remote_project_id, 'demo-proj')
+    const restoredManaged = committedDemo.project.bank.datasources.find(
+      (ds) => ds.key === 'server_preset_pg',
+    )
+    assert.equal(restoredManaged?.managed_by_server, true)
+    const hashesObj = JSON.parse(committedDemo.record.last_sync_hashes_json) as Record<
+      string,
+      string
+    >
+    assert.ok(typeof hashesObj['bank:bank'] === 'string' && hashesObj['bank:bank'].length > 0)
+
+    const leakyMerged = cloneDeepForTest(pulledDemo)
+    leakyMerged.environments[0].variables.push({
+      key: 'LEAK_SYNC',
+      default_value: 'plaintext-nope',
+      is_secret: true,
+      description: '',
+    })
+    await assert.rejects(
+      () =>
+        client.syncCommitResolution({
+          workspace_id: demoId,
+          merged_project: leakyMerged,
+          remote_project: remoteWithManaged,
+          acknowledged_entity_keys: ['env:local-mock'],
+          include_local_envs: false,
+        }),
+      (err: unknown) => isSecretLeakError(err),
+    )
   } finally {
     ;(globalThis as Record<string, unknown>).localStorage = origLocal
     ;(globalThis as Record<string, unknown>).sessionStorage = origSession

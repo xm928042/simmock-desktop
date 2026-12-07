@@ -375,6 +375,7 @@ pub fn run() {
             commands::sync_compute_plan,
             commands::sync_pull,
             commands::sync_push,
+            commands::sync_commit_resolution,
             // Credentials (Canonical + Compatibility Aliases)
             commands::secret_set,
             commands::secret_delete,

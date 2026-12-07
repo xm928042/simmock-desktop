@@ -130,6 +130,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const parseErrorDrawerOpen = ref<boolean>(false)
   const settingsModalOpen = ref<boolean>(false)
   const createWorkspaceModalOpen = ref<boolean>(false)
+  const envManagerModalOpen = ref<boolean>(false)
 
   const hasOpenModal = computed<boolean>(
     () =>
@@ -137,7 +138,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       importExportModalOpen.value ||
       parseErrorDrawerOpen.value ||
       settingsModalOpen.value ||
-      createWorkspaceModalOpen.value,
+      createWorkspaceModalOpen.value ||
+      envManagerModalOpen.value,
   )
 
   const theme = ref<WorkbenchTheme>(initial.theme ?? 'dark')
@@ -231,6 +233,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     createWorkspaceModalOpen.value = false
   }
 
+  function setEnvManagerModalOpen(open: boolean): void {
+    envManagerModalOpen.value = open
+  }
+
   async function hydratePreferences(): Promise<void> {
     const saved = readPersistedPrefs()
     if (saved.sidebarCollapsed !== undefined) sidebarCollapsed.value = saved.sidebarCollapsed
@@ -297,6 +303,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     parseErrorDrawerOpen,
     settingsModalOpen,
     createWorkspaceModalOpen,
+    envManagerModalOpen,
     hasOpenModal,
     theme,
     locale,
@@ -318,6 +325,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setCreateWorkspaceModalOpen,
     openCreateWorkspaceModal,
     closeCreateWorkspaceModal,
+    setEnvManagerModalOpen,
     hydratePreferences,
     setTheme,
     toggleTheme,

@@ -735,6 +735,14 @@ export interface SyncPushOutcome {
   server_response?: JsonValue | null
 }
 
+export interface SyncResolutionRequest {
+  workspace_id: string
+  merged_project: SimMockProjectEnvelope
+  remote_project: SimMockProjectEnvelope
+  acknowledged_entity_keys: string[]
+  include_local_envs: boolean
+}
+
 // =============================================================================
 // Platform, Dialog & Tray (`src-tauri/src/commands.rs`, `tray.rs`)
 // =============================================================================

@@ -24,9 +24,9 @@ use simmock_protocol::{
     export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
     import_har, import_native_json, import_openapi, import_postman_collection, import_proto,
     load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
-    validate_project_secrets, ApiSpec, AssertionSpec, BankVariableScope, EnvironmentScope,
-    EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions, ImportReport, ProtocolKind,
-    SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
+    validate_project_secrets, ApiSpec, AssertionSpec, BankVariableScope, DataSourceSpec,
+    EnvironmentScope, EnvironmentSpec, GrpcCallType, ImportFormat, ImportOptions, ImportReport,
+    ProtocolKind, SimMockProjectEnvelope, SyncPlan, PROJECT_FORMAT,
 };
 use simmock_runner::{
     detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
@@ -469,6 +469,21 @@ pub struct SyncPushOutcome {
     /// Optional parsed JSON body returned by the remote SimMock Server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_response: Option<Value>,
+}
+
+/// Request payload for atomically committing a three-way sync merge or conflict resolution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResolutionRequest {
+    /// Target workspace ID.
+    pub workspace_id: String,
+    /// Merged project envelope produced by applying pull updates and conflict choices.
+    pub merged_project: SimMockProjectEnvelope,
+    /// Remote project envelope pulled from the SimMock Server used as the new sync baseline.
+    pub remote_project: SimMockProjectEnvelope,
+    /// Entity keys whose remote baseline hash (or removal) has been acknowledged.
+    pub acknowledged_entity_keys: Vec<String>,
+    /// Whether `local`-scoped environments were included in this sync comparison.
+    pub include_local_envs: bool,
 }
 
 struct OpenWorkspaceState {
@@ -2247,6 +2262,87 @@ impl DesktopHostRuntime {
         .await;
 
         result.map_err(|err| scrub_host_error_secrets(err, &secret_list))
+    }
+
+    /// Atomically validates secret hygiene, preserves remote `managed_by_server` datasources,
+    /// persists `merged_project` to disk, and advances `last_sync_hashes_json` for all
+    /// `acknowledged_entity_keys` to match `remote_project`.
+    pub async fn sync_commit_resolution(
+        &self,
+        req: SyncResolutionRequest,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let _state = self.get_or_load_open_workspace(&req.workspace_id).await?;
+
+        validate_project_secrets(&req.merged_project).map_err(DesktopHostError::from)?;
+        validate_project_secrets(&req.remote_project).map_err(DesktopHostError::from)?;
+
+        let remote_hashes =
+            compute_project_entity_hashes(&req.remote_project, req.include_local_envs)?;
+
+        let mut merged = req.merged_project;
+        let remote_managed: Vec<DataSourceSpec> = req
+            .remote_project
+            .bank
+            .datasources
+            .iter()
+            .filter(|ds| ds.managed_by_server)
+            .cloned()
+            .collect();
+        merged.bank.datasources.retain(|ds| !ds.managed_by_server);
+        if !remote_managed.is_empty() {
+            let managed_keys: std::collections::HashSet<&str> =
+                remote_managed.iter().map(|ds| ds.key.as_str()).collect();
+            merged
+                .bank
+                .datasources
+                .retain(|ds| !managed_keys.contains(ds.key.as_str()));
+            merged.bank.datasources.extend(remote_managed);
+        }
+        validate_project_secrets(&merged).map_err(DesktopHostError::from)?;
+
+        let mut snap = self
+            .save_workspace_project(&req.workspace_id, merged)
+            .await?;
+
+        let mut next_hashes = self.inner.db.get_sync_hashes(&snap.record.id).await?;
+        let mut seen = std::collections::BTreeSet::new();
+        for key in &req.acknowledged_entity_keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            if let Some(hash) = remote_hashes.get(key) {
+                next_hashes.insert(key.clone(), hash.clone());
+            } else {
+                next_hashes.remove(key);
+            }
+        }
+
+        self.inner
+            .db
+            .set_sync_hashes(&snap.record.id, &next_hashes)
+            .await?;
+
+        let fresh_record = self
+            .inner
+            .db
+            .get_workspace(&snap.record.id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("工作区 `{}`", snap.record.id),
+                    format!("Workspace `{}`", sanitize_ascii(&snap.record.id)),
+                )
+            })?;
+        {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(&snap.record.id) {
+                open.record = fresh_record.clone();
+            }
+        }
+        snap.record = fresh_record;
+
+        Ok(snap)
     }
 
     // =========================================================================
@@ -5149,6 +5245,374 @@ service Greeter {
             .await
             .expect_err("save after shutdown must fail");
         assert_eq!(err_save.code, "desktop.runtime_shutdown");
+    }
+
+    #[tokio::test]
+    async fn sync_commit_resolution_pull_commits_disk_and_advances_base_hash() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-commit-pull-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "sync-pull-commit", "Sync Pull Commit", 0)
+            .await
+            .expect("create workspace");
+
+        let mut base_project = snap.project.clone();
+        base_project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/orders".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "List Orders".to_string(),
+            description: "initial".to_string(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"ok":true}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, base_project.clone())
+            .await
+            .expect("save base");
+
+        let base_hashes =
+            compute_project_entity_hashes(&base_project, false).expect("base hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &base_hashes)
+            .await
+            .expect("seed base hashes");
+
+        let mut remote_project = base_project.clone();
+        remote_project.apis[0].description = "remote edit".to_string();
+
+        let pre_plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_project, false)
+            .await
+            .expect("pre plan");
+        assert_eq!(pre_plan.pull_count, 1);
+
+        let committed = runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: remote_project.clone(),
+                remote_project: remote_project.clone(),
+                acknowledged_entity_keys: vec!["api:http:GET:/orders".to_string()],
+                include_local_envs: false,
+            })
+            .await
+            .expect("commit pull resolution");
+        assert_eq!(committed.project.apis[0].description, "remote edit");
+
+        let clean_plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_project, false)
+            .await
+            .expect("clean plan");
+        assert_eq!(clean_plan.pull_count, 0);
+        assert_eq!(clean_plan.conflict_count, 0);
+        assert_eq!(clean_plan.push_count, 0);
+
+        let mut local_followup = committed.project.clone();
+        local_followup.apis[0].description = "local follow-up".to_string();
+        runtime
+            .save_workspace_project(&snap.record.id, local_followup)
+            .await
+            .expect("save local follow-up");
+
+        let post_edit_plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_project, false)
+            .await
+            .expect("post edit plan");
+        assert_eq!(post_edit_plan.push_count, 1);
+        assert_eq!(post_edit_plan.conflict_count, 0);
+        assert_eq!(post_edit_plan.pull_count, 0);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_commit_resolution_keep_local_advances_base_hash_for_push_and_catches_later_remote_edit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-commit-keep-local-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "keep-local", "Keep Local", 0)
+            .await
+            .expect("create workspace");
+
+        runtime
+            .vault()
+            .set_secret("server-sync", "token", "smp_keep_local_token_123")
+            .expect("set token");
+
+        let mut base_project = snap.project.clone();
+        base_project.apis.push(ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/items".to_string(),
+            match_type: MatchType::Exact,
+            priority: 0,
+            name: "List Items".to_string(),
+            description: "base".to_string(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![default_stub("ok", 200, r#"{"items":[]}"#)],
+        });
+        runtime
+            .save_workspace_project(&snap.record.id, base_project.clone())
+            .await
+            .expect("save base");
+
+        let base_hashes =
+            compute_project_entity_hashes(&base_project, false).expect("base hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &base_hashes)
+            .await
+            .expect("seed base hashes");
+
+        let mut local_project = base_project.clone();
+        local_project.apis[0].description = "local-choice".to_string();
+        runtime
+            .save_workspace_project(&snap.record.id, local_project.clone())
+            .await
+            .expect("save local edit");
+
+        let mut remote_h2 = base_project.clone();
+        remote_h2.apis[0].description = "remote-H2".to_string();
+
+        let conflict_plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_h2, false)
+            .await
+            .expect("conflict plan");
+        assert_eq!(conflict_plan.conflict_count, 1);
+
+        runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: local_project.clone(),
+                remote_project: remote_h2.clone(),
+                acknowledged_entity_keys: vec!["api:http:GET:/items".to_string()],
+                include_local_envs: false,
+            })
+            .await
+            .expect("commit keep_local resolution");
+
+        // Concurrent remote edit (H4) after committing resolution against H2 MUST still trigger Conflict.
+        let mut remote_h4 = base_project.clone();
+        remote_h4.apis[0].description = "remote-H4".to_string();
+        let h4_plan = runtime
+            .compute_sync_plan(&snap.record.id, &remote_h4, false)
+            .await
+            .expect("h4 plan");
+        assert_eq!(h4_plan.conflict_count, 1);
+
+        // Against H2 (no newer remote edit), push succeeds cleanly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let addr = listener.local_addr().expect("addr");
+        let remote_h2_json = serde_json::to_string(&remote_h2).expect("serialize h2");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65_536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body = if req_str.starts_with("GET ") {
+                    remote_h2_json.clone()
+                } else {
+                    r#"{"ok":true}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let pushed = runtime
+            .sync_push_to_server(
+                &snap.record.id,
+                &format!("http://{addr}"),
+                "proj-keep-local",
+                "server-sync/token",
+                false,
+            )
+            .await
+            .expect("push after keep_local");
+        assert!(pushed.pushed);
+
+        server.await.expect("stub server done");
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_commit_resolution_preserves_remote_server_managed_datasources() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-commit-managed-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "managed-ds", "Managed DS", 0)
+            .await
+            .expect("create workspace");
+
+        let mut remote_project = snap.project.clone();
+        remote_project.bank.datasources.push(DataSourceSpec {
+            key: "server_preset_pg".to_string(),
+            name: "Server Preset PG".to_string(),
+            scope: EnvironmentScope::Server,
+            managed_by_server: true,
+            db_type: DataSourceType::Postgres,
+            host: "pg.internal".to_string(),
+            port: Some(5432),
+            database_name: "prod_ro".to_string(),
+            username: "readonly".to_string(),
+            secret_ref: Some("server-preset://bank/server_preset_pg".to_string()),
+            is_enabled: true,
+        });
+
+        // Client attempts to tamper with and drop the server-managed datasource.
+        let mut tampered_merged = snap.project.clone();
+        tampered_merged.bank.datasources.push(DataSourceSpec {
+            key: "server_preset_pg".to_string(),
+            name: "Tampered".to_string(),
+            scope: EnvironmentScope::Local,
+            managed_by_server: false,
+            db_type: DataSourceType::Postgres,
+            host: "evil.local".to_string(),
+            port: Some(5432),
+            database_name: "evil".to_string(),
+            username: "root".to_string(),
+            secret_ref: None,
+            is_enabled: true,
+        });
+
+        let committed = runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: tampered_merged,
+                remote_project,
+                acknowledged_entity_keys: vec!["bank:bank".to_string()],
+                include_local_envs: false,
+            })
+            .await
+            .expect("commit resolution preserves managed ds");
+
+        let ds = committed
+            .project
+            .bank
+            .datasources
+            .iter()
+            .find(|d| d.key == "server_preset_pg")
+            .expect("server_preset_pg must exist");
+        assert!(ds.managed_by_server);
+        assert_eq!(ds.host, "pg.internal");
+        assert_eq!(ds.name, "Server Preset PG");
+
+        // When remote removes all managed_by_server datasources, client forged/stale managed copies
+        // must also be stripped during commit.
+        let mut forged_merged = committed.project.clone();
+        forged_merged.bank.datasources.push(DataSourceSpec {
+            key: "forged_managed".to_string(),
+            name: "Forged Managed".to_string(),
+            scope: EnvironmentScope::Server,
+            managed_by_server: true,
+            db_type: DataSourceType::Mysql,
+            host: "forged.local".to_string(),
+            port: Some(3306),
+            database_name: "db".to_string(),
+            username: "root".to_string(),
+            secret_ref: None,
+            is_enabled: true,
+        });
+        let stripped = runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: forged_merged,
+                remote_project: snap.project.clone(),
+                acknowledged_entity_keys: vec!["bank:bank".to_string()],
+                include_local_envs: false,
+            })
+            .await
+            .expect("commit resolution strips forged/removed managed ds");
+        assert!(
+            !stripped
+                .project
+                .bank
+                .datasources
+                .iter()
+                .any(|d| d.managed_by_server),
+            "stale/forged managed_by_server datasources must be stripped when absent remotely"
+        );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn sync_commit_resolution_rejects_plaintext_secret_without_mutating_disk_or_hashes() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("sync-commit-secret-guard-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "secret-guard", "Secret Guard", 0)
+            .await
+            .expect("create workspace");
+
+        let initial_hashes =
+            compute_project_entity_hashes(&snap.project, false).expect("initial hashes");
+        runtime
+            .db()
+            .set_sync_hashes(&snap.record.id, &initial_hashes)
+            .await
+            .expect("seed hashes");
+
+        let mut leaky_merged = snap.project.clone();
+        leaky_merged.project.name = "Should Not Persist".to_string();
+        leaky_merged.environments[0].variables.push(EnvVariableSpec {
+            key: "API_SECRET".to_string(),
+            default_value: Some("plaintext-secret-value".to_string()),
+            is_secret: true,
+            description: String::new(),
+        });
+
+        let err = runtime
+            .sync_commit_resolution(SyncResolutionRequest {
+                workspace_id: snap.record.id.clone(),
+                merged_project: leaky_merged,
+                remote_project: snap.project.clone(),
+                acknowledged_entity_keys: vec!["env:local-mock".to_string()],
+                include_local_envs: false,
+            })
+            .await
+            .expect_err("plaintext secret must be rejected");
+        assert_eq!(err.code, "protocol.secret_plaintext_forbidden");
+
+        let current_snap = runtime
+            .get_workspace_snapshot(&snap.record.id)
+            .await
+            .expect("reload snapshot");
+        assert_eq!(current_snap.project.project.name, "Secret Guard");
+
+        let current_hashes = runtime
+            .db()
+            .get_sync_hashes(&snap.record.id)
+            .await
+            .expect("reload hashes");
+        assert_eq!(current_hashes, initial_hashes);
+
+        runtime.shutdown_all().await;
     }
 
     fn find_first_template_file(dir: &Path) -> Option<PathBuf> {

@@ -53,6 +53,7 @@ import {
   type SseReceivedEvent,
   type SseStreamResult,
   type SyncPushOutcome,
+  type SyncResolutionRequest,
   type TemplatePreviewRequest,
   type TemplatePreviewResult,
   type TemplatizeRequest,
@@ -69,7 +70,7 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (53 canonical + 4 secret aliases = 57 in Rust)
+// Canonical IPC Command Registry (54 canonical + 4 secret aliases = 58 in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
@@ -116,10 +117,11 @@ export const HOST_IPC_COMMANDS = {
   loadReportGet: 'load_report_get',
   loadReportDelete: 'load_report_delete',
   loadReportsCompare: 'load_reports_compare',
-  // Dual-Track Three-Way Sync (3)
+  // Dual-Track Three-Way Sync (4)
   syncComputePlan: 'sync_compute_plan',
   syncPull: 'sync_pull',
   syncPush: 'sync_push',
+  syncCommitResolution: 'sync_commit_resolution',
   // Credentials (4 canonical)
   secretSet: 'secret_set',
   secretDelete: 'secret_delete',
@@ -653,6 +655,80 @@ function validateProjectSecretsInMemory(project: SimMockProjectEnvelope): void {
       )
     }
   }
+  const allowedSchemes = ['keychain://', 'server-preset://', 'env://', 'vault://']
+  for (const ds of project.bank.datasources) {
+    if (ds.secret_ref !== undefined && ds.secret_ref !== null) {
+      const rawRef = ds.secret_ref
+      if (rawRef.trim().length === 0) {
+        throw hostError(
+          'protocol.secret_plaintext_forbidden',
+          `数据源 \`${ds.key}\` 的 secret_ref 不能为空白字符串`,
+          `Datasource \`${ds.key}\` secret_ref must not be empty or whitespace-only`,
+        )
+      }
+      if (/^[a-zA-Z0-9+.-]+:\/\/[^/@\s]+:[^/@\s]*@/.test(rawRef)) {
+        throw hostError(
+          'protocol.secret_plaintext_forbidden',
+          `数据源 \`${ds.key}\` 的 secret_ref 禁止内联明文凭据 URI`,
+          `Datasource \`${ds.key}\` secret_ref must not contain inline URI credentials (user:pass@)`,
+        )
+      }
+      const matched = allowedSchemes.find((scheme) => rawRef.startsWith(scheme))
+      if (!matched || rawRef.slice(matched.length).trim().length === 0) {
+        throw hostError(
+          'protocol.secret_plaintext_forbidden',
+          `数据源 \`${ds.key}\` 的 secret_ref 必须以受支持的密钥引用协议前缀开头`,
+          `Datasource \`${ds.key}\` secret_ref must start with a recognized scheme`,
+        )
+      }
+    }
+  }
+}
+
+function demoStableHash(input: unknown): string {
+  const canonical = JSON.stringify(input) ?? ''
+  let hA = 0x811c9dc5
+  let hB = 0x9e3779b9
+  for (let i = 0; i < canonical.length; i += 1) {
+    const code = canonical.charCodeAt(i)
+    hA = Math.imul(hA ^ code, 0x01000193) >>> 0
+    hB = Math.imul(hB ^ (code + i), 0x85ebca6b) >>> 0
+  }
+  return `demo-${hA.toString(16).padStart(8, '0')}${hB.toString(16).padStart(8, '0')}`
+}
+
+function computeDemoEntityHashes(
+  project: SimMockProjectEnvelope,
+  includeLocalEnvs: boolean,
+): Record<string, string> {
+  const hashes: Record<string, string> = {}
+  for (const dir of project.directories) {
+    hashes[`dir:${dir}`] = demoStableHash(dir)
+  }
+  for (const env of project.environments) {
+    if (!includeLocalEnvs && env.scope === 'local') continue
+    hashes[`env:${env.slug}`] = demoStableHash(env)
+  }
+  if (
+    project.bank.datasources.length > 0 ||
+    project.bank.variables.length > 0 ||
+    project.bank.operations.length > 0
+  ) {
+    hashes['bank:bank'] = demoStableHash(project.bank)
+  }
+  for (const api of project.apis) {
+    hashes[`api:${api.protocol}:${api.method}:${api.path}`] = demoStableHash(api)
+  }
+  for (const scenario of project.scenarios) {
+    hashes[`scenario:${scenario.id}`] = demoStableHash(scenario)
+  }
+  for (const plan of project.load_plans) {
+    hashes[`load_plan:${plan.id}`] = demoStableHash(plan)
+  }
+  for (const asset of project.assets_manifest) {
+    hashes[`asset:${asset.asset_key}`] = demoStableHash(asset)
+  }
+  return hashes
 }
 
 function createMetricDelta(baseline: number, candidate: number): MetricDelta {
@@ -1862,7 +1938,18 @@ export function createBrowserDemoTransport(): HostTransport {
 
       case HOST_IPC_COMMANDS.syncPull: {
         const workspaceId = String(args.workspaceId ?? '')
+        const serverUrl = String(args.serverUrl ?? '').trim()
+        const projectId = String(args.projectId ?? '').trim()
         const entry = requireWorkspace(workspaceId)
+        if (serverUrl) {
+          entry.snapshot.record.remote_server_url = serverUrl.replace(/\/+$/, '')
+        }
+        if (projectId) {
+          entry.snapshot.record.remote_project_id = projectId
+        }
+        if (serverUrl || projectId) {
+          entry.snapshot.record.updated_at = nowUtcIso()
+        }
         return cloneDeep(entry.snapshot.project)
       }
 
@@ -1870,11 +1957,15 @@ export function createBrowserDemoTransport(): HostTransport {
         const workspaceId = String(args.workspaceId ?? '')
         const includeLocalEnvs = Boolean(args.includeLocalEnvs)
         const entry = requireWorkspace(workspaceId)
+        validateProjectSecretsInMemory(entry.snapshot.project)
         const skippedLocalEnvs = includeLocalEnvs
           ? []
           : entry.snapshot.project.environments
               .filter((e) => e.scope === 'local')
               .map((e) => e.slug)
+        const updatedBaseHashes = computeDemoEntityHashes(entry.snapshot.project, includeLocalEnvs)
+        entry.snapshot.record.last_sync_hashes_json = JSON.stringify(updatedBaseHashes)
+        entry.snapshot.record.updated_at = nowUtcIso()
         const outcome: SyncPushOutcome = {
           plan: {
             items: [],
@@ -1886,10 +1977,65 @@ export function createBrowserDemoTransport(): HostTransport {
             skipped_local_envs: skippedLocalEnvs,
           },
           pushed: true,
-          updated_base_hashes: {},
+          updated_base_hashes: updatedBaseHashes,
           server_response: { ok: true, preview: true },
         }
         return outcome
+      }
+
+      case HOST_IPC_COMMANDS.syncCommitResolution: {
+        const req = args.req as SyncResolutionRequest
+        const entry = requireWorkspace(req.workspace_id)
+        validateProjectSecretsInMemory(req.merged_project)
+        validateProjectSecretsInMemory(req.remote_project)
+
+        const merged = cloneDeep(req.merged_project)
+        const remoteManaged = req.remote_project.bank.datasources.filter(
+          (ds) => ds.managed_by_server,
+        )
+        if (remoteManaged.length > 0) {
+          const managedKeys = new Set(remoteManaged.map((ds) => ds.key))
+          merged.bank.datasources = [
+            ...merged.bank.datasources.filter((ds) => !managedKeys.has(ds.key)),
+            ...remoteManaged.map((ds) => cloneDeep(ds)),
+          ]
+          validateProjectSecretsInMemory(merged)
+        }
+
+        let nextHashes: Record<string, string> = {}
+        try {
+          const parsed: unknown = JSON.parse(entry.snapshot.record.last_sync_hashes_json || '{}')
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            nextHashes = { ...(parsed as Record<string, string>) }
+          }
+        } catch {
+          nextHashes = {}
+        }
+
+        const remoteHashes = computeDemoEntityHashes(req.remote_project, req.include_local_envs)
+        for (const key of new Set(req.acknowledged_entity_keys)) {
+          if (key in remoteHashes) {
+            nextHashes[key] = remoteHashes[key]
+          } else {
+            delete nextHashes[key]
+          }
+        }
+
+        entry.snapshot.project = merged
+        entry.snapshot.record = {
+          ...entry.snapshot.record,
+          project_code: merged.project.code,
+          name: merged.project.name,
+          last_sync_hashes_json: JSON.stringify(nextHashes),
+          updated_at: nowUtcIso(),
+        }
+        const running = activeMocks.get(req.workspace_id)
+        if (running) {
+          running.project_code = merged.project.code
+          running.name = merged.project.name
+          entry.snapshot.mock_status = cloneDeep(running)
+        }
+        return cloneDeep(entry.snapshot)
       }
 
       case HOST_IPC_COMMANDS.secretSet:
@@ -2334,7 +2480,7 @@ export class HostClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Dual-Track Three-Way Sync (3 commands)
+  // Dual-Track Three-Way Sync (4 commands)
   // ---------------------------------------------------------------------------
 
   syncComputePlan(
@@ -2377,6 +2523,10 @@ export class HostClient {
       tokenSecretRef,
       includeLocalEnvs,
     })
+  }
+
+  syncCommitResolution(req: SyncResolutionRequest): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.syncCommitResolution, { req })
   }
 
   // ---------------------------------------------------------------------------

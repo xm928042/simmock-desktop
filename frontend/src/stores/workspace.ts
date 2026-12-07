@@ -3,10 +3,16 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   ApiSpec,
+  BankOperationSpec,
+  BankSpec,
+  BankVariableScope,
+  BankVariableSpec,
+  DataSourceSpec,
   DesktopHostError,
   EnvironmentSpec,
   ImportReport,
   MockServerStatus,
+  ScenarioSpec,
   SimMockProjectEnvelope,
   WorkspaceParseError,
   WorkspaceRecord,
@@ -15,7 +21,9 @@ import type {
   WorkspaceSummary,
 } from '../types/host.ts'
 import { cloneValue, computeApiKey, defaultMethodForProtocol } from '../utils/apiDraft.ts'
+import { isValidEntityKey, isValidEnvSlug } from '../utils/envBankDraft.ts'
 import { formatHostError, isPortInUseError, parseHostError } from '../utils/hostError.ts'
+import { duplicateScenarioSpec } from '../utils/scenarioDraft.ts'
 
 export interface PortConflictState {
   workspaceId: string
@@ -89,6 +97,33 @@ function matchesWorkspaceSecretScope(scope: string, workspaceId: string, project
   return false
 }
 
+function isIter3cSharedSecretScope(scope: string): boolean {
+  return (
+    scope === 'bank' ||
+    scope === 'server-sync' ||
+    scope.startsWith('env/') ||
+    scope.startsWith('bank/')
+  )
+}
+
+function pruneSecretKeyCacheForWorkspace(
+  cache: Record<string, string[]>,
+  workspaceId?: string | null,
+  projectCode?: string | null,
+): Record<string, string[]> {
+  const nextCache: Record<string, string[]> = {}
+  for (const [scope, keys] of Object.entries(cache)) {
+    if (isIter3cSharedSecretScope(scope)) {
+      continue
+    }
+    if (workspaceId && matchesWorkspaceSecretScope(scope, workspaceId, projectCode ?? undefined)) {
+      continue
+    }
+    nextCache[scope] = keys
+  }
+  return nextCache
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   let client: HostClient = hostClient
   let workspaceOpSeq = 0
@@ -100,6 +135,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const activeWorkspaceId = ref<string | null>(null)
   const snapshot = shallowRef<WorkspaceSnapshot | null>(null)
   const snapshotRevision = ref<number>(0)
+  const persistedRevision = ref<number>(0)
   const draftProject = shallowRef<SimMockProjectEnvelope | null>(null)
   const isDirty = ref<boolean>(false)
   const loading = ref<boolean>(false)
@@ -119,6 +155,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const activeEnvironments = computed<EnvironmentSpec[]>(
     () => draftProject.value?.environments ?? [],
+  )
+
+  const activeBank = computed<BankSpec>(
+    () => draftProject.value?.bank ?? { datasources: [], variables: [], operations: [] },
+  )
+
+  const activeScenarios = computed<ScenarioSpec[]>(
+    () => draftProject.value?.scenarios ?? [],
   )
 
   const activeEnvSlug = computed<string | null>(
@@ -189,12 +233,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function applySnapshot(nextSnapshot: WorkspaceSnapshot): void {
+    const prevWorkspaceId = activeWorkspaceId.value
+    const prevProjectCode = snapshot.value?.record.project_code
+    if (prevWorkspaceId && prevWorkspaceId !== nextSnapshot.record.id) {
+      secretKeyCache.value = pruneSecretKeyCacheForWorkspace(
+        secretKeyCache.value,
+        prevWorkspaceId,
+        prevProjectCode,
+      )
+    }
     activeWorkspaceId.value = nextSnapshot.record.id
     snapshot.value = cloneValue(nextSnapshot)
     draftProject.value = cloneValue(nextSnapshot.project)
     isDirty.value = false
     externalChangeConflict.value = null
     snapshotRevision.value += 1
+    persistedRevision.value += 1
+  }
+
+  function applyCommittedSnapshot(snap: WorkspaceSnapshot): void {
+    applySnapshot(snap)
+    const summary = workspaces.value.find((w) => w.record.id === snap.record.id)
+    if (summary) {
+      summary.record = cloneValue(snap.record)
+      summary.parse_error_count = snap.parse_errors.length
+    }
   }
 
   function syncMockStatusesIntoSummaries(): void {
@@ -237,11 +300,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         activeWorkspaceId.value &&
         !list.some((item) => item.record.id === activeWorkspaceId.value)
       ) {
+        const removedId = activeWorkspaceId.value
+        const removedCode = snapshot.value?.record.project_code
         activeWorkspaceId.value = null
         snapshot.value = null
         draftProject.value = null
         isDirty.value = false
         externalChangeConflict.value = null
+        secretKeyCache.value = pruneSecretKeyCacheForWorkspace(
+          secretKeyCache.value,
+          removedId,
+          removedCode,
+        )
       }
       await refreshMockStatuses()
       return list
@@ -343,13 +413,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (portConflict.value?.workspaceId === workspaceId) {
         portConflict.value = null
       }
-      const nextCache: Record<string, string[]> = {}
-      for (const [scope, keys] of Object.entries(secretKeyCache.value)) {
-        if (!matchesWorkspaceSecretScope(scope, workspaceId, closingProjectCode)) {
-          nextCache[scope] = keys
-        }
-      }
-      secretKeyCache.value = nextCache
+      secretKeyCache.value = pruneSecretKeyCacheForWorkspace(
+        secretKeyCache.value,
+        workspaceId,
+        closingProjectCode,
+      )
       await refreshWorkspaces()
       return true
     } catch (err: unknown) {
@@ -454,6 +522,270 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     })
     return true
+  }
+
+  function upsertEnvironment(
+    env: EnvironmentSpec,
+    originalSlug?: string,
+  ): EnvironmentSpec | null {
+    if (!draftProject.value) return null
+    const slug = env.slug.trim()
+    if (!isValidEnvSlug(slug)) return null
+    const targetSlug = originalSlug?.trim() || slug
+    const existingIdx = draftProject.value.environments.findIndex((e) => e.slug === targetSlug)
+    const hasCollision = draftProject.value.environments.some(
+      (e, idx) => idx !== existingIdx && e.slug === slug,
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(env)
+    cloned.slug = slug
+    cloned.name = cloned.name.trim() || slug
+    cloned.variables = cloned.variables.map((variable) => ({
+      ...variable,
+      key: variable.key.trim(),
+      default_value: variable.is_secret ? null : variable.default_value,
+    }))
+
+    mutateDraftProject((project) => {
+      if (cloned.is_default) {
+        for (const existing of project.environments) {
+          existing.is_default = false
+        }
+      }
+      if (existingIdx >= 0) {
+        project.environments.splice(existingIdx, 1, cloned)
+      } else {
+        project.environments.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteEnvironment(slug: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.environments.findIndex((e) => e.slug === slug)
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.environments.splice(idx, 1)
+    })
+    return true
+  }
+
+  function setDefaultEnvironment(slug: string): boolean {
+    if (!draftProject.value) return false
+    if (!draftProject.value.environments.some((e) => e.slug === slug)) return false
+    mutateDraftProject((project) => {
+      for (const env of project.environments) {
+        env.is_default = env.slug === slug
+      }
+    })
+    return true
+  }
+
+  function upsertDatasource(
+    ds: DataSourceSpec,
+    originalKey?: string,
+  ): DataSourceSpec | null {
+    if (!draftProject.value) return null
+    const key = ds.key.trim()
+    if (!isValidEntityKey(key)) return null
+    const targetKey = originalKey?.trim() || key
+    const existingIdx = draftProject.value.bank.datasources.findIndex(
+      (item) => item.key === targetKey,
+    )
+    if (existingIdx >= 0 && draftProject.value.bank.datasources[existingIdx].managed_by_server) {
+      return null
+    }
+    if (ds.managed_by_server) {
+      return null
+    }
+    const hasCollision = draftProject.value.bank.datasources.some(
+      (item, idx) => idx !== existingIdx && item.key === key,
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(ds)
+    cloned.key = key
+    cloned.name = cloned.name.trim() || key
+    cloned.managed_by_server = false
+
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.bank.datasources.splice(existingIdx, 1, cloned)
+      } else {
+        project.bank.datasources.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteDatasource(key: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.bank.datasources.findIndex((item) => item.key === key)
+    if (idx < 0) return false
+    if (draftProject.value.bank.datasources[idx].managed_by_server) {
+      return false
+    }
+    mutateDraftProject((project) => {
+      project.bank.datasources.splice(idx, 1)
+    })
+    return true
+  }
+
+  function upsertBankVariable(
+    variable: BankVariableSpec,
+    originalComposite?: { scope: BankVariableScope; api_key: string | null; key: string },
+  ): BankVariableSpec | null {
+    if (!draftProject.value) return null
+    const key = variable.key.trim()
+    if (!isValidEntityKey(key)) return null
+    const nextApiKey = variable.scope === 'api' ? variable.api_key?.trim() || null : null
+    const target = originalComposite ?? { scope: variable.scope, api_key: nextApiKey, key }
+    const matchesTarget = (
+      item: BankVariableSpec,
+      comp: { scope: BankVariableScope; api_key: string | null; key: string },
+    ): boolean =>
+      item.scope === comp.scope &&
+      (item.api_key ?? null) === (comp.api_key ?? null) &&
+      item.key === comp.key
+
+    const existingIdx = draftProject.value.bank.variables.findIndex((item) =>
+      matchesTarget(item, target),
+    )
+    const nextComp = { scope: variable.scope, api_key: nextApiKey, key }
+    const hasCollision = draftProject.value.bank.variables.some(
+      (item, idx) => idx !== existingIdx && matchesTarget(item, nextComp),
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(variable)
+    cloned.key = key
+    cloned.name = cloned.name.trim() || key
+    cloned.api_key = nextApiKey
+    if (cloned.is_secret) {
+      cloned.value = null
+    }
+
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.bank.variables.splice(existingIdx, 1, cloned)
+      } else {
+        project.bank.variables.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteBankVariable(
+    scope: BankVariableScope,
+    apiKey: string | null,
+    key: string,
+  ): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.bank.variables.findIndex(
+      (item) =>
+        item.scope === scope &&
+        (item.api_key ?? null) === (apiKey ?? null) &&
+        item.key === key,
+    )
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.bank.variables.splice(idx, 1)
+    })
+    return true
+  }
+
+  function upsertBankOperation(
+    op: BankOperationSpec,
+    originalKey?: string,
+  ): BankOperationSpec | null {
+    if (!draftProject.value) return null
+    const key = op.key.trim()
+    if (!isValidEntityKey(key)) return null
+    const targetKey = originalKey?.trim() || key
+    const existingIdx = draftProject.value.bank.operations.findIndex(
+      (item) => item.key === targetKey,
+    )
+    const hasCollision = draftProject.value.bank.operations.some(
+      (item, idx) => idx !== existingIdx && item.key === key,
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(op)
+    cloned.key = key
+    cloned.name = cloned.name.trim() || key
+
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.bank.operations.splice(existingIdx, 1, cloned)
+      } else {
+        project.bank.operations.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteBankOperation(key: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.bank.operations.findIndex((item) => item.key === key)
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.bank.operations.splice(idx, 1)
+    })
+    return true
+  }
+
+  function upsertScenario(
+    scenario: ScenarioSpec,
+    originalId?: string,
+  ): ScenarioSpec | null {
+    if (!draftProject.value) return null
+    const id = scenario.id.trim()
+    if (!isValidEntityKey(id)) return null
+    const targetId = originalId?.trim() || id
+    const existingIdx = draftProject.value.scenarios.findIndex((item) => item.id === targetId)
+    const hasCollision = draftProject.value.scenarios.some(
+      (item, idx) => idx !== existingIdx && item.id === id,
+    )
+    if (hasCollision) return null
+
+    const cloned = cloneValue(scenario)
+    cloned.id = id
+    cloned.name = cloned.name.trim() || id
+
+    mutateDraftProject((project) => {
+      if (existingIdx >= 0) {
+        project.scenarios.splice(existingIdx, 1, cloned)
+      } else {
+        project.scenarios.push(cloned)
+      }
+    })
+    return cloned
+  }
+
+  function deleteScenario(id: string): boolean {
+    if (!draftProject.value) return false
+    const idx = draftProject.value.scenarios.findIndex((item) => item.id === id)
+    if (idx < 0) return false
+    mutateDraftProject((project) => {
+      project.scenarios.splice(idx, 1)
+    })
+    return true
+  }
+
+  function duplicateScenario(id: string): ScenarioSpec | null {
+    if (!draftProject.value) return null
+    const source = draftProject.value.scenarios.find((item) => item.id === id)
+    if (!source) return null
+    const copy = duplicateScenarioSpec(
+      source,
+      draftProject.value.scenarios.map((s) => s.id),
+    )
+    mutateDraftProject((project) => {
+      project.scenarios.push(copy)
+    })
+    return copy
   }
 
   function mergeImportedProject(report: ImportReport): MergeImportOutcome {
@@ -637,6 +969,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       if (activeWorkspaceId.value === savingWorkspaceId && opSeqAtStart === workspaceOpSeq) {
         snapshot.value = cloneValue(saved)
+        persistedRevision.value += 1
         if (draftEditSeq === savingEditSeq) {
           draftProject.value = cloneValue(saved.project)
           isDirty.value = false
@@ -860,6 +1193,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeWorkspaceId,
     snapshot,
     snapshotRevision,
+    persistedRevision,
     draftProject,
     isDirty,
     loading,
@@ -872,6 +1206,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     activeWorkspace,
     activeApis,
     activeEnvironments,
+    activeBank,
+    activeScenarios,
     activeEnvSlug,
     parseErrors,
     activeMockStatus,
@@ -885,12 +1221,25 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     createWorkspace,
     selectWorkspace,
     closeWorkspace,
+    applyCommittedSnapshot,
     mutateDraftProject,
     upsertApi,
     deleteApi,
     duplicateApi,
     addDirectory,
     deleteDirectory,
+    upsertEnvironment,
+    deleteEnvironment,
+    setDefaultEnvironment,
+    upsertDatasource,
+    deleteDatasource,
+    upsertBankVariable,
+    deleteBankVariable,
+    upsertBankOperation,
+    deleteBankOperation,
+    upsertScenario,
+    deleteScenario,
+    duplicateScenario,
     mergeImportedProject,
     saveWorkspace,
     startMock,
