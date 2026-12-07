@@ -11,6 +11,7 @@ import {
   createDefaultExampleStub,
   createDefaultScenarioStep,
   createKvRow,
+  inferCompactSchema,
   isApiSpecEqual,
   isValidMockPort,
   parseQueryParamsFromUrl,
@@ -354,4 +355,52 @@ test('parseHostError handles empty fields in JSON-encoded BilingualError and Des
   assert.equal(parsed2.code, 'desktop.unknown_error')
   assert.equal(parsed2.message_zh, '发生未知错误')
   assert.equal(parsed2.message_en, 'Unknown error')
+})
+
+test('inferCompactSchema derives simmock-matcher compact schema from concrete JSON samples', () => {
+  const sample = {
+    code: 0,
+    amount: 199.5,
+    status: 'PAID',
+    kind: 'object',
+    active: true,
+    note: null,
+    empty: [],
+    tags: ['vip', 'fast'],
+    items: [
+      { id: 'ORD-1', price: 10 },
+      { id: 'ORD-2', price: 20.5 },
+    ],
+    heteroObjects: [{ id: 1 }, { id: 2, extra: 'x' }],
+    mixed: [1, 'two'],
+  }
+
+  assert.deepEqual(inferCompactSchema(sample), {
+    code: 'number',
+    amount: 'number',
+    status: 'string',
+    // Concrete sample string "object" must infer as "string" unless preserveCompactKeywords is enabled.
+    kind: 'string',
+    active: 'boolean',
+    note: 'null',
+    empty: [],
+    tags: ['string'],
+    items: [{ id: 'string', price: 'number' }],
+    heteroObjects: ['object'],
+    mixed: ['any'],
+  })
+
+  // Preserving compact keywords when user mixes schema keywords with concrete sample values
+  assert.deepEqual(
+    inferCompactSchema(
+      { id: 'integer', meta: 'any', label: 'hello', score: 42 },
+      { preserveCompactKeywords: true },
+    ),
+    { id: 'integer', meta: 'any', label: 'string', score: 'number' },
+  )
+
+  // Depth guard halts recursion safely with "any"
+  assert.deepEqual(inferCompactSchema({ a: { b: { c: 1 } } }, { maxDepth: 2 }), {
+    a: { b: 'any' },
+  })
 })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ChevronDown,
@@ -17,6 +17,7 @@ import {
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
 import { hostClient } from '../../services/hostClient.ts'
+import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -57,6 +58,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const tabs = useTabsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
@@ -100,18 +102,48 @@ const snapshotNote = ref('')
 const snapshotNotice = ref('')
 const snapshotError = ref('')
 
+let previewSeq = 0
+let snapshotSeq = 0
+let formatNoticeTimer: ReturnType<typeof setTimeout> | null = null
+let snapshotDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearTransientStubState(): void {
+  previewSeq += 1
+  previewRunning.value = false
+  previewOutput.value = ''
+  previewError.value = ''
+  snapshotSeq += 1
+  snapshotsLoading.value = false
+  snapshotError.value = ''
+  snapshotNotice.value = ''
+}
+
 watch(
-  () => [props.api.protocol, props.api.method, props.api.path, props.api.examples.length],
+  () => [props.api.protocol, props.api.method, props.api.path],
   () => {
     if (props.api.examples.length === 0) {
       selectedStubIndex.value = 0
     } else if (selectedStubIndex.value >= props.api.examples.length) {
       selectedStubIndex.value = props.api.examples.length - 1
     }
-    previewOutput.value = ''
-    previewError.value = ''
+    clearTransientStubState()
   },
 )
+
+watch(
+  () => props.api.examples.length,
+  (len) => {
+    if (len === 0) {
+      selectedStubIndex.value = 0
+    } else if (selectedStubIndex.value >= len) {
+      selectedStubIndex.value = len - 1
+    }
+  },
+)
+
+watch(selectedStubIndex, () => {
+  clearTransientStubState()
+})
 
 const selectedStub = computed<ExampleStub | null>(
   () => props.api.examples[selectedStubIndex.value] ?? null,
@@ -203,7 +235,10 @@ function decodeMatcherMap(map: Record<string, JsonValue> | undefined): MatchRule
   return rows
 }
 
-function encodeMatcherRows(rows: MatchRuleRow[]): Record<string, JsonValue> {
+function encodeMatcherRows(
+  rows: MatchRuleRow[],
+  bucket: MatcherBucket,
+): Record<string, JsonValue> {
   const out: Record<string, JsonValue> = {}
   for (const row of rows) {
     const key = row.field.trim()
@@ -213,7 +248,8 @@ function encodeMatcherRows(rows: MatchRuleRow[]): Record<string, JsonValue> {
     } else {
       out[key] = {
         operator: row.operator,
-        expected: parseJsonScalar(row.expected),
+        // Headers and query values are always strings in HTTP; only body JSONPath values parse JSON scalars.
+        expected: bucket === 'match_body' ? parseJsonScalar(row.expected) : row.expected,
       }
     }
   }
@@ -355,7 +391,7 @@ function handleAddMatchRule(bucket: MatcherBucket): void {
   })
   mutateSelectedStub((stub) => {
     // Allow placeholder key to persist while editing
-    const map = encodeMatcherRows(rows)
+    const map = encodeMatcherRows(rows, bucket)
     if (Object.keys(map).length < rows.length) {
       const placeholderKey =
         bucket === 'match_body'
@@ -378,7 +414,7 @@ function handleUpdateMatchRule(
   if (!rows[rowIndex]) return
   rows[rowIndex] = { ...rows[rowIndex], ...patch }
   mutateSelectedStub((stub) => {
-    stub[bucket] = encodeMatcherRows(rows)
+    stub[bucket] = encodeMatcherRows(rows, bucket)
   })
 }
 
@@ -386,7 +422,7 @@ function handleRemoveMatchRule(bucket: MatcherBucket, rowIndex: number): void {
   const rows = getBucketRows(bucket)
   rows.splice(rowIndex, 1)
   mutateSelectedStub((stub) => {
-    stub[bucket] = encodeMatcherRows(rows)
+    stub[bucket] = encodeMatcherRows(rows, bucket)
   })
 }
 
@@ -398,14 +434,19 @@ function handleFormatTemplate(): void {
     target.response_body = res.text
   })
   formatNotice.value = res.message
-  setTimeout(() => {
+  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
+  formatNoticeTimer = setTimeout(() => {
     formatNotice.value = ''
+    formatNoticeTimer = null
   }, 2000)
 }
 
 async function handlePreviewTemplate(): Promise<void> {
   const stub = selectedStub.value
   if (!stub) return
+  const seq = ++previewSeq
+  const originApiKey = currentApiKey.value
+  const originStubIdx = selectedStubIndex.value
   previewRunning.value = true
   previewError.value = ''
   previewOutput.value = ''
@@ -433,12 +474,28 @@ async function handlePreviewTemplate(): Promise<void> {
         },
       },
     })
+    if (
+      seq !== previewSeq ||
+      currentApiKey.value !== originApiKey ||
+      selectedStubIndex.value !== originStubIdx
+    ) {
+      return
+    }
     previewOutput.value =
       typeof rendered === 'string' ? rendered : JSON.stringify(rendered, null, 2)
   } catch (err: unknown) {
+    if (
+      seq !== previewSeq ||
+      currentApiKey.value !== originApiKey ||
+      selectedStubIndex.value !== originStubIdx
+    ) {
+      return
+    }
     previewError.value = formatHostError(err, workbench.locale)
   } finally {
-    previewRunning.value = false
+    if (seq === previewSeq) {
+      previewRunning.value = false
+    }
   }
 }
 
@@ -593,75 +650,158 @@ function updateUpstreamProxy(patch: Partial<UpstreamProxySpec>): void {
 }
 
 // Stub Snapshot History & Rollback
+function isCurrentSnapshotContext(
+  seq: number,
+  wsId: string,
+  apiKey: string,
+  stubName: string,
+): boolean {
+  return (
+    seq === snapshotSeq &&
+    props.workspaceId === wsId &&
+    currentApiKey.value === apiKey &&
+    (selectedStub.value?.name ?? '') === stubName
+  )
+}
+
 async function refreshSnapshots(): Promise<void> {
   const wsId = props.workspaceId
   const stub = selectedStub.value
-  if (!wsId || !stub) {
+  const stubName = stub?.name ?? ''
+  const apiKey = currentApiKey.value
+  const seq = ++snapshotSeq
+  if (!wsId || !stub || !stubName.trim()) {
     snapshots.value = []
+    snapshotsLoading.value = false
     return
   }
   snapshotsLoading.value = true
   snapshotError.value = ''
   try {
-    snapshots.value = await hostClient.exampleVersionsList(wsId, currentApiKey.value, stub.name, 50)
+    const list = await hostClient.exampleVersionsList(wsId, apiKey, stubName, 50)
+    if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
+    snapshots.value = list
   } catch (err: unknown) {
+    if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
     snapshotError.value = formatHostError(err, workbench.locale)
   } finally {
-    snapshotsLoading.value = false
+    if (seq === snapshotSeq) {
+      snapshotsLoading.value = false
+    }
   }
 }
 
 async function handleCreateSnapshot(): Promise<void> {
   const wsId = props.workspaceId
   const stub = selectedStub.value
-  if (!wsId || !stub) return
+  const stubName = stub?.name ?? ''
+  const apiKey = currentApiKey.value
+  if (!wsId || !stub || !stubName.trim()) return
+  const seq = ++snapshotSeq
   snapshotsLoading.value = true
   snapshotError.value = ''
   snapshotNotice.value = ''
   try {
     await hostClient.exampleVersionSnapshot(
       wsId,
-      currentApiKey.value,
+      apiKey,
       cloneValue(stub),
       snapshotNote.value.trim() || null,
     )
+    if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
     snapshotNote.value = ''
     snapshotNotice.value = t('mock.snapshotSaved')
     await refreshSnapshots()
   } catch (err: unknown) {
+    if (!isCurrentSnapshotContext(seq, wsId, apiKey, stubName)) return
     snapshotError.value = formatHostError(err, workbench.locale)
   } finally {
-    snapshotsLoading.value = false
+    if (seq === snapshotSeq) {
+      snapshotsLoading.value = false
+    }
   }
 }
 
 async function handleRollbackSnapshot(versionId: number): Promise<void> {
   const wsId = props.workspaceId
+  const apiKey = currentApiKey.value
   if (!wsId) return
+  if (
+    workspace.isDirty &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('mock.confirmRollbackDirty'))
+  ) {
+    return
+  }
+  const seq = ++snapshotSeq
   snapshotsLoading.value = true
   snapshotError.value = ''
   snapshotNotice.value = ''
   try {
     await hostClient.exampleVersionRollback(wsId, versionId)
+    if (seq !== snapshotSeq || props.workspaceId !== wsId) return
     await workspace.selectWorkspace(wsId)
+    if (seq !== snapshotSeq || props.workspaceId !== wsId) return
+    for (const tab of tabs.tabs) {
+      if (tab.workspaceId === wsId) {
+        tabs.markTabDirty(tab.id, false)
+      }
+    }
     snapshotNotice.value = t('mock.snapshotRolledBack')
     emit('snapshot-rolled-back')
-    await refreshSnapshots()
+    if (currentApiKey.value === apiKey) {
+      await refreshSnapshots()
+    }
   } catch (err: unknown) {
+    if (seq !== snapshotSeq || props.workspaceId !== wsId) return
     snapshotError.value = formatHostError(err, workbench.locale)
   } finally {
-    snapshotsLoading.value = false
+    if (seq === snapshotSeq) {
+      snapshotsLoading.value = false
+    }
   }
 }
 
 watch(
-  () => [showSnapshots.value, props.workspaceId, currentApiKey.value, selectedStub.value?.name],
+  () => [showSnapshots.value, props.workspaceId, currentApiKey.value, selectedStubIndex.value],
   ([open]) => {
+    if (snapshotDebounceTimer) {
+      clearTimeout(snapshotDebounceTimer)
+      snapshotDebounceTimer = null
+    }
     if (open) {
       void refreshSnapshots()
     }
   },
 )
+
+watch(
+  () => selectedStub.value?.name,
+  (nextName) => {
+    if (snapshotDebounceTimer) {
+      clearTimeout(snapshotDebounceTimer)
+      snapshotDebounceTimer = null
+    }
+    if (!showSnapshots.value) return
+    if (!nextName || !nextName.trim()) {
+      snapshotSeq += 1
+      snapshots.value = []
+      snapshotsLoading.value = false
+      return
+    }
+    snapshotDebounceTimer = setTimeout(() => {
+      snapshotDebounceTimer = null
+      if (showSnapshots.value) {
+        void refreshSnapshots()
+      }
+    }, 300)
+  },
+)
+
+onBeforeUnmount(() => {
+  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
+  if (snapshotDebounceTimer) clearTimeout(snapshotDebounceTimer)
+})
 </script>
 
 <template>

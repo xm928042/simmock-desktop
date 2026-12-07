@@ -5,6 +5,7 @@ import type {
   ImportDiagnostic,
   ImportFormat,
   ImportReport,
+  JsonValue,
   ProtocolKind,
   ScenarioStepKind,
   ScenarioStepSpec,
@@ -479,6 +480,93 @@ export function summarizeImportReport(report: ImportReport): ImportReportSummary
 
 export function isValidMockPort(port: number): boolean {
   return Number.isInteger(port) && (port === 0 || (port >= 1024 && port <= 65535))
+}
+
+const COMPACT_SCHEMA_KEYWORDS = new Set<string>([
+  'any',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'array',
+  'object',
+  'null',
+])
+
+export interface InferCompactSchemaOptions {
+  maxDepth?: number
+  preserveCompactKeywords?: boolean
+}
+
+function inferCompactSchemaAt(
+  sample: JsonValue,
+  depth: number,
+  maxDepth: number,
+  preserveCompactKeywords: boolean,
+): JsonValue {
+  if (depth >= maxDepth) {
+    return 'any'
+  }
+  if (sample === null) {
+    return 'null'
+  }
+  if (typeof sample === 'boolean') {
+    return 'boolean'
+  }
+  if (typeof sample === 'number') {
+    return 'number'
+  }
+  if (typeof sample === 'string') {
+    if (preserveCompactKeywords) {
+      const normalized = sample.trim().toLowerCase()
+      if (COMPACT_SCHEMA_KEYWORDS.has(normalized)) {
+        return normalized
+      }
+    }
+    return 'string'
+  }
+  if (Array.isArray(sample)) {
+    if (sample.length === 0) {
+      return []
+    }
+    const firstSchema = inferCompactSchemaAt(
+      sample[0],
+      depth + 1,
+      maxDepth,
+      preserveCompactKeywords,
+    )
+    const firstCanonical = JSON.stringify(canonicalizeValue(firstSchema))
+    const allSame = sample.slice(1).every((item) => {
+      const itemSchema = inferCompactSchemaAt(item, depth + 1, maxDepth, preserveCompactKeywords)
+      return JSON.stringify(canonicalizeValue(itemSchema)) === firstCanonical
+    })
+    if (allSame) {
+      return [firstSchema]
+    }
+    const allObjects = sample.every(
+      (item) => item !== null && typeof item === 'object' && !Array.isArray(item),
+    )
+    return allObjects ? ['object'] : ['any']
+  }
+
+  const out: { [key: string]: JsonValue } = {}
+  for (const [key, val] of Object.entries(sample)) {
+    out[key] = inferCompactSchemaAt(val, depth + 1, maxDepth, preserveCompactKeywords)
+  }
+  return out
+}
+
+/**
+ * Infers a `simmock-matcher::schema_diff` compact schema from a concrete JSON sample
+ * (1:1 aligned with Rust `sample_to_schema_at`).
+ */
+export function inferCompactSchema(
+  sample: JsonValue,
+  options?: InferCompactSchemaOptions,
+): JsonValue {
+  const maxDepth = options?.maxDepth ?? 32
+  const preserveCompactKeywords = options?.preserveCompactKeywords ?? false
+  return inferCompactSchemaAt(sample, 0, maxDepth, preserveCompactKeywords)
 }
 
 export function protocolDisplayBadge(

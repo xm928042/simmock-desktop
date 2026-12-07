@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ChevronDown,
@@ -49,6 +49,7 @@ const debug = useDebugStore()
 const schemaExpanded = ref(false)
 const formatNotice = ref('')
 const wsSavedFrames = ref<WsFrameSpec[]>([])
+let formatNoticeTimer: ReturnType<typeof setTimeout> | null = null
 
 const HTTP_BODY_MODES: Array<{ mode: DebugBodyMode; labelKey: string }> = [
   { mode: 'none', labelKey: 'api.bodyNone' },
@@ -131,8 +132,10 @@ function handleFormatJson(target: 'http' | 'graphql_vars' | 'grpc'): void {
     props.state.grpcMessageJson = res.text
   }
   formatNotice.value = res.message
-  setTimeout(() => {
+  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
+  formatNoticeTimer = setTimeout(() => {
     formatNotice.value = ''
+    formatNoticeTimer = null
   }, 2000)
 }
 
@@ -277,6 +280,10 @@ function handleUseWsFrame(frame: WsFrameSpec): void {
 function handleRemoveWsFrame(index: number): void {
   wsSavedFrames.value.splice(index, 1)
 }
+
+onBeforeUnmount(() => {
+  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
+})
 </script>
 
 <template>

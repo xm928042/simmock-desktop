@@ -22,6 +22,7 @@ import type {
 } from '../types/host.ts'
 import {
   applyQueryParamsToUrl,
+  cloneValue,
   createKvRow,
   defaultMethodForProtocol,
   parseQueryParamsFromUrl,
@@ -600,6 +601,16 @@ export const useDebugStore = defineStore('debug', () => {
     }
   }
 
+  function cloneTabState(fromTabId: string, toTabId: string): TabDebugState | null {
+    const source = tabStates.value[fromTabId]
+    if (!source) return null
+    const cloned = cloneValue(source)
+    cloned.running = false
+    bumpRequestSeq(toTabId)
+    tabStates.value[toTabId] = cloned
+    return cloned
+  }
+
   function disposeTabState(tabId: string): void {
     requestSeqMap.delete(tabId)
     delete tabStates.value[tabId]
@@ -611,6 +622,7 @@ export const useDebugStore = defineStore('debug', () => {
     ensureTabState,
     getTabState,
     hydrateFromApi,
+    cloneTabState,
     syncUrlFromParams,
     syncParamsFromUrl,
     executeActiveProtocol,

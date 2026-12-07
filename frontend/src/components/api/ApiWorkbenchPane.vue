@@ -74,6 +74,7 @@ const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'
 const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
+let curlCopiedTimer: ReturnType<typeof setTimeout> | null = null
 
 function showToast(tone: 'success' | 'danger', text: string): void {
   actionToast.value = { tone, text }
@@ -459,8 +460,10 @@ function handleConvertQuickToApi(): void {
   if (inserted) {
     const oldQuickId = tab.id
     const newTab = tabs.openApiTab(workspace.activeWorkspaceId, inserted)
+    debug.cloneTabState(oldQuickId, newTab.id)
     tabs.markTabDirty(newTab.id, true)
     tabs.closeTab(oldQuickId)
+    debug.disposeTabState(oldQuickId)
     delete quickAssertionsByTab[oldQuickId]
   }
 }
@@ -515,8 +518,10 @@ async function handleCopyCurl(): Promise<void> {
     await navigator.clipboard.writeText(curlText)
     curlCopied.value = true
     showToast('success', t('api.curlCopied'))
-    setTimeout(() => {
+    if (curlCopiedTimer) clearTimeout(curlCopiedTimer)
+    curlCopiedTimer = setTimeout(() => {
       curlCopied.value = false
+      curlCopiedTimer = null
     }, 1800)
   } catch (err: unknown) {
     showToast('danger', `${t('api.curlFailed')}: ${formatHostError(err, workbench.locale)}`)
@@ -555,6 +560,15 @@ function onSplitMouseUp(): void {
 // Global Workbench Shortcuts (Cmd/Ctrl+Enter, Cmd/Ctrl+S)
 function handleKeyDown(event: KeyboardEvent): void {
   if (!activeTab.value) return
+  if (
+    workbench.commandPaletteOpen ||
+    workbench.importExportModalOpen ||
+    workbench.parseErrorDrawerOpen ||
+    workbench.settingsModalOpen ||
+    Boolean(workspace.portConflict)
+  ) {
+    return
+  }
   const isMod = event.metaKey || event.ctrlKey
   if (!isMod) return
 
@@ -573,6 +587,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
+  if (curlCopiedTimer) clearTimeout(curlCopiedTimer)
   window.removeEventListener('keydown', handleKeyDown)
   document.removeEventListener('mousemove', onSplitMouseMove)
   document.removeEventListener('mouseup', onSplitMouseUp)

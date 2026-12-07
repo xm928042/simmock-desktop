@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Activity,
@@ -23,9 +23,10 @@ import type {
   AssertionOutcome,
   ExampleStub,
   HttpTimingBreakdown,
+  JsonValue,
   SchemaDiffKind,
 } from '../../types/host.ts'
-import { createDefaultExampleStub } from '../../utils/apiDraft.ts'
+import { createDefaultExampleStub, inferCompactSchema } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 
@@ -52,24 +53,38 @@ const streamFilter = ref('')
 const expectedSourceKey = ref('__manual__')
 const manualExpectedJson = ref('{\n  \n}')
 const reportExtraFields = ref(true)
+const autoInferManualSchema = ref(false)
 
 // Templatize Preview Drawer State
 const templatizeOpen = ref(false)
 const templatizeStubName = ref('')
 const templatizeRunning = ref(false)
 
+let templatizeSeq = 0
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
 watch(
-  () => [props.tabId, props.api?.examples.length],
+  () => props.tabId,
   () => {
     const firstStub = props.api?.examples[0]
-    if (firstStub) {
-      expectedSourceKey.value = `stub:0`
-    } else {
-      expectedSourceKey.value = '__manual__'
-    }
+    expectedSourceKey.value = firstStub ? 'stub:0' : '__manual__'
+    templatizeSeq += 1
+    templatizeRunning.value = false
     templatizeOpen.value = false
   },
   { immediate: true },
+)
+
+watch(
+  () => props.api?.examples.length ?? 0,
+  (len) => {
+    if (expectedSourceKey.value.startsWith('stub:')) {
+      const idx = Number(expectedSourceKey.value.slice(5))
+      if (!Number.isInteger(idx) || idx < 0 || idx >= len) {
+        expectedSourceKey.value = len > 0 ? 'stub:0' : '__manual__'
+      }
+    }
+  },
 )
 
 const hasAnyResponse = computed<boolean>(() =>
@@ -359,8 +374,10 @@ async function handleCopyResponse(): Promise<void> {
   try {
     await navigator.clipboard.writeText(text)
     copiedNotice.value = true
-    setTimeout(() => {
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
       copiedNotice.value = false
+      copiedTimer = null
     }, 1800)
   } catch {
     // Clipboard unavailable in restricted environment.
@@ -376,15 +393,28 @@ function handleClearStream(): void {
 }
 
 async function handleRunSchemaDiff(): Promise<void> {
-  let expectedPayload: string = manualExpectedJson.value
+  let expectedInput: JsonValue | string = manualExpectedJson.value
   if (expectedSourceKey.value.startsWith('stub:') && props.api) {
     const idx = Number(expectedSourceKey.value.slice(5))
     const stub = props.api.examples[idx]
     if (stub) {
-      expectedPayload = stub.response_body
+      try {
+        const parsedSample = JSON.parse(stub.response_body) as JsonValue
+        expectedInput = inferCompactSchema(parsedSample)
+      } catch {
+        // Let debug.runSchemaDiff surface its standard bilingual invalid-JSON error.
+        expectedInput = stub.response_body
+      }
+    }
+  } else if (autoInferManualSchema.value) {
+    try {
+      const parsedSample = JSON.parse(manualExpectedJson.value) as JsonValue
+      expectedInput = inferCompactSchema(parsedSample, { preserveCompactKeywords: true })
+    } catch {
+      expectedInput = manualExpectedJson.value
     }
   }
-  await debug.runSchemaDiff(props.tabId, expectedPayload, reportExtraFields.value)
+  await debug.runSchemaDiff(props.tabId, expectedInput, reportExtraFields.value)
 }
 
 function diffKindLabel(kind: SchemaDiffKind): string {
@@ -400,18 +430,27 @@ function diffKindBadgeClass(kind: SchemaDiffKind): string {
 }
 
 async function handleRunTemplatize(): Promise<void> {
+  const originTabId = props.tabId
+  const seq = ++templatizeSeq
   templatizeRunning.value = true
   try {
-    const res = await debug.runTemplatize(props.tabId)
+    const res = await debug.runTemplatize(originTabId)
+    if (seq !== templatizeSeq || props.tabId !== originTabId) return
     if (res !== null) {
       const nextNum = (props.api?.examples.length ?? 0) + 1
       templatizeStubName.value = `Templatized Stub ${nextNum}`
       templatizeOpen.value = true
     }
   } finally {
-    templatizeRunning.value = false
+    if (seq === templatizeSeq) {
+      templatizeRunning.value = false
+    }
   }
 }
+
+onBeforeUnmount(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
+})
 
 function handleConfirmAppendStub(): void {
   if (props.state.templatizeResult === null) return
@@ -862,6 +901,14 @@ function handleConfirmAppendStub(): void {
           <label class="sm-checkbox-label diff-checkbox">
             <input v-model="reportExtraFields" type="checkbox" class="sm-checkbox" />
             <span>{{ t('api.schemaDiffReportExtra') }}</span>
+          </label>
+
+          <label
+            v-if="expectedSourceKey === '__manual__'"
+            class="sm-checkbox-label diff-checkbox"
+          >
+            <input v-model="autoInferManualSchema" type="checkbox" class="sm-checkbox" />
+            <span>{{ t('api.schemaDiffAutoInferSample') }}</span>
           </label>
 
           <button

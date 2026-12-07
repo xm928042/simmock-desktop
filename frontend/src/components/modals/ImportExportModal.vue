@@ -33,6 +33,9 @@ import { formatHostError } from '../../utils/hostError.ts'
 type ModalTab = 'import' | 'export'
 type ImportFormatSelection = 'auto' | ImportFormat
 
+const MAX_IMPORT_FILE_MB = 10
+const MAX_IMPORT_FILE_BYTES = MAX_IMPORT_FILE_MB * 1024 * 1024
+
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
@@ -55,6 +58,7 @@ const exportApiKey = ref('')
 const exporting = ref(false)
 const exportOutput = ref('')
 const copiedExport = ref(false)
+let copiedExportTimer: ReturnType<typeof setTimeout> | null = null
 
 const IMPORT_FORMATS: Array<{ value: ImportFormatSelection; labelKey: string }> = [
   { value: 'auto', labelKey: 'importExport.formatAuto' },
@@ -101,7 +105,20 @@ watch(
     if (open) {
       resetNotices()
       copiedExport.value = false
+      importReport.value = null
+      exportOutput.value = ''
+      exportApiKey.value = ''
     }
+  },
+)
+
+watch(
+  () => workspace.activeWorkspaceId,
+  () => {
+    importReport.value = null
+    exportOutput.value = ''
+    exportApiKey.value = ''
+    copiedExport.value = false
   },
 )
 
@@ -114,6 +131,11 @@ async function handleFileChange(event: Event): Promise<void> {
   const file = input.files?.[0]
   if (!file) return
   resetNotices()
+  if (file.size > MAX_IMPORT_FILE_BYTES) {
+    errorMessage.value = t('importExport.fileTooLargeError', { maxMb: MAX_IMPORT_FILE_MB })
+    input.value = ''
+    return
+  }
   try {
     const text = await file.text()
     importPayload.value = text
@@ -207,8 +229,10 @@ async function handleCopyExport(): Promise<void> {
     await navigator.clipboard.writeText(exportOutput.value)
     copiedExport.value = true
     statusMessage.value = t('importExport.exportCopied')
-    setTimeout(() => {
+    if (copiedExportTimer) clearTimeout(copiedExportTimer)
+    copiedExportTimer = setTimeout(() => {
       copiedExport.value = false
+      copiedExportTimer = null
     }, 1800)
   } catch (err: unknown) {
     errorMessage.value = formatHostError(err, workbench.locale)
@@ -244,6 +268,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (copiedExportTimer) clearTimeout(copiedExportTimer)
   document.removeEventListener('keydown', handleKeyDown)
 })
 </script>

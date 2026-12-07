@@ -1119,3 +1119,34 @@ test('regression [Task3 P1-1]: startMock keeps portConflict intact during in-fli
   assert.equal(started?.port, 9556)
   assert.equal(store.portConflict, null)
 })
+
+test('regression [Task4 P2-1]: debug.cloneTabState migrates request & response state cleanly and isolates mutations', async () => {
+  setActivePinia(createPinia())
+  const debug = useDebugStore()
+  debug.setClient(new HostClient(createBrowserDemoTransport()))
+
+  assert.equal(debug.cloneTabState('missing-tab', 'dest-tab'), null)
+
+  const src = debug.ensureTabState('quick-1', { protocol: 'http', method: 'POST' })
+  src.url = 'http://127.0.0.1:9000/api/orders?page=2'
+  src.params = [createKvRow('page', '2', true)]
+  src.headers = [createKvRow('X-Trace', 'abc-123', true)]
+  src.bodyMode = 'json'
+  src.bodyText = '{"item":"book"}'
+  await debug.executeActiveProtocol('quick-1', 'demo-workspace', 'local-mock')
+  src.running = true // simulate in-flight flag on source
+
+  const cloned = debug.cloneTabState('quick-1', 'api-tab-1')
+  assert.ok(cloned !== null)
+  assert.equal(cloned.running, false)
+  assert.equal(cloned.url, 'http://127.0.0.1:9000/api/orders?page=2')
+  assert.equal(cloned.headers[0]?.value, 'abc-123')
+  assert.equal(cloned.bodyText, '{"item":"book"}')
+  assert.equal(cloned.httpResult?.status, 200)
+
+  // Disposing source tab & mutating cloned state does not interfere
+  debug.disposeTabState('quick-1')
+  assert.equal(debug.getTabState('quick-1'), null)
+  cloned.headers[0].value = 'mutated'
+  assert.equal(debug.getTabState('api-tab-1')?.headers[0]?.value, 'mutated')
+})
