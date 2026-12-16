@@ -8,7 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit",
-    "test": "node --experimental-strip-types scripts/host-client.test.mts && node --experimental-strip-types scripts/api-draft.test.mts && node --experimental-strip-types scripts/workbench-stores.test.mts && node --experimental-strip-types scripts/iter3c-stores.test.mts && node --experimental-strip-types scripts/design-tokens.test.mts && node --experimental-strip-types scripts/migrated-utils.test.mts && node --experimental-strip-types scripts/workbench-hygiene.test.mts && node --experimental-strip-types scripts/iter3d-load-traffic.test.mts"
+    "test": "node --experimental-strip-types scripts/host-client.test.mts && node --experimental-strip-types scripts/api-draft.test.mts && node --experimental-strip-types scripts/workbench-stores.test.mts && node --experimental-strip-types scripts/requests-store.test.mts && node --experimental-strip-types scripts/phase2-workbench-split.test.mts && node --experimental-strip-types scripts/phase3-bidirectional-bridge.test.mts && node --experimental-strip-types scripts/iter3c-stores.test.mts && node --experimental-strip-types scripts/design-tokens.test.mts && node --experimental-strip-types scripts/migrated-utils.test.mts && node --experimental-strip-types scripts/workbench-hygiene.test.mts && node --experimental-strip-types scripts/iter3d-load-traffic.test.mts"
   },
   "engines": {
     "node": ">=22.18.0"

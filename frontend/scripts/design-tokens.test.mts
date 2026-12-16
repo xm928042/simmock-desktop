@@ -141,3 +141,16 @@ test('No scoped hex/rgb colors, emojis, backdrop-filter blur, or z-index 9999 in
     }
   }
 })
+
+test('macOS Overlay topbar reserves --sm-topbar-left-inset and enables Tauri drag regions', () => {
+  const platformCss = fs.readFileSync(path.join(stylesDir, 'platform.css'), 'utf8')
+  assert.match(platformCss, /:root\[data-platform='macos'\]/)
+  assert.match(platformCss, /--sm-topbar-left-inset:\s*78px/)
+
+  const topbarVue = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'workbench', 'TopWorkbenchBar.vue'),
+    'utf8',
+  )
+  assert.match(topbarVue, /var\(--sm-topbar-left-inset/)
+  assert.match(topbarVue, /data-tauri-drag-region/)
+})

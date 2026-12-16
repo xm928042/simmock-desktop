@@ -109,16 +109,21 @@ onBeforeUnmount(() => {
 
         <span class="status-sep" aria-hidden="true" />
 
-        <span class="status-item">
+        <button
+          type="button"
+          class="status-btn"
+          :title="t('workbench.commandGoMockService')"
+          @click="workbench.setActiveModule('mock_service')"
+        >
           <span
             class="sm-status-dot"
             :class="{ 'sm-status-dot--running': runningMocks.length > 0 }"
           />
           <span>{{ t('workbench.statusMocksRunning', { n: runningMocks.length }) }}</span>
           <span v-if="runningPortsText" class="status-ports sm-mono">{{ runningPortsText }}</span>
-        </span>
+        </button>
 
-        <span v-if="workspace.isDirty" class="status-item status-dirty">
+        <span v-if="workspace.hasUnsavedChanges" class="status-item status-dirty">
           <span class="dirty-dot" />
           <span>{{ t('editor.dirty') }}</span>
         </span>

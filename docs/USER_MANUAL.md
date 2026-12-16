@@ -1,15 +1,18 @@
 # SimMock Desktop 用户手册 / User Manual
 
-## 1. 核心工作流（5 步闭环）
+## 1. 核心工作流（双工作台 + 6 步闭环）
 
-1. **打开或新建 Git 友好工作区（Workspace）**：首次打开会自动初始化包含示例接口的本地工作区；也可点击顶栏工作区选择器新建或打开已有 Git 仓库目录。
-2. **启动本地多协议 Mock 服务**：点击顶栏服务启停开关即可在本地端口（默认 `9000`）监听实时请求，单端口统一承载 **HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**；端口冲突时支持一键切换端口。
-3. **编写动态 Mock 模板与匹配规则**：在 `Collections` 编辑区使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式；配置多 Stub 匹配条件（Header / Query / Path / Body）及 `templatize` 一键逆向生成模板。
-4. **多协议在线调试与存为分身**：直接通过原生 Rust `simmock-core` 执行器发起请求（无浏览器 CORS 限制，遵循桌面 `OutboundPolicy` 与黑名单规则），检视前后置步骤与响应 `Schema Diff`，并支持一键「存为 Stub」或动态 `Templatize` 回写工作区。
-5. **三段式场景、独立压测与双向同步**：
-   - 在 `Scenarios` 编排 `Setup` -> `Main` -> `Teardown` 三段步骤，并结合 `Data Bank`（MySQL / PostgreSQL / SQLite / Redis）提取环境变量；
-   - 在 `Load Runner` 通过独立子进程 `simmock-cli worker --stdio-ipc` 运行 `fixed_vu` / `constant_rps` / `ramping` / `spike` 压测（非回环目标需二次确认）；导出目录亦完全兼容 `simmock-cli load --remote-workers` 分布式集群发压；
-   - 在 `Environment Manager` 与 `Sync & History` 管理 `Local` / `Server` 双轨环境并与 **SimMock Server** 执行三路哈希对比同步。
+1. **打开或新建 Git 友好工作区（Workspace）**：首次打开会自动初始化包含示例接口的本地工作区；也可点击顶栏工作区选择器新建或打开已有 Git 仓库目录。打开仅包含 `apis/` 的存量工作区时，原有路由全部归属「Mock 服务」，可在「API 调用」空状态按需新建或一键复制生成初始请求集合。
+2. **在「API 调用」进行日常联调（Postman 风格）**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录管理、环境变量替换、HTTP 断言、`Params / Headers / Body / 断言` 四栏编辑、一键 **「填入本地 Mock 地址」** 以及复制 cURL；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
+3. **响应一键「转存到 Mock 服务」**：在 `API 调用` 获得任意协议响应后，点击响应区顶部 **「转存到 Mock 服务」**：
+   - 可选择 **「原样响应（Raw）」** 或对 JSON 响应执行 **「智能模板化（Templatize）」** 逆向生成动态 Faker/模板；
+   - 自动按协议/方法/路径匹配已有 Mock 路由，支持 **「追加为新分身」** 或 **「新建 Mock 路由」**，写入 `apis/` 并热更新运行中的本地 Mock 服务；保存后可点击 **「前往 Mock 服务查看」** 直达对应分身。
+4. **在「Mock 服务」管理路由、分身与反向调试**：左侧切换至独立的 **Mock 服务**工作台，集中控制本地监听启停、端口切换、`127.0.0.1` 基址复制、全局 `upstream_proxy` 透传与录屏配置；使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式编写多 Stub 匹配规则与前后置步骤，并可点击 **「在 API 调用中调试」** 直接生成预填本地 Mock 地址与示例参数的调试 Tab 发起验证。
+5. **集合导入导出（目标可选）**：在导入导出弹窗中，可按需选择 **「仅导入为 Mock 路由」**、**「同时导入为 Mock 路由与 API 请求集合」** 或 **「仅导入为 API 请求集合」**（请求集合通过 Mock 契约映射生成初始请求，与已有路由互不误伤）。
+6. **三段式场景、独立压测与双向同步**：
+   - 在 **场景** 编排 `Setup` -> `Main` -> `Teardown` 三段步骤，并结合 **数据银行**（MySQL / PostgreSQL / SQLite / Redis）提取环境变量；
+   - 在 **压测** 通过独立子进程 `simmock-cli worker --stdio-ipc` 运行 `fixed_vu` / `constant_rps` / `ramping` / `spike` 压测（非回环目标需二次确认）；导出目录亦完全兼容 `simmock-cli load --remote-workers` 分布式集群发压；
+   - 在 **环境变量** 与 **同步** 管理 `Local` / `Server` 双轨环境并与 **SimMock Server** 执行三路哈希对比同步。
 
 ## 2. Git 友好型工作区目录结构
 
@@ -17,7 +20,10 @@
 my-workspace/
 ├── simmock.project.json      # 工作区清单与项目元数据（ProjectMeta 与目录树 directories，严禁包含明文密钥）
 ├── environments/             # Local / Server 双轨环境变量定义（仅保存 is_secret 元数据标记，不含密文）
-├── apis/                     # 多协议接口与 Stub 模板定义
+├── requests/                 # API 调用独立请求集合（SavedRequestSpec，仅桌面端本地/Git 管理）
+│   ├── collection.json       # 请求目录树元数据
+│   └── <dir>/<slug>.req.json # 单条多协议请求定义（严禁明文 Secret）
+├── apis/                     # Mock 服务多协议路由与 Stub 分身模板定义（与服务端同步对齐）
 ├── bank/                     # 数据银行数据源与操作声明（凭据仅存 OS 钥匙串）
 ├── scenarios/                # 三段式场景编排文件
 ├── load_plans/               # 压测计划配置
@@ -27,7 +33,7 @@ my-workspace/
 └── protos/                   # gRPC .proto 服务定义文件
 ```
 
-- 外部编辑器（VS Code / Git pull）修改工作区文件后，Rust 原生文件监听器会自动防抖重载；若前端存在未保存草稿（`isDirty`），界面会提示选择「保留本地改动」或「采用外部文件」，绝不静默覆盖未保存编辑。
+- **独立脏状态与外部热重载保护**：`requests/` 与 `apis/` 拥有互相独立的未保存状态标记；外部编辑器（VS Code / Git pull）修改工作区文件后，Rust 原生文件监听器会自动防抖重载；若前端存在未保存草稿，界面仅针对冲突域提示「保留本地改动」或「采用外部文件」，互不覆盖。
 
 ## 3. 环境变量、数据源凭据与 OS 钥匙串安全隔离
 
@@ -37,7 +43,7 @@ my-workspace/
 
 ## 4. 实时流量与持久化日志（Live Traffic & SQLite WAL）
 
-- 底部可折叠抽屉实时接收本地 Mock 网关流量，支持暂停缓冲、四维筛选、详情 Diff 比对、`Copy cURL`、一键 `Save as Stub` 与 `Templatize`。
+- 底部可折叠抽屉实时接收本地 Mock 网关流量，支持暂停缓冲、四维筛选、详情 Diff 比对、`Copy cURL`、一键 **「复制到 API 调用重放」**、**「存为 Stub」** 与 **「Templatize 为动态 Stub」**，也可点击 **「在 Mock 服务中打开」** 直达对应 Mock 路由。
 - 历史日志、搜索索引缓存、Stub 历史快照（最多保留 50 份）与同步基线存储于应用私有 SQLite（`WAL` 模式），与 Git 工作区物理隔离。
 
 ## 5. 快捷键速查
@@ -45,8 +51,11 @@ my-workspace/
 | 功能 | macOS | Windows / Linux |
 | :--- | :--- | :--- |
 | 打开命令面板 | `⌘K` | `Ctrl+K` |
-| 保存当前接口模板 | `⌘S` | `Ctrl+S` |
-| 折叠 / 展开左侧工作区树 | `⌘\` | `Ctrl+\` |
+| 发送当前请求 | `⌘Enter` | `Ctrl+Enter` |
+| 保存当前模块资产（API 调用保存 `requests/`；Mock 服务保存 `apis/`） | `⌘S` | `Ctrl+S` |
+| 开关实时流量抽屉 | `⌘J` | `Ctrl+J` |
+| 关闭当前请求标签页 | `⌘W` | `Ctrl+W` |
+| 折叠 / 展开左侧边栏 | `⌘\` | `Ctrl+\` |
 
 ## 6. 常见问题排查
 

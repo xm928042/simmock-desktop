@@ -13,6 +13,8 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
+  Server,
   Settings,
   Sliders,
   Square,
@@ -22,18 +24,18 @@ import {
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
-import type { ApiSpec, EnvironmentScope, ProtocolKind } from '../../types/host.ts'
+import type { EnvironmentScope, ProtocolKind } from '../../types/host.ts'
 import {
   computeApiKey,
-  createDefaultApiSpec,
   protocolDisplayBadge,
   type ProtocolBadgeMeta,
 } from '../../utils/apiDraft.ts'
 
-type CommandGroup = 'apis' | 'envs' | 'actions'
+type CommandGroup = 'requests' | 'apis' | 'envs' | 'actions'
 
 interface CommandEntry {
   id: string
@@ -51,6 +53,7 @@ interface CommandEntry {
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const requests = useRequestsStore()
 const tabs = useTabsStore()
 
 const query = ref('')
@@ -62,36 +65,27 @@ function closePalette(): void {
   workbench.setCommandPaletteOpen(false)
 }
 
-function createUniqueApi(protocol: ProtocolKind): ApiSpec {
-  const spec = createDefaultApiSpec(protocol)
-  const existingKeys = new Set(workspace.activeApis.map((a) => computeApiKey(a)))
-  if (!existingKeys.has(computeApiKey(spec))) {
-    return spec
-  }
-  const basePath = spec.path
-  const baseGrpcMethod = spec.grpc?.method_name ?? 'UnaryCall'
-  for (let i = 2; i <= 999; i += 1) {
-    if (protocol === 'grpc' && spec.grpc) {
-      const nextMethod = `${baseGrpcMethod}${i}`
-      spec.grpc.method_name = nextMethod
-      spec.path = `/${spec.grpc.service}/${nextMethod}`
-    } else {
-      spec.path = `${basePath}-${i}`
-    }
-    if (!existingKeys.has(computeApiKey(spec))) {
-      spec.name = `${spec.name} ${i}`
-      return spec
-    }
-  }
-  return spec
-}
-
 const allCommands = computed<CommandEntry[]>(() => {
   const entries: CommandEntry[] = []
   const wsId = workspace.activeWorkspaceId
 
-  // 1. Workspace APIs
+  // 1. Saved API Caller Requests + Mock Service Routes
   if (wsId) {
+    for (const req of requests.activeRequests) {
+      entries.push({
+        id: `req:${req.id}`,
+        group: 'requests',
+        title: req.name || req.url || req.id,
+        subtitle: req.directory_path ? `${req.url} · ${req.directory_path}` : req.url,
+        badge: protocolDisplayBadge(req.protocol, req.method),
+        keywords: `request caller ${req.name} ${req.url} ${req.method} ${req.protocol} ${req.directory_path}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('api_caller')
+          tabs.openRequestTab(wsId, req)
+        },
+      })
+    }
+
     for (const api of workspace.activeApis) {
       const key = computeApiKey(api)
       entries.push({
@@ -100,10 +94,10 @@ const allCommands = computed<CommandEntry[]>(() => {
         title: api.name || api.path,
         subtitle: api.directory_path ? `${api.path} · ${api.directory_path}` : api.path,
         badge: protocolDisplayBadge(api.protocol, api.method),
-        keywords: `${api.name} ${api.path} ${api.method} ${api.protocol} ${api.directory_path}`.toLowerCase(),
+        keywords: `mock route ${api.name} ${api.path} ${api.method} ${api.protocol} ${api.directory_path}`.toLowerCase(),
         run: () => {
-          workbench.setActiveModule('collections')
-          tabs.openApiTab(wsId, api)
+          workbench.selectMockApiKey(key)
+          workbench.setActiveModule('mock_service')
         },
       })
     }
@@ -164,17 +158,18 @@ const allCommands = computed<CommandEntry[]>(() => {
     ]
     for (const p of protos) {
       entries.push({
-        id: `action:new-api-${p.kind}`,
+        id: `action:new-request-${p.kind}`,
         group: 'actions',
-        title: `${t('workbench.newApi')} · ${t(p.labelKey)}`,
+        title: `${t('workbench.newRequest')} · ${t(p.labelKey)}`,
         badge: protocolDisplayBadge(p.kind),
         icon: Plus,
-        keywords: `new create api ${p.kind} ${t(p.labelKey)} ${t('workbench.newApi')}`.toLowerCase(),
+        keywords: `new create request ${p.kind} ${t(p.labelKey)} ${t('workbench.newRequest')}`.toLowerCase(),
         run: () => {
-          const inserted = workspace.upsertApi(createUniqueApi(p.kind))
+          const created = requests.createDefaultSavedRequest(p.kind)
+          const inserted = requests.upsertRequest(created)
           if (inserted) {
-            workbench.setActiveModule('collections')
-            tabs.openApiTab(wsId, inserted)
+            workbench.setActiveModule('api_caller')
+            tabs.openRequestTab(wsId, inserted)
           }
         },
       })
@@ -200,6 +195,26 @@ const allCommands = computed<CommandEntry[]>(() => {
         keywords: `env environment local server variables keychain ${t('workbench.commandOpenEnvManager')}`.toLowerCase(),
         run: () => {
           workbench.setEnvManagerModalOpen(true)
+        },
+      },
+      {
+        id: 'action:module-api-caller',
+        group: 'actions',
+        title: t('workbench.commandGoApiCaller'),
+        icon: Send,
+        keywords: `api caller postman request debug ${t('workbench.commandGoApiCaller')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('api_caller')
+        },
+      },
+      {
+        id: 'action:module-mock-service',
+        group: 'actions',
+        title: t('workbench.commandGoMockService'),
+        icon: Server,
+        keywords: `mock service routes stub proxy port ${t('workbench.commandGoMockService')}`.toLowerCase(),
+        run: () => {
+          workbench.setActiveModule('mock_service')
         },
       },
       {
@@ -253,7 +268,7 @@ const allCommands = computed<CommandEntry[]>(() => {
       icon: Zap,
       keywords: `quick request tab http debug ${t('workbench.commandNewQuickTab')}`.toLowerCase(),
       run: () => {
-        workbench.setActiveModule('collections')
+        workbench.setActiveModule('api_caller')
         tabs.openQuickRequestTab('http')
       },
     },
@@ -319,7 +334,8 @@ const groupedCommands = computed<
   Array<{ group: CommandGroup; labelKey: string; items: Array<{ entry: CommandEntry; flatIndex: number }> }>
 >(() => {
   const order: Array<{ group: CommandGroup; labelKey: string }> = [
-    { group: 'apis', labelKey: 'workbench.commandGroupApis' },
+    { group: 'requests', labelKey: 'workbench.commandGroupRequests' },
+    { group: 'apis', labelKey: 'workbench.commandGroupMockRoutes' },
     { group: 'envs', labelKey: 'workbench.commandGroupEnvs' },
     { group: 'actions', labelKey: 'workbench.commandGroupActions' },
   ]

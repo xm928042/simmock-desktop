@@ -4,18 +4,22 @@ import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Copy,
   FolderOpen,
   FolderPlus,
   Layers,
   Plus,
   RefreshCw,
   Search,
+  Send,
   Zap,
 } from 'lucide-vue-next'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
 import DataBankWorkbenchPane from './components/bank/DataBankWorkbenchPane.vue'
 import LoadNonLoopbackConfirmModal from './components/load/LoadNonLoopbackConfirmModal.vue'
 import LoadRunnerWorkbenchPane from './components/load/LoadRunnerWorkbenchPane.vue'
+import MockRoutesSidebar from './components/mock/MockRoutesSidebar.vue'
+import MockServiceWorkbenchPane from './components/mock/MockServiceWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
@@ -26,7 +30,7 @@ import SettingsModal from './components/modals/SettingsModal.vue'
 import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.vue'
 import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
-import CollectionSidebar from './components/workbench/CollectionSidebar.vue'
+import RequestCollectionSidebar from './components/workbench/RequestCollectionSidebar.vue'
 import StatusBar from './components/workbench/StatusBar.vue'
 import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
 import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
@@ -35,24 +39,22 @@ import { hostClient, isTauriRuntime } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
 import { useDebugStore } from './stores/debug.ts'
 import { useLoadStore } from './stores/load.ts'
+import { useRequestsStore } from './stores/requests.ts'
 import { useScenariosStore } from './stores/scenarios.ts'
 import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useTrafficStore } from './stores/traffic.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
-import type { ApiSpec, ProtocolKind, UnlistenFn } from './types/host.ts'
-import {
-  computeApiKey,
-  createDefaultApiSpec,
-  protocolDisplayBadge,
-} from './utils/apiDraft.ts'
+import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts'
+import { protocolDisplayBadge } from './utils/apiDraft.ts'
 import { formatHostError } from './utils/hostError.ts'
-import { formatShortcut } from './utils/shortcut.ts'
+import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
 const sync = useSyncStore()
@@ -71,12 +73,14 @@ const unlistenFns: UnlistenFn[] = []
 const commandShortcut = computed(() => formatShortcut('K'))
 
 const showSidebar = computed(
-  () => workbench.activeModule === 'collections' && !workbench.sidebarCollapsed,
+  () =>
+    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service') &&
+    !workbench.sidebarCollapsed,
 )
 
 const showWelcome = computed(
   () =>
-    workbench.activeModule === 'collections' &&
+    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service') &&
     !workspace.activeWorkspaceId &&
     tabs.tabs.length === 0,
 )
@@ -145,10 +149,9 @@ watch(
   () => {
     const wsId = workspace.activeWorkspaceId
     if (!wsId || !workspace.snapshot) return
-    const { syncedTabs } = tabs.reconcileWorkspaceApis(wsId, workspace.activeApis)
-    const baseUrl = workspace.activeBaseUrl
+    const { syncedTabs } = tabs.reconcileWorkspaceRequests(wsId, requests.activeRequests)
     for (const item of syncedTabs) {
-      debug.hydrateFromApi(item.tabId, item.api, baseUrl)
+      debug.hydrateFromSavedRequest(item.tabId, item.request)
     }
   },
 )
@@ -157,6 +160,7 @@ watch(
   () => workspace.activeWorkspaceId,
   (nextWsId, prevWsId) => {
     if (nextWsId !== prevWsId) {
+      workbench.selectMockApiKey(null)
       sync.syncFromActiveWorkspace()
       bank.resetForWorkspace()
       scenarios.resetForWorkspace()
@@ -166,40 +170,32 @@ watch(
   },
 )
 
-function createUniqueApiSpec(protocol: ProtocolKind): ApiSpec {
-  const spec = createDefaultApiSpec(protocol)
-  const existingKeys = new Set(workspace.activeApis.map((api) => computeApiKey(api)))
-  if (!existingKeys.has(computeApiKey(spec))) {
-    return spec
-  }
-  const basePath = spec.path
-  const baseGrpcMethod = spec.grpc?.method_name ?? 'UnaryCall'
-  for (let i = 2; i <= 999; i += 1) {
-    if (protocol === 'grpc' && spec.grpc) {
-      const nextMethod = `${baseGrpcMethod}${i}`
-      spec.grpc.method_name = nextMethod
-      spec.path = `/${spec.grpc.service}/${nextMethod}`
-    } else {
-      spec.path = `${basePath}-${i}`
-    }
-    if (!existingKeys.has(computeApiKey(spec))) {
-      spec.name = `${spec.name} ${i}`
-      return spec
-    }
-  }
-  return spec
-}
-
-function handleQuickCreateApi(protocol: ProtocolKind): void {
+function handleQuickCreateRequest(protocol: ProtocolKind): void {
   const wsId = workspace.activeWorkspaceId
   if (!wsId) {
     tabs.openQuickRequestTab(protocol)
     return
   }
-  const created = workspace.upsertApi(createUniqueApiSpec(protocol))
+  const draft = requests.createDefaultSavedRequest(protocol)
+  const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
+  if (draft.url.includes('127.0.0.1:9000')) {
+    draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
+  }
+  const created = requests.upsertRequest(draft)
   if (created) {
-    workbench.setActiveModule('collections')
-    tabs.openApiTab(wsId, created)
+    workbench.setActiveModule('api_caller')
+    const opened = tabs.openRequestTab(wsId, created)
+    tabs.markTabDirty(opened.id, true)
+  }
+}
+
+function handleCopyFromMockInEmptyState(): void {
+  const wsId = workspace.activeWorkspaceId
+  if (!wsId || workspace.activeApis.length === 0) return
+  const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
+  if (copied.length > 0) {
+    const firstTab = tabs.openRequestTab(wsId, copied[0])
+    tabs.markTabDirty(firstTab.id, true)
   }
 }
 
@@ -218,7 +214,7 @@ async function handleOpenLocalFolder(): Promise<void> {
       if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
         tabs.closeWorkspaceTabs(prevWorkspaceId)
       }
-      workbench.setActiveModule('collections')
+      workbench.setActiveModule('api_caller')
     } else if (workspace.lastError) {
       welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
     }
@@ -233,7 +229,7 @@ async function handleOpenFirstRegisteredWorkspace(): Promise<void> {
   if (!first) return
   const snap = await workspace.selectWorkspace(first.record.id)
   if (snap) {
-    workbench.setActiveModule('collections')
+    workbench.setActiveModule('api_caller')
   } else if (workspace.lastError) {
     welcomeError.value = formatHostError(workspace.lastError, workbench.locale)
   }
@@ -308,6 +304,9 @@ async function registerHostListeners(): Promise<void> {
 }
 
 onMounted(async () => {
+  if (typeof document !== 'undefined' && document.documentElement && !document.documentElement.dataset.platform) {
+    document.documentElement.dataset.platform = detectClientPlatform()
+  }
   window.addEventListener('keydown', handleGlobalKeyDown)
   offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
     for (const tabId of closedTabIds) {
@@ -356,8 +355,8 @@ onBeforeUnmount(() => {
   }
 })
 
-function badgeForApi(api: ApiSpec) {
-  return protocolDisplayBadge(api.protocol, api.method)
+function badgeForRequest(req: SavedRequestSpec) {
+  return protocolDisplayBadge(req.protocol, req.method)
 }
 </script>
 
@@ -409,7 +408,10 @@ function badgeForApi(api: ApiSpec) {
     <div class="sm-workbench-body">
       <ActivityRail />
 
-      <CollectionSidebar v-if="showSidebar" />
+      <RequestCollectionSidebar v-if="showSidebar && workbench.activeModule === 'api_caller'" />
+      <MockRoutesSidebar
+        v-else-if="showSidebar && workbench.activeModule === 'mock_service' && workspace.activeWorkspaceId"
+      />
 
       <main class="sm-workbench-main" data-testid="workbench-main">
         <!-- Three-Way Sync & Conflict Diff Workbench -->
@@ -493,7 +495,12 @@ function badgeForApi(api: ApiSpec) {
           </div>
         </section>
 
-        <!-- Active Workspace or Open Request Tabs -->
+        <!-- Standalone Mock Service Workbench -->
+        <MockServiceWorkbenchPane
+          v-else-if="workbench.activeModule === 'mock_service' && workspace.activeWorkspaceId"
+        />
+
+        <!-- Active Workspace or Open Request Tabs (API Caller) -->
         <template v-else>
           <WorkbenchTabStrip />
 
@@ -507,7 +514,7 @@ function badgeForApi(api: ApiSpec) {
           >
             <div class="workspace-empty-card">
               <div class="empty-header">
-                <Layers :size="24" class="empty-icon" />
+                <Send :size="24" class="empty-icon" />
                 <h2 class="empty-title">{{ t('api.noActiveTabTitle') }}</h2>
                 <p class="empty-desc">{{ t('api.noActiveTabDesc') }}</p>
               </div>
@@ -518,7 +525,7 @@ function badgeForApi(api: ApiSpec) {
                   :key="item.protocol"
                   type="button"
                   class="protocol-quick-btn"
-                  @click="handleQuickCreateApi(item.protocol)"
+                  @click="handleQuickCreateRequest(item.protocol)"
                 >
                   <span class="sm-proto-badge" :class="item.badgeClass">
                     {{ item.badgeLabel }}
@@ -540,6 +547,15 @@ function badgeForApi(api: ApiSpec) {
                   <span>{{ t('workbench.quickRequest') }}</span>
                 </button>
                 <button
+                  v-if="requests.activeRequests.length === 0 && workspace.activeApis.length > 0"
+                  type="button"
+                  class="sm-btn"
+                  @click="handleCopyFromMockInEmptyState"
+                >
+                  <Copy :size="14" />
+                  <span>{{ t('workbench.copyFromMockRoutes') }}</span>
+                </button>
+                <button
                   type="button"
                   class="sm-btn"
                   @click="workbench.setImportExportModalOpen(true)"
@@ -549,27 +565,27 @@ function badgeForApi(api: ApiSpec) {
                 </button>
               </div>
 
-              <div v-if="workspace.activeApis.length > 0" class="recent-apis-block">
-                <div class="recent-apis-heading">{{ t('workbench.commandGroupApis') }}</div>
+              <div v-if="requests.activeRequests.length > 0" class="recent-apis-block">
+                <div class="recent-apis-heading">{{ t('workbench.commandGroupRequests') }}</div>
                 <div class="recent-apis-list">
                   <button
-                    v-for="api in workspace.activeApis.slice(0, 6)"
-                    :key="computeApiKey(api)"
+                    v-for="req in requests.activeRequests.slice(0, 6)"
+                    :key="req.id"
                     type="button"
                     class="recent-api-chip"
                     @click="
                       workspace.activeWorkspaceId &&
-                        tabs.openApiTab(workspace.activeWorkspaceId, api)
+                        tabs.openRequestTab(workspace.activeWorkspaceId, req)
                     "
                   >
                     <span
                       class="sm-proto-badge sm-proto-badge--sm"
-                      :class="`sm-proto-badge--${badgeForApi(api).tone}`"
+                      :class="`sm-proto-badge--${badgeForRequest(req).tone}`"
                     >
-                      {{ badgeForApi(api).label }}
+                      {{ badgeForRequest(req).label }}
                     </span>
-                    <span class="recent-api-name">{{ api.name || api.path }}</span>
-                    <span class="recent-api-path sm-mono">{{ api.path }}</span>
+                    <span class="recent-api-name">{{ req.name || req.url }}</span>
+                    <span class="recent-api-path sm-mono">{{ req.url }}</span>
                   </button>
                 </div>
               </div>

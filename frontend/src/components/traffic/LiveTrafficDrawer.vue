@@ -15,6 +15,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Trash2,
   Wand2,
@@ -43,6 +44,8 @@ import {
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
+import { openTrafficItemInApiCaller } from '../../utils/apiCallerLaunch.ts'
+import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import {
@@ -625,8 +628,7 @@ function saveStubToWorkspace(
 
   if (!savedApi) return null
 
-  const openedTab = tabs.openApiTab(wsId, savedApi)
-  tabs.markTabDirty(openedTab.id, true)
+  workbench.selectMockApiKey(computeApiKey(savedApi))
   return { api: savedApi, stub }
 }
 
@@ -677,11 +679,17 @@ async function handleTemplatizeAsStub(): Promise<void> {
   }
 }
 
+function handleReplayInApiCaller(): void {
+  const item = selectedItem.value
+  if (!item) return
+  openTrafficItemInApiCaller(item)
+}
+
 function handleOpenSavedApi(api: ApiSpec): void {
   const wsId = workspace.activeWorkspaceId
   if (!wsId) return
-  workbench.setActiveModule('collections')
-  tabs.openApiTab(wsId, api)
+  workbench.selectMockApiKey(computeApiKey(api))
+  workbench.setActiveModule('mock_service')
 }
 
 async function handleRunSchemaDiff(): Promise<void> {
@@ -1124,7 +1132,7 @@ onBeforeUnmount(() => {
                     {{ sourceLabel(item.match_source) }}
                   </span>
                 </td>
-                <td class="sm-traffic-col-latency sm-mono">{{ item.latency_ms }} ms</td>
+                <td class="sm-traffic-col-latency sm-mono">{{ formatDurationMs(item.latency_ms) }}</td>
               </tr>
             </tbody>
           </table>
@@ -1157,6 +1165,16 @@ onBeforeUnmount(() => {
                   <Check v-if="copiedCurl" :size="12" />
                   <Copy v-else :size="12" />
                   <span>{{ copiedCurl ? t('traffic.copiedCurl') : t('traffic.copyCurl') }}</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="sm-btn sm-btn--sm"
+                  data-testid="replay-in-api-caller-btn"
+                  @click="handleReplayInApiCaller"
+                >
+                  <Send :size="12" />
+                  <span>{{ t('traffic.replayInApiCaller') }}</span>
                 </button>
 
                 <button
@@ -1274,7 +1292,7 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="sm-traffic-meta-cell">
                     <span class="sm-traffic-meta-label">{{ t('traffic.fieldLatency') }}</span>
-                    <span class="sm-traffic-meta-val sm-mono">{{ selectedItem.latency_ms }} ms</span>
+                    <span class="sm-traffic-meta-val sm-mono">{{ formatDurationMs(selectedItem.latency_ms) }}</span>
                   </div>
                   <div class="sm-traffic-meta-cell">
                     <span class="sm-traffic-meta-label">{{ t('traffic.fieldSource') }}</span>

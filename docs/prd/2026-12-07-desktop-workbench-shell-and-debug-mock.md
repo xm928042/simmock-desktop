@@ -105,7 +105,7 @@ flowchart TD
   1. `ActivityRail`（52px 固定宽）：Collections / Scenarios / Load Runner / Data Bank / Sync & History + Settings / Theme / Locale；
   2. `CollectionSidebar`（默认 272px，可拖拽 `210px..440px`，可折叠）；
   3. `TopWorkbenchBar`（46px 高）：Workspace 下拉 + Open/Create + Mock 运行灯/端口/启停 + Active Env 下拉（明确展示 `LOCAL` / `SERVER` 作用域徽标）+ `Cmd/Ctrl+K` 搜索 + Import/Export；
-  4. `WorkbenchTabStrip`（36px 高）+ `ApiWorkbenchPane`（上下或左右可拖拽分屏，请求区 ↔ 响应区）；
+  4. `WorkbenchTabStrip`（36px 高）+ `ApiWorkbenchPane`（默认上下分屏，响应区按 Tab 默认折叠为底部紧凑摘要栏、发起调试请求/Schema Diff 时自动展开并支持随时展开/收起；亦支持切换左右分屏与拖拽调比）；
   5. `StatusBar`（26px 高）：工作区根目录、Mock 状态汇总、Parse Errors 指示、底部可折叠实时流量抽屉入口。
 - **核心快捷键**：`Cmd/Ctrl+S` 保存工作区、`Cmd/Ctrl+Enter` 发送调试请求、`Cmd/Ctrl+K` 打开全局命令/接口检索面板、`Cmd/Ctrl+W` 关闭当前标签页、`Cmd/Ctrl+J` 切换底部流量抽屉。
 - **纯文本工作区落盘对应**：前端所有编辑修改通过 `workspace_save(workspace_id, project)` 经宿主原子写入 `simmock.project.json`、`environments/*.env.json`、`apis/**` 等纯文本目录结构；前端绝不直接操作文件系统写入工作区。

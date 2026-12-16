@@ -8,10 +8,12 @@ import type {
   DebugGrpcResult,
   DebugHttpResult,
   DesktopHostError,
+  ExampleStub,
   GrpcCallType,
   JsonValue,
   ProtoInspectResult,
   ProtocolKind,
+  SavedRequestSpec,
   SchemaDiffResult,
   SseReceivedEvent,
   SseStreamResult,
@@ -29,6 +31,12 @@ import {
   type KvRow,
 } from '../utils/apiDraft.ts'
 import { parseHostError } from '../utils/hostError.ts'
+import type { TrafficRecordItem } from '../utils/loadDraft.ts'
+import {
+  buildDebugRequestFromMockRoute,
+  buildDebugRequestFromTrafficItem,
+  type MockToDebugHydration,
+} from '../utils/mockBridge.ts'
 
 export const MAX_STREAM_ITEMS = 500
 
@@ -77,6 +85,7 @@ export interface TabDebugState {
   schemaDiffResult: SchemaDiffResult | null
   templatizeResult: TemplatizeResult | null
   activeResponseTab: DebugResponseTab
+  responseExpanded: boolean
 }
 
 const GRAPHQL_INTROSPECTION_QUERY = `query IntrospectionQuery {
@@ -130,6 +139,7 @@ function createDefaultTabDebugState(seed?: Partial<TabDebugState>): TabDebugStat
     schemaDiffResult: null,
     templatizeResult: null,
     activeResponseTab: protocol === 'sse' || protocol === 'websocket' ? 'stream' : 'body',
+    responseExpanded: false,
     ...seed,
   }
 }
@@ -304,6 +314,97 @@ export const useDebugStore = defineStore('debug', () => {
     return next
   }
 
+  function hydrateFromSavedRequest(tabId: string, req: SavedRequestSpec): TabDebugState {
+    const params =
+      req.protocol === 'grpc'
+        ? req.params.map((item) =>
+            createKvRow(item.key, item.value, item.enabled, item.description || undefined),
+          )
+        : req.params.length > 0
+          ? req.params.map((item) =>
+              createKvRow(item.key, item.value, item.enabled, item.description || undefined),
+            )
+          : parseQueryParamsFromUrl(req.url)
+
+    const headers = req.headers.map((item) =>
+      createKvRow(item.key, item.value, item.enabled, item.description || undefined),
+    )
+    const grpcMetadata = req.grpc_metadata.map((item) =>
+      createKvRow(item.key, item.value, item.enabled, item.description || undefined),
+    )
+
+    const next = createDefaultTabDebugState({
+      url: req.url,
+      method: (req.method || defaultMethodForProtocol(req.protocol)).toUpperCase(),
+      protocol: req.protocol,
+      params,
+      headers,
+      bodyMode: req.body_mode,
+      bodyText: req.body_text,
+      graphqlQuery: req.graphql_query || 'query {\n  \n}',
+      graphqlVariables: req.graphql_variables || '{}',
+      graphqlOperationName: req.graphql_operation_name,
+      grpcService: req.grpc_service,
+      grpcMethod: req.grpc_method,
+      grpcCallType: req.grpc_call_type ?? 'unary',
+      grpcMessageJson: req.grpc_message_json || '{}',
+      grpcMetadata,
+      wsSendText: req.ws_send_text,
+      wsFrameType: req.ws_frame_type ?? 'text',
+      activeResponseTab:
+        req.protocol === 'sse' || req.protocol === 'websocket' ? 'stream' : 'body',
+    })
+
+    bumpRequestSeq(tabId)
+    tabStates.value[tabId] = next
+    return next
+  }
+
+  function applyHydratedDebugRequest(tabId: string, hydrated: MockToDebugHydration): TabDebugState {
+    const next = createDefaultTabDebugState({
+      url: hydrated.url,
+      method: hydrated.method,
+      protocol: hydrated.protocol,
+      params: hydrated.params,
+      headers: hydrated.headers,
+      bodyMode: hydrated.bodyMode,
+      bodyText: hydrated.bodyText,
+      graphqlQuery: hydrated.graphqlQuery,
+      graphqlVariables: hydrated.graphqlVariables,
+      graphqlOperationName: hydrated.graphqlOperationName,
+      grpcService: hydrated.grpcService,
+      grpcMethod: hydrated.grpcMethod,
+      grpcCallType: hydrated.grpcCallType,
+      grpcMessageJson: hydrated.grpcMessageJson,
+      grpcMetadata: hydrated.grpcMetadata,
+      wsSendText: hydrated.wsSendText,
+      wsFrameType: hydrated.wsFrameType,
+      activeResponseTab:
+        hydrated.protocol === 'sse' || hydrated.protocol === 'websocket' ? 'stream' : 'body',
+    })
+
+    bumpRequestSeq(tabId)
+    tabStates.value[tabId] = next
+    return next
+  }
+
+  function hydrateFromMockRoute(
+    tabId: string,
+    api: ApiSpec,
+    mockPort: number,
+    stub?: ExampleStub | null,
+  ): TabDebugState {
+    return applyHydratedDebugRequest(tabId, buildDebugRequestFromMockRoute(api, mockPort, stub))
+  }
+
+  function hydrateFromTrafficItem(
+    tabId: string,
+    item: TrafficRecordItem,
+    mockPort: number,
+  ): TabDebugState {
+    return applyHydratedDebugRequest(tabId, buildDebugRequestFromTrafficItem(item, mockPort))
+  }
+
   function syncUrlFromParams(tabId: string): void {
     const state = tabStates.value[tabId]
     if (!state || state.protocol === 'grpc') return
@@ -326,6 +427,7 @@ export const useDebugStore = defineStore('debug', () => {
     const state = ensureTabState(tabId)
     const reqId = bumpRequestSeq(tabId)
     state.running = true
+    state.responseExpanded = true
     state.lastError = null
 
     try {
@@ -481,6 +583,7 @@ export const useDebugStore = defineStore('debug', () => {
     const state = ensureTabState(tabId)
     const reqId = bumpRequestSeq(tabId)
     state.running = true
+    state.responseExpanded = true
     state.lastError = null
     try {
       const effectiveUrl =
@@ -516,6 +619,7 @@ export const useDebugStore = defineStore('debug', () => {
     reportExtraFields = true,
   ): Promise<SchemaDiffResult | null> {
     const state = ensureTabState(tabId)
+    state.responseExpanded = true
     state.lastError = null
     try {
       const actual = extractActualJsonFromState(state)
@@ -611,6 +715,16 @@ export const useDebugStore = defineStore('debug', () => {
     return cloned
   }
 
+  function setResponseExpanded(tabId: string, expanded: boolean): void {
+    const state = ensureTabState(tabId)
+    state.responseExpanded = expanded
+  }
+
+  function toggleResponseExpanded(tabId: string): void {
+    const state = ensureTabState(tabId)
+    state.responseExpanded = !state.responseExpanded
+  }
+
   function disposeTabState(tabId: string): void {
     requestSeqMap.delete(tabId)
     delete tabStates.value[tabId]
@@ -622,6 +736,9 @@ export const useDebugStore = defineStore('debug', () => {
     ensureTabState,
     getTabState,
     hydrateFromApi,
+    hydrateFromSavedRequest,
+    hydrateFromMockRoute,
+    hydrateFromTrafficItem,
     cloneTabState,
     syncUrlFromParams,
     syncParamsFromUrl,
@@ -630,6 +747,8 @@ export const useDebugStore = defineStore('debug', () => {
     runSchemaDiff,
     runTemplatize,
     inspectProto,
+    setResponseExpanded,
+    toggleResponseExpanded,
     disposeTabState,
   }
 })

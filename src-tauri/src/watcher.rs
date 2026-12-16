@@ -566,6 +566,16 @@ mod tests {
         assert!(!should_ignore_relative_path(Path::new(
             "protos/greeter.proto"
         )));
+        assert!(!should_ignore_relative_path(Path::new(
+            "requests/collection.json"
+        )));
+        assert!(!should_ignore_relative_path(Path::new(
+            "requests/orders/get-order.req.json"
+        )));
+        assert!(should_ignore_relative_path(Path::new(
+            "requests/.get-order.req.json.1.simmock.tmp"
+        )));
+        assert!(should_ignore_relative_path(Path::new("requests/.DS_Store")));
     }
 
     #[tokio::test]

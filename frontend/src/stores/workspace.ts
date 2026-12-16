@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef, triggerRef } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
@@ -142,6 +142,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const persistedRevision = ref<number>(0)
   const draftProject = shallowRef<SimMockProjectEnvelope | null>(null)
   const isDirty = ref<boolean>(false)
+  const requestsDirty = ref<boolean>(false)
+  const hasUnsavedChanges = computed<boolean>(() => isDirty.value || requestsDirty.value)
   const loading = ref<boolean>(false)
   const saving = ref<boolean>(false)
   const mockStatuses = ref<MockServerStatus[]>([])
@@ -155,22 +157,31 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     () => workspaces.value.find((w) => w.record.id === activeWorkspaceId.value) ?? null,
   )
 
-  const activeApis = computed<ApiSpec[]>(() => draftProject.value?.apis ?? [])
-
-  const activeEnvironments = computed<EnvironmentSpec[]>(
-    () => draftProject.value?.environments ?? [],
+  const activeApis = computed<ApiSpec[]>(() =>
+    draftProject.value ? [...draftProject.value.apis] : [],
   )
 
-  const activeBank = computed<BankSpec>(
-    () => draftProject.value?.bank ?? { datasources: [], variables: [], operations: [] },
+  const activeEnvironments = computed<EnvironmentSpec[]>(() =>
+    draftProject.value ? [...draftProject.value.environments] : [],
   )
 
-  const activeScenarios = computed<ScenarioSpec[]>(
-    () => draftProject.value?.scenarios ?? [],
+  const activeBank = computed<BankSpec>(() => {
+    const bank = draftProject.value?.bank
+    return bank
+      ? {
+          datasources: [...bank.datasources],
+          variables: [...bank.variables],
+          operations: [...bank.operations],
+        }
+      : { datasources: [], variables: [], operations: [] }
+  })
+
+  const activeScenarios = computed<ScenarioSpec[]>(() =>
+    draftProject.value ? [...draftProject.value.scenarios] : [],
   )
 
-  const activeLoadPlans = computed<LoadPlanSpec[]>(
-    () => draftProject.value?.load_plans ?? [],
+  const activeLoadPlans = computed<LoadPlanSpec[]>(() =>
+    draftProject.value ? [...draftProject.value.load_plans] : [],
   )
 
   const activeCsvAssets = computed<AssetManifestEntry[]>(
@@ -181,8 +192,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     () => snapshot.value?.record.active_env_slug ?? null,
   )
 
-  const parseErrors = computed<WorkspaceParseError[]>(
-    () => snapshot.value?.parse_errors ?? [],
+  const parseErrors = computed<WorkspaceParseError[]>(() =>
+    snapshot.value ? [...snapshot.value.parse_errors] : [],
   )
 
   const activeMockStatus = computed<MockServerStatus | null>(
@@ -258,10 +269,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     snapshot.value = cloneValue(nextSnapshot)
     draftProject.value = cloneValue(nextSnapshot.project)
     isDirty.value = false
+    requestsDirty.value = false
     externalChangeConflict.value = null
     pendingActiveEnvTarget = undefined
     snapshotRevision.value += 1
     persistedRevision.value += 1
+  }
+
+  function setRequestsDirty(dirty: boolean): void {
+    requestsDirty.value = dirty
+  }
+
+  function applyRequestsSnapshot(nextSnapshot: WorkspaceSnapshot): void {
+    if (snapshot.value && snapshot.value.record.id === nextSnapshot.record.id) {
+      snapshot.value = {
+        ...snapshot.value,
+        record: cloneValue(nextSnapshot.record),
+        parse_errors: cloneValue(nextSnapshot.parse_errors),
+        requests: cloneValue(nextSnapshot.requests ?? []),
+        request_directories: cloneValue(nextSnapshot.request_directories ?? []),
+      }
+    } else {
+      snapshot.value = cloneValue(nextSnapshot)
+    }
+    const summary = workspaces.value.find((w) => w.record.id === nextSnapshot.record.id)
+    if (summary) {
+      summary.record = cloneValue(nextSnapshot.record)
+      summary.parse_error_count = nextSnapshot.parse_errors.length
+    }
+    externalChangeConflict.value = null
   }
 
   function applyCommittedSnapshot(snap: WorkspaceSnapshot): void {
@@ -285,8 +321,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     if (snapshot.value) {
       const activeStatus = byId.get(snapshot.value.record.id) ?? null
-      snapshot.value.mock_status = activeStatus ? cloneValue(activeStatus) : null
-      triggerRef(snapshot)
+      snapshot.value = {
+        ...snapshot.value,
+        mock_status: activeStatus ? cloneValue(activeStatus) : null,
+      }
     }
   }
 
@@ -319,6 +357,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         snapshot.value = null
         draftProject.value = null
         isDirty.value = false
+        requestsDirty.value = false
         externalChangeConflict.value = null
         secretKeyCache.value = pruneSecretKeyCacheForWorkspace(
           secretKeyCache.value,
@@ -421,6 +460,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         snapshot.value = null
         draftProject.value = null
         isDirty.value = false
+        requestsDirty.value = false
         externalChangeConflict.value = null
       }
       pendingActiveEnvTarget = undefined
@@ -448,7 +488,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (!draftProject.value) return
     mutator(draftProject.value)
     draftEditSeq += 1
-    triggerRef(draftProject)
+    draftProject.value = { ...draftProject.value }
     isDirty.value = true
   }
 
@@ -1177,8 +1217,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const record = await client.workspaceSetActiveEnv(activeWorkspaceId.value, envSlug)
       if (snapshot.value && snapshot.value.record.id === record.id) {
-        snapshot.value.record = cloneValue(record)
-        triggerRef(snapshot)
+        snapshot.value = {
+          ...snapshot.value,
+          record: cloneValue(record),
+        }
       }
       const summary = workspaces.value.find((w) => w.record.id === record.id)
       if (summary) {
@@ -1198,8 +1240,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     try {
       const record = await client.workspaceSetPortOverride(activeWorkspaceId.value, portOverride)
       if (snapshot.value && snapshot.value.record.id === record.id) {
-        snapshot.value.record = cloneValue(record)
-        triggerRef(snapshot)
+        snapshot.value = {
+          ...snapshot.value,
+          record: cloneValue(record),
+        }
       }
       const summary = workspaces.value.find((w) => w.record.id === record.id)
       if (summary) {
@@ -1220,8 +1264,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
 
-    if (isDirty.value) {
-      // Never silently overwrite unsaved local draft edits.
+    const paths = notif.changed_relative_paths ?? []
+    const touchesRequests = paths.length === 0 || paths.some((p) => p.startsWith('requests/'))
+    const touchesProject = paths.length === 0 || paths.some((p) => !p.startsWith('requests/'))
+
+    if ((touchesProject && isDirty.value) || (touchesRequests && requestsDirty.value)) {
+      // Never silently overwrite unsaved local draft edits in the affected domain.
       externalChangeConflict.value = cloneValue(notif)
       return
     }
@@ -1232,12 +1280,30 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (opSeqAtStart !== workspaceOpSeq || activeWorkspaceId.value !== notif.workspace_id) {
         return
       }
-      if (isDirty.value) {
+      if ((touchesProject && isDirty.value) || (touchesRequests && requestsDirty.value)) {
         // User edited draft while snapshot fetch was in flight; never clobber draft.
         externalChangeConflict.value = cloneValue(notif)
         return
       }
-      applySnapshot(fresh)
+      if (touchesRequests && !touchesProject) {
+        applyRequestsSnapshot(fresh)
+      } else if (touchesProject && !touchesRequests && requestsDirty.value) {
+        const currentRequests = snapshot.value?.requests ?? []
+        const currentRequestDirs = snapshot.value?.request_directories ?? []
+        snapshot.value = {
+          ...cloneValue(fresh),
+          requests: cloneValue(currentRequests),
+          request_directories: cloneValue(currentRequestDirs),
+        }
+        draftProject.value = cloneValue(fresh.project)
+        isDirty.value = false
+        externalChangeConflict.value = null
+        pendingActiveEnvTarget = undefined
+        snapshotRevision.value += 1
+        persistedRevision.value += 1
+      } else {
+        applySnapshot(fresh)
+      }
       await refreshWorkspaces()
     } catch (err: unknown) {
       if (opSeqAtStart === workspaceOpSeq && activeWorkspaceId.value === notif.workspace_id) {
@@ -1323,6 +1389,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     persistedRevision,
     draftProject,
     isDirty,
+    apisDirty: isDirty,
+    requestsDirty,
+    hasUnsavedChanges,
     loading,
     saving,
     mockStatuses,
@@ -1351,6 +1420,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     selectWorkspace,
     closeWorkspace,
     applyCommittedSnapshot,
+    setRequestsDirty,
+    applyRequestsSnapshot,
     mutateDraftProject,
     upsertApi,
     deleteApi,

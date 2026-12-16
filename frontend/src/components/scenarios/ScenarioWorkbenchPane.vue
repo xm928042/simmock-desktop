@@ -42,6 +42,7 @@ import type {
   StepExecutionOutcome,
 } from '../../types/host.ts'
 import { cloneValue, createDefaultScenarioStep } from '../../utils/apiDraft.ts'
+import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { isValidEntityKey } from '../../utils/envBankDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
@@ -1275,7 +1276,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
           type="button"
           class="sm-btn sm-btn--primary"
           data-testid="scenario-back-collections-btn"
-          @click="workbench.setActiveModule('collections')"
+          @click="workbench.setActiveModule('api_caller')"
         >
           <ArrowLeft :size="14" />
           <span>{{ t('scenarios.backToCollections') }}</span>
@@ -2210,7 +2211,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                   </span>
 
                   <span class="sm-pill-badge sm-mono">
-                    {{ t('scenarios.diagDurationLabel') }}: {{ selectedBundle.report.duration_ms }} ms
+                    {{ t('scenarios.diagDurationLabel') }}: {{ formatDurationMs(selectedBundle.report.duration_ms) }}
                   </span>
 
                   <span class="sm-pill-badge sm-mono">
@@ -2307,7 +2308,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                           </span>
 
                           <div class="outcome-metrics sm-mono">
-                            <span>{{ outcome.duration_ms }} ms</span>
+                            <span>{{ formatDurationMs(outcome.duration_ms) }}</span>
                             <span
                               v-if="outcome.status_code !== null && outcome.status_code !== undefined"
                               class="sm-pill-badge"

@@ -1,15 +1,16 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { ApiSpec, ProtocolKind } from '../types/contracts.ts'
+import type { ApiSpec, ProtocolKind, SavedRequestSpec } from '../types/host.ts'
 import { computeApiKey, defaultMethodForProtocol, protocolDisplayBadge } from '../utils/apiDraft.ts'
 
-export type WorkbenchTabKind = 'api' | 'quick_request'
+export type WorkbenchTabKind = 'saved_request' | 'quick_request' | 'api'
 
 export interface WorkbenchTab {
   id: string
   kind: WorkbenchTabKind
   workspaceId: string | null
   apiKey: string | null
+  requestId?: string | null
   protocol: ProtocolKind
   method: string
   title: string
@@ -22,6 +23,11 @@ export type TabsClosedListener = (closedTabIds: string[]) => void
 export interface ReconcileWorkspaceTabsResult {
   closedTabIds: string[]
   syncedTabs: Array<{ tabId: string; api: ApiSpec }>
+}
+
+export interface ReconcileWorkspaceRequestsResult {
+  closedTabIds: string[]
+  syncedTabs: Array<{ tabId: string; request: SavedRequestSpec }>
 }
 
 let tabSeq = 1
@@ -54,6 +60,40 @@ export const useTabsStore = defineStore('tabs', () => {
     }
   }
 
+  function openRequestTab(workspaceId: string, req: SavedRequestSpec): WorkbenchTab {
+    const existing = tabs.value.find(
+      (t) =>
+        t.kind === 'saved_request' &&
+        t.workspaceId === workspaceId &&
+        t.requestId === req.id,
+    )
+    const method = (req.method || defaultMethodForProtocol(req.protocol)).toUpperCase()
+    const title = req.name.trim() || req.url.trim() || req.id
+    if (existing) {
+      existing.protocol = req.protocol
+      existing.method = method
+      existing.title = title
+      activeTabId.value = existing.id
+      return existing
+    }
+
+    const tab: WorkbenchTab = {
+      id: `tab-req-${tabSeq++}`,
+      kind: 'saved_request',
+      workspaceId,
+      apiKey: null,
+      requestId: req.id,
+      protocol: req.protocol,
+      method,
+      title,
+      dirty: false,
+      pinned: false,
+    }
+    tabs.value.push(tab)
+    activeTabId.value = tab.id
+    return tab
+  }
+
   function openApiTab(workspaceId: string, api: ApiSpec): WorkbenchTab {
     const apiKey = computeApiKey(api)
     const existing = tabs.value.find(
@@ -83,17 +123,24 @@ export const useTabsStore = defineStore('tabs', () => {
     return tab
   }
 
-  function openQuickRequestTab(protocol: ProtocolKind = 'http'): WorkbenchTab {
-    const method = defaultMethodForProtocol(protocol)
+  function openQuickRequestTab(
+    protocol: ProtocolKind = 'http',
+    options?: {
+      title?: string
+      method?: string
+      workspaceId?: string | null
+    },
+  ): WorkbenchTab {
+    const method = (options?.method?.trim() || defaultMethodForProtocol(protocol)).toUpperCase()
     const badge = protocolDisplayBadge(protocol, method)
     const tab: WorkbenchTab = {
       id: `tab-quick-${tabSeq++}`,
       kind: 'quick_request',
-      workspaceId: null,
+      workspaceId: options?.workspaceId ?? null,
       apiKey: null,
       protocol,
       method,
-      title: `Quick ${badge.label}`,
+      title: options?.title?.trim() || `Quick ${badge.label}`,
       dirty: false,
       pinned: false,
     }
@@ -164,6 +211,25 @@ export const useTabsStore = defineStore('tabs', () => {
     const tab = tabs.value.find((t) => t.id === tabId)
     if (!tab) return
     tab.pinned = !tab.pinned
+  }
+
+  function syncTabFromRequest(
+    requestId: string,
+    updatedReq: SavedRequestSpec,
+    workspaceId?: string,
+  ): void {
+    const method = (
+      updatedReq.method || defaultMethodForProtocol(updatedReq.protocol)
+    ).toUpperCase()
+    const title = updatedReq.name.trim() || updatedReq.url.trim() || updatedReq.id
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'saved_request' || tab.requestId !== requestId) continue
+      if (workspaceId !== undefined && tab.workspaceId !== workspaceId) continue
+      tab.requestId = updatedReq.id
+      tab.protocol = updatedReq.protocol
+      tab.method = method
+      tab.title = title
+    }
   }
 
   function syncTabFromApi(
@@ -259,11 +325,62 @@ export const useTabsStore = defineStore('tabs', () => {
     return { closedTabIds, syncedTabs }
   }
 
+  function reconcileWorkspaceRequests(
+    workspaceId: string,
+    requests: SavedRequestSpec[],
+  ): ReconcileWorkspaceRequestsResult {
+    const reqById = new Map<string, SavedRequestSpec>()
+    for (const req of requests) {
+      reqById.set(req.id, req)
+    }
+
+    const closedTabIds: string[] = []
+    const syncedTabs: Array<{ tabId: string; request: SavedRequestSpec }> = []
+    const kept: WorkbenchTab[] = []
+
+    for (const tab of tabs.value) {
+      if (tab.kind !== 'saved_request' || tab.workspaceId !== workspaceId) {
+        kept.push(tab)
+        continue
+      }
+      const matched = tab.requestId ? reqById.get(tab.requestId) : undefined
+      if (!matched) {
+        closedTabIds.push(tab.id)
+        continue
+      }
+      tab.requestId = matched.id
+      tab.protocol = matched.protocol
+      tab.method = (matched.method || defaultMethodForProtocol(matched.protocol)).toUpperCase()
+      tab.title = matched.name.trim() || matched.url.trim() || matched.id
+      tab.dirty = false
+      kept.push(tab)
+      syncedTabs.push({ tabId: tab.id, request: matched })
+    }
+
+    if (closedTabIds.length > 0) {
+      const prevActiveId = activeTabId.value
+      const prevActiveIdx = prevActiveId
+        ? tabs.value.findIndex((t) => t.id === prevActiveId)
+        : -1
+      tabs.value = kept
+      if (prevActiveId && !tabs.value.some((t) => t.id === prevActiveId)) {
+        const next =
+          tabs.value[Math.min(Math.max(prevActiveIdx, 0), Math.max(tabs.value.length - 1, 0))] ??
+          null
+        activeTabId.value = next ? next.id : null
+      }
+      emitTabsClosed(closedTabIds)
+    }
+
+    return { closedTabIds, syncedTabs }
+  }
+
   return {
     tabs,
     activeTabId,
     activeTab,
     onTabsClosed,
+    openRequestTab,
     openApiTab,
     openQuickRequestTab,
     setActiveTab,
@@ -271,9 +388,11 @@ export const useTabsStore = defineStore('tabs', () => {
     closeOtherTabs,
     closeAllTabs,
     togglePinTab,
+    syncTabFromRequest,
     syncTabFromApi,
     markTabDirty,
     closeWorkspaceTabs,
     reconcileWorkspaceApis,
+    reconcileWorkspaceRequests,
   }
 })

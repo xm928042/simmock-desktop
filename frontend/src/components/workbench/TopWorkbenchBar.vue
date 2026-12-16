@@ -186,7 +186,7 @@ async function handleSelectWorkspace(workspaceId: string): Promise<void> {
     return
   }
   if (
-    workspace.isDirty &&
+    workspace.hasUnsavedChanges &&
     typeof window !== 'undefined' &&
     !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
   ) {
@@ -207,7 +207,7 @@ async function handleCloseWorkspace(workspaceId: string): Promise<void> {
   actionError.value = ''
   if (
     workspaceId === workspace.activeWorkspaceId &&
-    workspace.isDirty &&
+    workspace.hasUnsavedChanges &&
     typeof window !== 'undefined' &&
     !window.confirm(t('workbench.confirmDiscardUnsavedClose'))
   ) {
@@ -229,7 +229,7 @@ async function handleOpenFolder(): Promise<void> {
     return
   }
   if (
-    workspace.isDirty &&
+    workspace.hasUnsavedChanges &&
     typeof window !== 'undefined' &&
     !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
   ) {
@@ -315,9 +315,9 @@ function handleOpenEnvManager(): void {
 </script>
 
 <template>
-  <header class="top-workbench-bar">
+  <header class="top-workbench-bar" data-tauri-drag-region>
     <!-- Left: Workspace selector + New / Open -->
-    <div class="bar-section bar-section--left">
+    <div class="bar-section bar-section--left" data-tauri-drag-region>
       <div ref="wsDropdownRef" class="dropdown-anchor">
         <button
           type="button"
@@ -465,7 +465,7 @@ function handleOpenEnvManager(): void {
     </div>
 
     <!-- Center: Global Command / API Search Trigger -->
-    <div class="bar-section bar-section--center">
+    <div class="bar-section bar-section--center" data-tauri-drag-region>
       <button
         type="button"
         class="command-trigger"
@@ -479,7 +479,7 @@ function handleOpenEnvManager(): void {
     </div>
 
     <!-- Right: Dual-Track Env Switcher + Import/Export + Split Toggle -->
-    <div class="bar-section bar-section--right">
+    <div class="bar-section bar-section--right" data-tauri-drag-region>
       <div ref="envDropdownRef" class="dropdown-anchor">
         <button
           type="button"
@@ -611,8 +611,8 @@ function handleOpenEnvManager(): void {
         "
         @click="workbench.toggleSplitDirection()"
       >
-        <Columns2 v-if="workbench.splitDirection === 'horizontal'" :size="15" />
-        <Rows2 v-else :size="15" />
+        <Rows2 v-if="workbench.splitDirection === 'horizontal'" :size="15" />
+        <Columns2 v-else :size="15" />
       </button>
     </div>
 
@@ -634,7 +634,7 @@ function handleOpenEnvManager(): void {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 12px 0 var(--sm-topbar-left-inset, 12px);
   background: var(--sm-wb-panel);
   border-bottom: 1px solid var(--sm-wb-border);
   user-select: none;

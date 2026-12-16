@@ -37,11 +37,14 @@ English | [简体中文](README.md)
 ### Quick-Start Scripts
 
 ```bash
-# Launch native Tauri desktop app (Vite HMR @ 127.0.0.1:5173 + Rust host)
+# Launch native Tauri desktop app (Vite HMR @ 127.0.0.1:5273 + Rust host)
 ./scripts/dev-desktop.sh
 
 # Launch browser-only UI preview mode (in-memory demo adapter)
 ./scripts/dev-web.sh
+
+# Override the port with DESKTOP_PORT. The default 5273 is distinct from
+# simmock-server's frontend port 5173, so both dev environments can run at once.
 ```
 
 ### Frontend Typecheck, Tests & Production Build

@@ -35,7 +35,8 @@ export default defineConfig({
   },
   server: {
     host: '127.0.0.1',
-    port: 5173,
+    // 5273 与 simmock-server 的 5173 错开，便于两个开发环境同时运行。
+    port: 5273,
     strictPort: true,
   },
 })

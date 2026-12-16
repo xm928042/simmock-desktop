@@ -46,6 +46,7 @@ import {
   type ProtoInspectResult,
   type RequestLogQuery,
   type RequestLogRecord,
+  type SavedRequestSpec,
   type ScenarioExecuteRequest,
   type ScenarioExecutionBundle,
   type SchemaDiffEntry,
@@ -72,15 +73,16 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (56 canonical + 4 secret aliases = 60 in Rust)
+// Canonical IPC Command Registry (57 canonical + 4 secret aliases = 61 in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
-  // Workspace Management (13)
+  // Workspace Management (14)
   workspaceList: 'workspace_list',
   workspaceOpen: 'workspace_open',
   workspaceCreate: 'workspace_create',
   workspaceSave: 'workspace_save',
+  workspaceSaveRequests: 'workspace_save_requests',
   workspaceClose: 'workspace_close',
   workspaceGetSnapshot: 'workspace_get_snapshot',
   workspaceSetActiveEnv: 'workspace_set_active_env',
@@ -703,6 +705,124 @@ function validateProjectSecretsInMemory(project: SimMockProjectEnvelope): void {
   }
 }
 
+const DEMO_REQUEST_SENSITIVE_KEY_NAMES = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie',
+  'x-api-key',
+  'x-simmock-token',
+  'x-auth-token',
+  'x-access-token',
+])
+
+const DEMO_REQUEST_SENSITIVE_SUBSTRINGS = [
+  'secret',
+  'token',
+  'password',
+  'passwd',
+  'credential',
+  'api-key',
+  'api_key',
+  'apikey',
+]
+
+function stripDemoTemplatePlaceholders(input: string): string {
+  return input.replace(/\$\{[^}]*\}/g, '').replace(/\{\{[\s\S]*?\}\}/g, '')
+}
+
+function stripDemoAuthSchemePrefixes(input: string): string {
+  return input.trim().replace(/^(?:(?:bearer|basic|token|apikey|digest)(?:\s+|$))+/i, '').trim()
+}
+
+function hasDemoSmpToken(text: string): boolean {
+  return /(?:^|[^A-Za-z0-9])smp_[A-Za-z0-9._-]{4,}/.test(text)
+}
+
+function validateSavedRequestsInMemory(
+  requests: SavedRequestSpec[],
+  requestDirectories: string[],
+): void {
+  for (const dir of requestDirectories) {
+    if (dir.includes('..') || dir.includes('\\') || dir.includes('\0')) {
+      throw hostError(
+        'desktop.invalid_workspace_path',
+        `非法的请求目录路径 \`${dir}\``,
+        `Invalid request directory path \`${dir}\``,
+      )
+    }
+  }
+  const seenIds = new Set<string>()
+  for (const req of requests) {
+    const trimmedId = req.id.trim()
+    if (!trimmedId || seenIds.has(trimmedId)) {
+      throw hostError(
+        'desktop.invalid_input',
+        `请求 id 非法或重复：\`${req.id}\``,
+        `Invalid or duplicate request id \`${req.id}\``,
+      )
+    }
+    seenIds.add(trimmedId)
+    if (
+      req.directory_path.includes('..') ||
+      req.directory_path.includes('\\') ||
+      req.directory_path.includes('\0')
+    ) {
+      throw hostError(
+        'desktop.invalid_workspace_path',
+        `非法的请求目录路径 \`${req.directory_path}\``,
+        `Invalid request directory path \`${req.directory_path}\``,
+      )
+    }
+    if (hasDemoSmpToken(JSON.stringify(req))) {
+      throw hostError(
+        'desktop.request_secret_plaintext_forbidden',
+        `请求 \`${req.name || req.id}\` 中检测到明文 \`smp_\` 项目令牌，禁止落盘`,
+        `Plaintext \`smp_\` project token detected in \`${req.name || req.id}\``,
+      )
+    }
+    for (const item of [...req.headers, ...req.grpc_metadata, ...req.params]) {
+      const lowerKey = item.key.trim().toLowerCase()
+      const sensitive =
+        DEMO_REQUEST_SENSITIVE_KEY_NAMES.has(lowerKey) ||
+        DEMO_REQUEST_SENSITIVE_SUBSTRINGS.some((sub) => lowerKey.includes(sub))
+      if (!sensitive) continue
+      const literal = stripDemoAuthSchemePrefixes(stripDemoTemplatePlaceholders(item.value))
+      if (literal.length > 0) {
+        throw hostError(
+          'desktop.request_secret_plaintext_forbidden',
+          `请求 \`${req.name || req.id}\` 的敏感字段 \`${item.key}\` 包含明文凭据，请改用 \${vars.*} 占位符`,
+          `Sensitive field \`${item.key}\` in \`${req.name || req.id}\` contains a plaintext secret; use \${vars.*} placeholders`,
+        )
+      }
+    }
+    for (const payload of [
+      req.url,
+      req.body_text,
+      req.graphql_variables,
+      req.grpc_message_json,
+      req.ws_send_text,
+    ]) {
+      const upper = payload.toUpperCase()
+      if (upper.includes('-----BEGIN') && upper.includes('PRIVATE KEY-----')) {
+        throw hostError(
+          'desktop.request_secret_plaintext_forbidden',
+          `请求 \`${req.name || req.id}\` 包含 PEM 私钥明文，禁止落盘`,
+          `Plaintext PEM private key detected in \`${req.name || req.id}\``,
+        )
+      }
+      const stripped = stripDemoTemplatePlaceholders(payload)
+      if (/(?:^|[^A-Za-z0-9])bearer\s+\S+/i.test(stripped)) {
+        throw hostError(
+          'desktop.request_secret_plaintext_forbidden',
+          `请求 \`${req.name || req.id}\` 包含明文 Bearer 令牌，禁止落盘`,
+          `Plaintext Bearer token detected in \`${req.name || req.id}\``,
+        )
+      }
+    }
+  }
+}
+
 function demoStableHash(input: unknown): string {
   const canonical = JSON.stringify(input) ?? ''
   let hA = 0x811c9dc5
@@ -1053,6 +1173,8 @@ export function createBrowserDemoTransport(): HostTransport {
       proto_sources: { 'protos/greeter.proto': buildDemoProtoSource() },
       layout: 'split_directory',
       mock_status: null,
+      requests: [],
+      request_directories: [],
     },
     isOpen: true,
     logs: [],
@@ -1094,6 +1216,17 @@ export function createBrowserDemoTransport(): HostTransport {
     const wsId = entry.snapshot.record.id
     const updatedAt = entry.snapshot.record.updated_at
     const items: SearchIndexEntry[] = []
+    for (const req of entry.snapshot.requests) {
+      items.push({
+        workspace_id: wsId,
+        entity_kind: 'request',
+        entity_key: req.id,
+        title: req.name || req.url || req.id,
+        subtitle: `${req.method} ${req.url || req.id}`.trim(),
+        protocol: req.protocol,
+        updated_at: updatedAt,
+      })
+    }
     for (const api of entry.snapshot.project.apis) {
       items.push({
         workspace_id: wsId,
@@ -1284,6 +1417,8 @@ export function createBrowserDemoTransport(): HostTransport {
           proto_sources: {},
           layout: 'split_directory',
           mock_status: null,
+          requests: [],
+          request_directories: [],
         }
         workspaces.set(id, {
           snapshot,
@@ -1315,6 +1450,19 @@ export function createBrowserDemoTransport(): HostTransport {
           running.name = project.project.name
           entry.snapshot.mock_status = cloneDeep(running)
         }
+        return cloneDeep(entry.snapshot)
+      }
+
+      case HOST_IPC_COMMANDS.workspaceSaveRequests: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const requests = cloneDeep((args.requests as SavedRequestSpec[]) ?? [])
+        const requestDirectories = Array.from(
+          new Set(((args.requestDirectories as string[]) ?? []).map((d) => d.trim()).filter(Boolean)),
+        ).sort()
+        const entry = requireWorkspace(workspaceId)
+        validateSavedRequestsInMemory(requests, requestDirectories)
+        entry.snapshot.requests = requests
+        entry.snapshot.request_directories = requestDirectories
         return cloneDeep(entry.snapshot)
       }
 
@@ -2438,6 +2586,18 @@ export class HostClient {
     return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceSave, {
       workspaceId,
       project,
+    })
+  }
+
+  workspaceSaveRequests(
+    workspaceId: string,
+    requests: SavedRequestSpec[],
+    requestDirectories: string[],
+  ): Promise<WorkspaceSnapshot> {
+    return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceSaveRequests, {
+      workspaceId,
+      requests,
+      requestDirectories,
     })
   }
 

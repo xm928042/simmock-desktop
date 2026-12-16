@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { computed, watchEffect } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 import {
@@ -15,6 +16,7 @@ import {
   MAX_LIVE_TRAFFIC,
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
+  SPLIT_DEFAULT_RATIO,
   SPLIT_MAX_RATIO,
   SPLIT_MIN_RATIO,
   TRAFFIC_DRAWER_MAX_HEIGHT,
@@ -326,6 +328,9 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
     wb.setClient(client)
     await wb.hydratePreferences()
     assert.deepEqual(themeCalls, ['dark'])
+    assert.equal(wb.splitDirection, 'vertical')
+    assert.equal(wb.splitDirectionCustomized, false)
+    assert.equal(wb.splitRatio, SPLIT_DEFAULT_RATIO)
 
     // Layout clamping
     wb.setSidebarWidth(50)
@@ -399,14 +404,117 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
         'sidebarCollapsed',
         'sidebarWidth',
         'splitDirection',
+        'splitDirectionCustomized',
         'splitRatio',
         'theme',
         'trafficDrawerHeight',
       ],
     )
+    assert.equal(storedObj.splitDirection, 'vertical')
+    assert.equal(storedObj.splitDirectionCustomized, false)
   } finally {
     ;(globalThis as Record<string, unknown>).localStorage = origLocal
   }
+})
+
+test('workbench store upgrades legacy horizontal preference unless explicitly customized, and preserves explicit split toggle', async () => {
+  const storageMap = new Map<string, string>()
+  const origLocal = (globalThis as Record<string, unknown>).localStorage
+  ;(globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => storageMap.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, v)
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k)
+    },
+  }
+
+  try {
+    // Legacy saved prefs without splitDirectionCustomized should adopt new 'vertical' default
+    storageMap.set(
+      WORKBENCH_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        sidebarCollapsed: false,
+        sidebarWidth: 276,
+        splitDirection: 'horizontal',
+        splitRatio: 0.5,
+        trafficDrawerHeight: 240,
+        theme: 'dark',
+        locale: 'zh-CN',
+      }),
+    )
+
+    setActivePinia(createPinia())
+    const wb1 = useWorkbenchStore()
+    await wb1.hydratePreferences()
+    assert.equal(wb1.splitDirection, 'vertical')
+    assert.equal(wb1.splitDirectionCustomized, false)
+
+    // Explicit toggle marks splitDirectionCustomized = true and persists 'horizontal'
+    wb1.toggleSplitDirection()
+    assert.equal(wb1.splitDirection, 'horizontal')
+    assert.equal(wb1.splitDirectionCustomized, true)
+
+    setActivePinia(createPinia())
+    const wb2 = useWorkbenchStore()
+    await wb2.hydratePreferences()
+    assert.equal(wb2.splitDirection, 'horizontal')
+    assert.equal(wb2.splitDirectionCustomized, true)
+
+    // Explicit setSplitDirection('vertical') keeps customized true
+    wb2.setSplitDirection('vertical')
+    assert.equal(wb2.splitDirection, 'vertical')
+    assert.equal(wb2.splitDirectionCustomized, true)
+  } finally {
+    ;(globalThis as Record<string, unknown>).localStorage = origLocal
+  }
+})
+
+test('debug store manages per-tab responseExpanded defaults, auto-expand triggers, manual toggles, and cloneTabState preservation', async () => {
+  setActivePinia(createPinia())
+  const debug = useDebugStore()
+  debug.setClient(new HostClient(createBrowserDemoTransport()))
+
+  // Default collapsed for new & hydrated tabs
+  const sHttp = debug.ensureTabState('exp-http', { protocol: 'http', method: 'GET' })
+  sHttp.url = 'http://127.0.0.1:9000/api/users'
+  assert.equal(sHttp.responseExpanded, false)
+
+  const apiSpec = createDefaultApiSpec('graphql', '/graphql')
+  const sHydrated = debug.hydrateFromApi('exp-gql', apiSpec, 'http://127.0.0.1:9000')
+  assert.equal(sHydrated.responseExpanded, false)
+
+  const sSibling = debug.ensureTabState('exp-sibling', { protocol: 'http', method: 'GET' })
+  assert.equal(sSibling.responseExpanded, false)
+
+  // executeActiveProtocol auto-expands only the target tab (even immediately while running)
+  const execPromise = debug.executeActiveProtocol('exp-http', 'demo-workspace', 'local-mock')
+  assert.equal(debug.getTabState('exp-http')?.responseExpanded, true)
+  assert.equal(debug.getTabState('exp-sibling')?.responseExpanded, false)
+  await execPromise
+  assert.equal(debug.getTabState('exp-http')?.responseExpanded, true)
+
+  // Manual toggle & setter only affect target tab
+  debug.toggleResponseExpanded('exp-http')
+  assert.equal(debug.getTabState('exp-http')?.responseExpanded, false)
+  debug.setResponseExpanded('exp-http', true)
+  assert.equal(debug.getTabState('exp-http')?.responseExpanded, true)
+  assert.equal(debug.getTabState('exp-sibling')?.responseExpanded, false)
+
+  // introspectGraphQl auto-expands target tab
+  await debug.introspectGraphQl('exp-gql', 'demo-workspace', 'local-mock')
+  assert.equal(debug.getTabState('exp-gql')?.responseExpanded, true)
+  assert.equal(debug.getTabState('exp-sibling')?.responseExpanded, false)
+
+  // runSchemaDiff auto-expands target tab even when collapsed first
+  debug.setResponseExpanded('exp-http', false)
+  await debug.runSchemaDiff('exp-http', { id: 'number' }, true)
+  assert.equal(debug.getTabState('exp-http')?.responseExpanded, true)
+
+  // cloneTabState preserves responseExpanded
+  const cloned = debug.cloneTabState('exp-http', 'exp-http-cloned')
+  assert.equal(cloned?.responseExpanded, true)
 })
 
 test('debug store isolates per-tab state, dispatches all 5 protocols, and bounds SSE/WS streams to 500 items', async () => {
@@ -1365,4 +1473,119 @@ test('regression [Final P2-3]: workbench.hasOpenModal aggregates createWorkspace
   assert.equal(wb.hasOpenModal, true)
   wb.setSettingsModalOpen(false)
   assert.equal(wb.hasOpenModal, false)
+})
+
+test('regression: workspace store draft mutations trigger downstream Vue computed and watchEffect reactively', async () => {
+  setActivePinia(createPinia())
+  const client = new HostClient(createBrowserDemoTransport())
+  const workspace = useWorkspaceStore()
+  workspace.setClient(client)
+
+  const list = await workspace.refreshWorkspaces()
+  await workspace.selectWorkspace(list[0].record.id)
+
+  const filteredApis = computed(() => workspace.activeApis.map((api) => computeApiKey(api)))
+  const boundNewApi = computed(
+    () => workspace.activeApis.find((api) => api.path === '/api/reactive-check') ?? null,
+  )
+  const envSlugs = computed(() => workspace.activeEnvironments.map((env) => env.slug))
+  const dsKeys = computed(() => workspace.activeBank.datasources.map((ds) => ds.key))
+  const scenarioIds = computed(() => workspace.activeScenarios.map((sc) => sc.id))
+  const loadPlanIds = computed(() => workspace.activeLoadPlans.map((lp) => lp.id))
+
+  let apiWatchRuns = 0
+  let lastApiCount = 0
+  const stopApiWatch = watchEffect(() => {
+    apiWatchRuns += 1
+    lastApiCount = filteredApis.value.length
+  })
+
+  try {
+    const initialCount = filteredApis.value.length
+    assert.equal(apiWatchRuns, 1)
+    assert.equal(lastApiCount, initialCount)
+    assert.equal(boundNewApi.value, null)
+
+    const newApi = createDefaultApiSpec('http')
+    newApi.path = '/api/reactive-check'
+    newApi.name = 'Reactive Check'
+    const inserted = workspace.upsertApi(newApi)
+    assert.ok(inserted !== null)
+    await Promise.resolve()
+
+    assert.equal(filteredApis.value.length, initialCount + 1)
+    assert.equal(lastApiCount, initialCount + 1)
+    assert.ok(apiWatchRuns >= 2)
+    assert.equal(boundNewApi.value?.name, 'Reactive Check')
+
+    assert.equal(workspace.deleteApi(computeApiKey(inserted)), true)
+    await Promise.resolve()
+    assert.equal(filteredApis.value.length, initialCount)
+    assert.equal(lastApiCount, initialCount)
+    assert.equal(boundNewApi.value, null)
+
+    const prevEnvLen = envSlugs.value.length
+    const envAdded = workspace.upsertEnvironment({
+      slug: 'reactive-env',
+      name: 'Reactive Env',
+      scope: 'local',
+      is_default: false,
+      variables: [],
+    })
+    assert.ok(envAdded !== null)
+    assert.equal(envSlugs.value.length, prevEnvLen + 1)
+    assert.ok(envSlugs.value.includes('reactive-env'))
+
+    const prevDsLen = dsKeys.value.length
+    const dsAdded = workspace.upsertDatasource({
+      key: 'reactive_pg',
+      name: 'Reactive PG',
+      scope: 'local',
+      managed_by_server: false,
+      db_type: 'postgres',
+      host: '127.0.0.1',
+      port: 5432,
+      database_name: 'simmock',
+      username: 'postgres',
+      is_enabled: true,
+    })
+    assert.ok(dsAdded !== null)
+    assert.equal(dsKeys.value.length, prevDsLen + 1)
+    assert.ok(dsKeys.value.includes('reactive_pg'))
+
+    const prevScenarioLen = scenarioIds.value.length
+    const scAdded = workspace.upsertScenario({
+      id: 'reactive_scenario',
+      name: 'Reactive Scenario',
+      description: '',
+      variables: {},
+      setup_steps: [],
+      main_steps: [],
+      teardown_steps: [],
+    })
+    assert.ok(scAdded !== null)
+    assert.equal(scenarioIds.value.length, prevScenarioLen + 1)
+    assert.ok(scenarioIds.value.includes('reactive_scenario'))
+
+    const prevPlanLen = loadPlanIds.value.length
+    const lpAdded = workspace.upsertLoadPlan({
+      id: 'reactive_load_plan',
+      name: 'Reactive Load Plan',
+      scenario_id: 'reactive_scenario',
+      env_slug: 'local-mock',
+      profile: {
+        mode: 'fixed_vu',
+        vus: 10,
+        duration_secs: 5,
+        stages: [],
+      },
+      datasets: [],
+      sla_rules: [],
+    })
+    assert.ok(lpAdded !== null)
+    assert.equal(loadPlanIds.value.length, prevPlanLen + 1)
+    assert.ok(loadPlanIds.value.includes('reactive_load_plan'))
+  } finally {
+    stopApiWatch()
+  }
 })

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createI18n } from 'vue-i18n'
 
 import { PROJECT_FORMAT, type ImportReport, type ProtocolKind, type ScenarioStepKind } from '../src/types/contracts.ts'
 import {
@@ -403,4 +404,32 @@ test('inferCompactSchema derives simmock-matcher compact schema from concrete JS
   assert.deepEqual(inferCompactSchema({ a: { b: { c: 1 } } }, { maxDepth: 2 }), {
     a: { b: 'any' },
   })
+})
+
+test('all zh-CN and en-US i18n messages compile without vue-i18n SyntaxError and render literal placeholders', () => {
+  const bundles: Array<['zh-CN' | 'en-US', Record<string, unknown>]> = [
+    ['zh-CN', zhCN as unknown as Record<string, unknown>],
+    ['en-US', enUS as unknown as Record<string, unknown>],
+  ]
+
+  for (const [locale, messages] of bundles) {
+    const instance = createI18n({
+      legacy: false,
+      locale,
+      messages: { [locale]: messages },
+    })
+    const keys = collectLeafKeys(messages)
+    for (const key of keys) {
+      const rendered = instance.global.t(key)
+      assert.equal(typeof rendered, 'string', `${locale}.${key} should render to string`)
+      assert.ok(rendered.length > 0, `${locale}.${key} should render non-empty`)
+    }
+
+    assert.ok(instance.global.t('api.secretVarHint').includes('${vars.KEY}'))
+    assert.ok(instance.global.t('api.valuePlaceholder').includes('${vars.*}'))
+    assert.ok(instance.global.t('matchOps.valuePlaceholder').includes('${vars.global.*}'))
+    assert.ok(instance.global.t('bank.opSqlHint').includes('{{ vars.key }}'))
+    assert.equal(instance.global.t('scenarios.stepOverrideBodyPlaceholder'), '{"orderId": "{{ vars.order_id }}"}')
+    assert.ok(instance.global.t('load.csvContentPlaceholder').includes('alice@example.com'))
+  }
 })

@@ -11,6 +11,7 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Send,
   Star,
   Trash2,
 } from 'lucide-vue-next'
@@ -46,14 +47,23 @@ import { formatHostError } from '../../utils/hostError.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
 
-const props = defineProps<{
-  api: ApiSpec
-  workspaceId: string | null
-  theme: 'dark' | 'light'
-}>()
+const props = withDefaults(
+  defineProps<{
+    api: ApiSpec
+    workspaceId: string | null
+    theme: 'dark' | 'light'
+    showGlobalProxy?: boolean
+    preferredStubName?: string | null
+  }>(),
+  {
+    showGlobalProxy: true,
+    preferredStubName: null,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'update:api', next: ApiSpec): void
+  (event: 'debug-stub', stub: ExampleStub): void
 }>()
 
 const { t } = useI18n()
@@ -138,6 +148,18 @@ watch(
       selectedStubIndex.value = len - 1
     }
   },
+)
+
+watch(
+  () => [props.preferredStubName, props.api.examples.length] as const,
+  ([preferred]) => {
+    if (!preferred) return
+    const idx = props.api.examples.findIndex((ex) => ex.name === preferred)
+    if (idx >= 0) {
+      selectedStubIndex.value = idx
+    }
+  },
+  { immediate: true },
 )
 
 watch(selectedStubIndex, () => {
@@ -850,6 +872,15 @@ onBeforeUnmount(() => {
 
           <div class="stub-item-actions" @click.stop>
             <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+              :title="t('mockService.debugInApiCaller')"
+              :aria-label="t('mockService.debugInApiCaller')"
+              @click="emit('debug-stub', stub)"
+            >
+              <Send :size="12" />
+            </button>
+            <button
               v-if="!stub.is_default"
               type="button"
               class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
@@ -1518,7 +1549,7 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- Upstream Proxy Collapsible Section -->
-        <section class="sm-section-card">
+        <section v-if="showGlobalProxy" class="sm-section-card">
           <button
             type="button"
             class="sub-toggle"

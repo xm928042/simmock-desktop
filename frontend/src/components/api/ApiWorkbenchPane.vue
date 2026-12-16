@@ -4,59 +4,64 @@ import { useI18n } from 'vue-i18n'
 import {
   Check,
   Columns2,
-  Copy,
+  Info,
   Layers,
   Loader2,
   Play,
   Rows2,
   Save,
+  Server,
   Terminal,
   Zap,
 } from 'lucide-vue-next'
 import AssertionsEditor from './AssertionsEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
-import MockRulesEditor from './MockRulesEditor.vue'
 import ProtocolBodyEditor from './ProtocolBodyEditor.vue'
 import ResponseInspectorPane from './ResponseInspectorPane.vue'
-import StepPipelineEditor from './StepPipelineEditor.vue'
+import SaveResponseToMockModal from '../modals/SaveResponseToMockModal.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore, type TabDebugState } from '../../stores/debug.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
-  ApiSpec,
   AssertionSpec,
-  ExampleStub,
   GrpcCallType,
-  MatchType,
   ProtocolKind,
-  ScenarioStepSpec,
+  SavedRequestSpec,
 } from '../../types/host.ts'
 import {
   applyQueryParamsToUrl,
   cloneValue,
-  computeApiKey,
-  createDefaultApiSpec,
   defaultMethodForProtocol,
   protocolDisplayBadge,
   type KvRow,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import {
+  buildLocalMockUrl,
+  buildSavedRequestFromDebugState,
+} from '../../utils/requestDraft.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 
-type RequestSubTab = 'params' | 'headers' | 'body' | 'steps' | 'assertions' | 'mock_rules'
+type RequestSubTab = 'params' | 'headers' | 'body' | 'assertions'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
 
 const activeSubTab = ref<RequestSubTab>('params')
 const splitContainerRef = ref<HTMLElement | null>(null)
 const isDraggingSplit = ref(false)
-const actionToast = ref<{ tone: 'success' | 'danger'; text: string } | null>(null)
+const actionToast = ref<{
+  tone: 'success' | 'danger'
+  text: string
+  mockTarget?: { apiKey: string; stubName: string }
+} | null>(null)
 const curlCopied = ref(false)
 
 // Local assertions store for ephemeral quick_request tabs
@@ -71,51 +76,65 @@ const PROTOCOLS: Array<{ value: ProtocolKind; labelKey: string }> = [
 ]
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
-const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let curlCopiedTimer: ReturnType<typeof setTimeout> | null = null
 let offTabsClosed: (() => void) | null = null
 
-function showToast(tone: 'success' | 'danger', text: string): void {
-  actionToast.value = { tone, text }
+function showToast(
+  tone: 'success' | 'danger',
+  text: string,
+  mockTarget?: { apiKey: string; stubName: string },
+): void {
+  actionToast.value = { tone, text, mockTarget }
   if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => {
-    actionToast.value = null
-  }, 3000)
+  toastTimer = setTimeout(
+    () => {
+      actionToast.value = null
+    },
+    mockTarget ? 6000 : 3000,
+  )
+}
+
+function handleOpenSaveToMock(): void {
+  workbench.setSaveToMockModalOpen(true)
+}
+
+function handleSavedToMock(payload: {
+  apiKey: string
+  stubName: string
+  mockRunning: boolean
+}): void {
+  const msg = payload.mockRunning
+    ? t('saveToMock.savedHotReloadSuccess', { stub: payload.stubName })
+    : t('saveToMock.savedStoppedSuccess', { stub: payload.stubName })
+  showToast('success', msg, { apiKey: payload.apiKey, stubName: payload.stubName })
+}
+
+function handleJumpToMockRoute(target: { apiKey: string; stubName: string }): void {
+  actionToast.value = null
+  workbench.selectMockRoute(target.apiKey, target.stubName)
+  workbench.setActiveModule('mock_service')
 }
 
 const activeTab = computed(() => tabs.activeTab)
 
-const boundApi = computed<ApiSpec | null>(() => {
+const boundRequest = computed<SavedRequestSpec | null>(() => {
   const tab = activeTab.value
-  if (!tab || tab.kind !== 'api' || !tab.apiKey) return null
+  if (!tab || tab.kind !== 'saved_request' || !tab.requestId) return null
   if (tab.workspaceId !== workspace.activeWorkspaceId) return null
-  return workspace.activeApis.find((api) => computeApiKey(api) === tab.apiKey) ?? null
+  return requests.activeRequests.find((req) => req.id === tab.requestId) ?? null
 })
 
-function resolveActiveBaseUrl(): string {
-  const envSlug = workspace.activeEnvSlug
-  const activeEnv = workspace.activeEnvironments.find((e) => e.slug === envSlug)
-  const baseVar = activeEnv?.variables.find(
-    (v) => v.key.toUpperCase() === 'BASE_URL' && !v.is_secret && v.default_value,
-  )
-  if (baseVar?.default_value) {
-    return baseVar.default_value.trim()
-  }
-  const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
-  return `http://127.0.0.1:${port}`
-}
-
 watch(
-  () => [activeTab.value?.id, activeTab.value?.apiKey, workspace.activeWorkspaceId],
+  () => [activeTab.value?.id, activeTab.value?.requestId, workspace.activeWorkspaceId],
   () => {
     const tab = activeTab.value
     if (!tab) return
     const existing = debug.getTabState(tab.id)
     if (!existing) {
-      if (tab.kind === 'api' && boundApi.value) {
-        debug.hydrateFromApi(tab.id, boundApi.value, resolveActiveBaseUrl())
+      if (tab.kind === 'saved_request' && boundRequest.value) {
+        debug.hydrateFromSavedRequest(tab.id, boundRequest.value)
       } else {
         debug.ensureTabState(tab.id, {
           protocol: tab.protocol,
@@ -136,16 +155,8 @@ const debugState = computed<TabDebugState | null>(() => {
   })
 })
 
-const availableApiKeys = computed<string[]>(() =>
-  workspace.activeApis.map((api) => computeApiKey(api)),
-)
-
-const availableBankOps = computed<string[]>(() =>
-  (workspace.draftProject?.bank.operations ?? []).map((op) => op.key),
-)
-
 const activeAssertions = computed<AssertionSpec[]>(() => {
-  if (boundApi.value) return boundApi.value.assertions
+  if (boundRequest.value) return boundRequest.value.assertions
   const tab = activeTab.value
   if (!tab) return []
   return quickAssertionsByTab[tab.id] ?? []
@@ -153,41 +164,49 @@ const activeAssertions = computed<AssertionSpec[]>(() => {
 
 const paramsCount = computed<number>(() => debugState.value?.params.length ?? 0)
 const headersCount = computed<number>(() => debugState.value?.headers.length ?? 0)
-const stepsCount = computed<number>(() =>
-  boundApi.value ? boundApi.value.pre_steps.length + boundApi.value.post_steps.length : 0,
-)
 const assertionsCount = computed<number>(() => activeAssertions.value.length)
-const mockRulesCount = computed<number>(() => boundApi.value?.examples.length ?? 0)
 
 const sendShortcut = computed(() => formatShortcut('Enter'))
 const saveShortcut = computed(() => formatShortcut('S'))
 
-function updateBoundApi(mutator: (draft: ApiSpec) => void): void {
-  const tab = activeTab.value
-  const current = boundApi.value
-  if (!tab || tab.kind !== 'api' || !current || !workspace.activeWorkspaceId) return
+const directoryOptions = computed<string[]>(() => {
+  const dirs = new Set(requests.activeDirectories)
+  if (boundRequest.value?.directory_path) {
+    dirs.add(boundRequest.value.directory_path)
+  }
+  return Array.from(dirs).sort((a, b) => a.localeCompare(b))
+})
 
-  const oldKey = computeApiKey(current)
-  const next = cloneValue(current)
-  mutator(next)
-  const saved = workspace.upsertApi(next, oldKey)
+function syncDebugToBoundRequest(overrideAssertions?: AssertionSpec[]): void {
+  const tab = activeTab.value
+  const state = debugState.value
+  const current = boundRequest.value
+  if (!tab || !state || tab.kind !== 'saved_request' || !current || !workspace.activeWorkspaceId) {
+    return
+  }
+
+  const next = buildSavedRequestFromDebugState(
+    current,
+    state,
+    overrideAssertions ?? current.assertions,
+  )
+  const saved = requests.upsertRequest(next)
   if (saved) {
-    const newKey = computeApiKey(saved)
-    tabs.syncTabFromApi(oldKey, saved, newKey, workspace.activeWorkspaceId)
+    tabs.syncTabFromRequest(saved.id, saved, workspace.activeWorkspaceId)
     tabs.markTabDirty(tab.id, true)
   }
 }
 
-function handleReplaceApi(nextApi: ApiSpec): void {
+function updateBoundRequestMeta(mutator: (draft: SavedRequestSpec) => void): void {
   const tab = activeTab.value
-  const current = boundApi.value
-  if (!tab || tab.kind !== 'api' || !current || !workspace.activeWorkspaceId) return
+  const current = boundRequest.value
+  if (!tab || tab.kind !== 'saved_request' || !current || !workspace.activeWorkspaceId) return
 
-  const oldKey = computeApiKey(current)
-  const saved = workspace.upsertApi(nextApi, oldKey)
+  const next = cloneValue(current)
+  mutator(next)
+  const saved = requests.upsertRequest(next)
   if (saved) {
-    const newKey = computeApiKey(saved)
-    tabs.syncTabFromApi(oldKey, saved, newKey, workspace.activeWorkspaceId)
+    tabs.syncTabFromRequest(saved.id, saved, workspace.activeWorkspaceId)
     tabs.markTabDirty(tab.id, true)
   }
 }
@@ -206,20 +225,13 @@ function handleProtocolChange(nextProto: ProtocolKind): void {
     state.activeResponseTab = 'body'
   }
 
-  if (tab.kind === 'api' && boundApi.value) {
-    updateBoundApi((draft) => {
-      draft.protocol = nextProto
-      draft.method = nextMethod
-      if (nextProto === 'grpc' && !draft.grpc) {
-        draft.grpc = {
-          proto_asset_key: '',
-          service: state.grpcService || 'demo.Service',
-          method_name: state.grpcMethod || 'UnaryCall',
-          call_type: state.grpcCallType,
-          use_reflection: false,
-        }
-      }
-    })
+  if (nextProto === 'grpc') {
+    if (!state.grpcService) state.grpcService = 'demo.Service'
+    if (!state.grpcMethod) state.grpcMethod = 'UnaryCall'
+  }
+
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
   } else {
     tab.protocol = nextProto
     tab.method = nextMethod
@@ -236,29 +248,11 @@ function handleMethodChange(nextMethod: string): void {
   const upper = nextMethod.toUpperCase()
   state.method = upper
 
-  if (tab.kind === 'api' && boundApi.value) {
-    updateBoundApi((draft) => {
-      draft.method = upper
-    })
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
   } else {
     tab.method = upper
     tabs.markTabDirty(tab.id, true)
-  }
-}
-
-function extractPathFromUrl(url: string): string | null {
-  const trimmed = url.trim()
-  if (!trimmed) return null
-  const qIdx = trimmed.indexOf('?')
-  const withoutQuery = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed
-  if (withoutQuery.startsWith('/')) {
-    return withoutQuery
-  }
-  try {
-    const parsed = new URL(withoutQuery)
-    return parsed.pathname || '/'
-  } catch {
-    return null
   }
 }
 
@@ -271,15 +265,23 @@ function handleUrlInput(nextUrl: string): void {
     state.url = nextUrl
   } else {
     debug.syncParamsFromUrl(tab.id, nextUrl)
-    if (tab.kind === 'api' && boundApi.value) {
-      const extractedPath = extractPathFromUrl(nextUrl)
-      if (extractedPath && extractedPath !== boundApi.value.path) {
-        updateBoundApi((draft) => {
-          draft.path = extractedPath
-        })
-      }
-    }
   }
+
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
+  } else {
+    tabs.markTabDirty(tab.id, true)
+  }
+}
+
+function handleFillLocalMockUrl(): void {
+  const tab = activeTab.value
+  const state = debugState.value
+  if (!tab || !state) return
+  const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
+  const nextUrl = buildLocalMockUrl(state.url, state.protocol, port)
+  handleUrlInput(nextUrl)
+  showToast('success', t('api.localMockUrlFilled', { url: nextUrl }))
 }
 
 function handleParamsUpdate(rows: KvRow[]): void {
@@ -288,7 +290,11 @@ function handleParamsUpdate(rows: KvRow[]): void {
   if (!tab || !state) return
   state.params = rows
   debug.syncUrlFromParams(tab.id)
-  tabs.markTabDirty(tab.id, true)
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
+  } else {
+    tabs.markTabDirty(tab.id, true)
+  }
 }
 
 function handleHeadersUpdate(rows: KvRow[]): void {
@@ -296,91 +302,40 @@ function handleHeadersUpdate(rows: KvRow[]): void {
   const state = debugState.value
   if (!tab || !state) return
   state.headers = rows
-  tabs.markTabDirty(tab.id, true)
-}
-
-function handleApiPathInput(nextPath: string): void {
-  const tab = activeTab.value
-  const state = debugState.value
-  if (!tab || !state || !boundApi.value) return
-  updateBoundApi((draft) => {
-    draft.path = nextPath
-  })
-  if (state.protocol !== 'grpc') {
-    const base = resolveActiveBaseUrl().replace(/\/+$/, '')
-    const effectiveBase =
-      state.protocol === 'websocket'
-        ? base.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://')
-        : base
-    const normalizedPath = nextPath.startsWith('/') ? nextPath : `/${nextPath}`
-    state.url = applyQueryParamsToUrl(`${effectiveBase}${normalizedPath}`, state.params)
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
+  } else {
+    tabs.markTabDirty(tab.id, true)
   }
 }
 
-function handleGrpcConfigChange(payload: {
+function handleBodyDirty(): void {
+  const tab = activeTab.value
+  if (!tab) return
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
+  } else {
+    tabs.markTabDirty(tab.id, true)
+  }
+}
+
+function handleGrpcConfigChange(_payload: {
   service: string
   method: string
   callType: GrpcCallType
 }): void {
-  if (!boundApi.value) return
-  updateBoundApi((draft) => {
-    draft.grpc = {
-      proto_asset_key: draft.grpc?.proto_asset_key ?? '',
-      service: payload.service,
-      method_name: payload.method,
-      call_type: payload.callType,
-      use_reflection: draft.grpc?.use_reflection ?? false,
-    }
-    if (payload.service && payload.method) {
-      draft.path = `/${payload.service}/${payload.method}`
-    }
-  })
-}
-
-function handleUpdatePreSteps(steps: ScenarioStepSpec[]): void {
-  updateBoundApi((draft) => {
-    draft.pre_steps = steps
-  })
-}
-
-function handleUpdatePostSteps(steps: ScenarioStepSpec[]): void {
-  updateBoundApi((draft) => {
-    draft.post_steps = steps
-  })
+  handleBodyDirty()
 }
 
 function handleUpdateAssertions(next: AssertionSpec[]): void {
   const tab = activeTab.value
   if (!tab) return
-  if (tab.kind === 'api' && boundApi.value) {
-    updateBoundApi((draft) => {
-      draft.assertions = next
-    })
+  if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest(next)
   } else {
     quickAssertionsByTab[tab.id] = next
     tabs.markTabDirty(tab.id, true)
   }
-}
-
-function handleAppendTemplatizedStub(stub: ExampleStub): void {
-  if (!boundApi.value) return
-  updateBoundApi((draft) => {
-    const existingNames = new Set(draft.examples.map((e) => e.name))
-    let candidate = stub.name
-    let seq = 2
-    while (existingNames.has(candidate)) {
-      candidate = `${stub.name} ${seq}`
-      seq += 1
-    }
-    stub.name = candidate
-    stub.sort_order = draft.examples.length + 1
-    if (draft.examples.some((e) => e.is_default)) {
-      stub.is_default = false
-    }
-    draft.examples.push(stub)
-  })
-  showToast('success', t('api.templatizeApplied'))
-  activeSubTab.value = 'mock_rules'
 }
 
 async function handleSend(): Promise<void> {
@@ -395,6 +350,37 @@ async function handleSend(): Promise<void> {
   )
 }
 
+function convertQuickToSavedRequest(): boolean {
+  const tab = activeTab.value
+  const state = debugState.value
+  if (!tab || !state || !workspace.activeWorkspaceId) {
+    showToast('danger', t('api.noWorkspaceToSave'))
+    return false
+  }
+
+  const base = requests.createDefaultSavedRequest(state.protocol, '')
+  const savedSpec = buildSavedRequestFromDebugState(
+    base,
+    state,
+    cloneValue(quickAssertionsByTab[tab.id] ?? []),
+  )
+  if (!savedSpec.name.trim() || savedSpec.name.startsWith('New ')) {
+    savedSpec.name = savedSpec.url.trim() || savedSpec.name
+  }
+
+  const inserted = requests.upsertRequest(savedSpec)
+  if (!inserted) return false
+
+  const oldQuickId = tab.id
+  const newTab = tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+  debug.cloneTabState(oldQuickId, newTab.id)
+  tabs.markTabDirty(newTab.id, true)
+  tabs.closeTab(oldQuickId)
+  debug.disposeTabState(oldQuickId)
+  delete quickAssertionsByTab[oldQuickId]
+  return true
+}
+
 async function handleSave(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
@@ -406,66 +392,22 @@ async function handleSave(): Promise<void> {
   }
 
   if (tab.kind === 'quick_request') {
-    handleConvertQuickToApi()
+    const converted = convertQuickToSavedRequest()
+    if (!converted) return
+  } else if (tab.kind === 'saved_request' && boundRequest.value) {
+    syncDebugToBoundRequest()
   }
 
-  const saved = await workspace.saveWorkspace()
+  const saved = await requests.saveRequests()
   if (saved) {
     for (const item of tabs.tabs) {
-      if (item.workspaceId === workspace.activeWorkspaceId) {
+      if (item.kind === 'saved_request' && item.workspaceId === workspace.activeWorkspaceId) {
         tabs.markTabDirty(item.id, false)
       }
     }
-    showToast('success', t('api.savedWorkspace'))
-  } else if (workspace.lastError) {
-    showToast('danger', formatHostError(workspace.lastError, workbench.locale))
-  }
-}
-
-function handleConvertQuickToApi(): void {
-  const tab = activeTab.value
-  const state = debugState.value
-  if (!tab || !state || !workspace.activeWorkspaceId) {
-    showToast('danger', t('api.noWorkspaceToSave'))
-    return
-  }
-
-  const spec = createDefaultApiSpec(state.protocol, '')
-  spec.method = state.method || defaultMethodForProtocol(state.protocol)
-  const extractedPath = extractPathFromUrl(state.url)
-  if (state.protocol === 'grpc' && state.grpcService && state.grpcMethod) {
-    spec.path = `/${state.grpcService}/${state.grpcMethod}`
-    spec.grpc = {
-      proto_asset_key: '',
-      service: state.grpcService,
-      method_name: state.grpcMethod,
-      call_type: state.grpcCallType,
-      use_reflection: false,
-    }
-  } else if (extractedPath) {
-    spec.path = extractedPath
-  }
-  spec.name = spec.path
-  spec.assertions = cloneValue(quickAssertionsByTab[tab.id] ?? [])
-
-  const existingKeys = new Set(workspace.activeApis.map((a) => computeApiKey(a)))
-  const basePath = spec.path
-  let idx = 2
-  while (existingKeys.has(computeApiKey(spec))) {
-    spec.path = `${basePath}-${idx}`
-    spec.name = spec.path
-    idx += 1
-  }
-
-  const inserted = workspace.upsertApi(spec)
-  if (inserted) {
-    const oldQuickId = tab.id
-    const newTab = tabs.openApiTab(workspace.activeWorkspaceId, inserted)
-    debug.cloneTabState(oldQuickId, newTab.id)
-    tabs.markTabDirty(newTab.id, true)
-    tabs.closeTab(oldQuickId)
-    debug.disposeTabState(oldQuickId)
-    delete quickAssertionsByTab[oldQuickId]
+    showToast('success', t('api.savedRequests'))
+  } else if (requests.lastError) {
+    showToast('danger', formatHostError(requests.lastError, workbench.locale))
   }
 }
 
@@ -500,12 +442,7 @@ async function handleCopyCurl(): Promise<void> {
   if (!tab || !state) return
 
   let curlText = ''
-  if (
-    tab.kind === 'api' &&
-    tab.workspaceId &&
-    tab.apiKey &&
-    !workspace.isDirty
-  ) {
+  if (tab.kind === 'api' && tab.workspaceId && tab.apiKey && !workspace.isDirty) {
     try {
       curlText = await hostClient.workspaceExportBundle(tab.workspaceId, 'curl', tab.apiKey)
     } catch {
@@ -558,9 +495,9 @@ function onSplitMouseUp(): void {
   document.removeEventListener('mouseup', onSplitMouseUp)
 }
 
-// Global Workbench Shortcuts (Cmd/Ctrl+Enter, Cmd/Ctrl+S)
+// Global Workbench Shortcuts (Cmd/Ctrl+Enter, Cmd/Ctrl+S) when API Caller is active
 function handleKeyDown(event: KeyboardEvent): void {
-  if (!activeTab.value) return
+  if (workbench.activeModule !== 'api_caller' || !activeTab.value) return
   if (workbench.hasOpenModal || Boolean(workspace.portConflict)) {
     return
   }
@@ -588,6 +525,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
   if (curlCopiedTimer) clearTimeout(curlCopiedTimer)
+  workbench.setSaveToMockModalOpen(false)
   offTabsClosed?.()
   offTabsClosed = null
   window.removeEventListener('keydown', handleKeyDown)
@@ -595,13 +533,18 @@ onBeforeUnmount(() => {
   document.removeEventListener('mouseup', onSplitMouseUp)
 })
 
-const requestPaneStyle = computed<Record<string, string>>(() => ({
-  flexBasis: `${Math.round(workbench.splitRatio * 1000) / 10}%`,
-}))
+const isResponseExpanded = computed<boolean>(() => Boolean(debugState.value?.responseExpanded))
+
+const requestPaneStyle = computed<Record<string, string>>(() => {
+  if (!isResponseExpanded.value) return {} as Record<string, string>
+  return {
+    flexBasis: `${Math.round(workbench.splitRatio * 1000) / 10}%`,
+  }
+})
 </script>
 
 <template>
-  <div class="api-workbench">
+  <div class="api-workbench" data-testid="api-caller-workbench">
     <!-- Empty State when no tab is open -->
     <div v-if="!activeTab || !debugState" class="sm-empty-state workbench-empty">
       <Layers :size="30" class="empty-icon" />
@@ -653,6 +596,18 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
         />
 
         <button
+          v-if="workspace.activeWorkspaceId"
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--sm mock-fill-btn"
+          :title="t('api.fillLocalMockTooltip')"
+          data-testid="fill-local-mock-btn"
+          @click="handleFillLocalMockUrl"
+        >
+          <Server :size="12" />
+          <span>{{ t('api.fillLocalMock') }}</span>
+        </button>
+
+        <button
           type="button"
           class="sm-btn sm-btn--primary send-btn"
           :disabled="debugState.running"
@@ -667,7 +622,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
         <button
           type="button"
           class="sm-btn"
-          :disabled="workspace.saving"
+          :disabled="requests.saving"
           :title="`${t('api.save')} (${saveShortcut})`"
           @click="handleSave"
         >
@@ -675,8 +630,8 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
           <span>
             {{
               activeTab.kind === 'quick_request'
-                ? t('api.saveAsApi')
-                : workspace.saving
+                ? t('api.saveAsRequest')
+                : requests.saving
                   ? t('api.saving')
                   : t('api.save')
             }}
@@ -709,57 +664,66 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
         </button>
       </div>
 
-      <!-- Compact Bound API Metadata Strip -->
-      <div v-if="boundApi" class="api-meta-strip">
+      <!-- Compact Saved Request Metadata Strip (Pure Postman Metadata: Name + Folder) -->
+      <div v-if="boundRequest" class="api-meta-strip">
         <input
           type="text"
           class="sm-input meta-name-input"
-          :value="boundApi.name"
-          :placeholder="t('api.apiNamePlaceholder')"
+          :value="boundRequest.name"
+          :placeholder="t('api.requestNamePlaceholder')"
           @input="
-            updateBoundApi((d) => {
+            updateBoundRequestMeta((d) => {
               d.name = ($event.target as HTMLInputElement).value
             })
           "
         />
 
         <div class="meta-pair">
-          <span class="meta-label">{{ t('api.pathSyncLabel') }}</span>
-          <input
-            type="text"
-            class="sm-input sm-mono meta-path-input"
-            :value="boundApi.path"
-            @input="handleApiPathInput(($event.target as HTMLInputElement).value)"
-          />
-        </div>
-
-        <div class="meta-pair">
-          <span class="meta-label">{{ t('mock.apiMatchTypeLabel') }}</span>
+          <span class="meta-label">{{ t('api.requestFolderLabel') }}</span>
           <select
             class="sm-select meta-select"
-            :value="boundApi.match_type"
+            :value="boundRequest.directory_path"
             @change="
-              updateBoundApi((d) => {
-                d.match_type = ($event.target as HTMLSelectElement).value as MatchType
+              updateBoundRequestMeta((d) => {
+                d.directory_path = ($event.target as HTMLSelectElement).value
               })
             "
           >
-            <option v-for="mt in MATCH_TYPES" :key="mt" :value="mt">{{ mt }}</option>
+            <option value="">{{ t('workbench.ungroupedRequests') }}</option>
+            <option v-for="dir in directoryOptions" :key="dir" :value="dir">
+              {{ dir }}
+            </option>
           </select>
         </div>
 
         <div v-if="actionToast" class="meta-toast" :class="`meta-toast--${actionToast.tone}`">
-          {{ actionToast.text }}
+          <span>{{ actionToast.text }}</span>
+          <button
+            v-if="actionToast.mockTarget"
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm toast-jump-btn"
+            @click="handleJumpToMockRoute(actionToast.mockTarget)"
+          >
+            {{ t('saveToMock.goToMockBtn') }}
+          </button>
         </div>
       </div>
 
       <div v-else-if="actionToast" class="quick-toast-bar">
         <span class="meta-toast" :class="`meta-toast--${actionToast.tone}`">
-          {{ actionToast.text }}
+          <span>{{ actionToast.text }}</span>
+          <button
+            v-if="actionToast.mockTarget"
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm toast-jump-btn"
+            @click="handleJumpToMockRoute(actionToast.mockTarget)"
+          >
+            {{ t('saveToMock.goToMockBtn') }}
+          </button>
         </span>
       </div>
 
-      <!-- Main Resizable Split Area: Left/Top Request+Mock Editor | Right/Bottom Response Inspector -->
+      <!-- Main Resizable Split Area: Left/Top Request Editor | Right/Bottom Response Inspector -->
       <div
         ref="splitContainerRef"
         class="workbench-split"
@@ -769,8 +733,12 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
             : 'workbench-split--vertical'
         "
       >
-        <!-- Request & Dynamic Mock Rules Pane -->
-        <section class="request-pane" :style="requestPaneStyle">
+        <!-- Pure Request Editor Pane (Params / Headers / Body / Assertions) -->
+        <section
+          class="request-pane"
+          :class="{ 'request-pane--full': !isResponseExpanded }"
+          :style="requestPaneStyle"
+        >
           <div class="sm-subtabs">
             <button
               type="button"
@@ -804,31 +772,11 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
             <button
               type="button"
               class="sm-subtab"
-              :class="{ 'is-active': activeSubTab === 'steps' }"
-              @click="activeSubTab = 'steps'"
-            >
-              <span>{{ t('api.tabSteps') }}</span>
-              <span v-if="stepsCount > 0" class="sm-subtab-count">{{ stepsCount }}</span>
-            </button>
-
-            <button
-              type="button"
-              class="sm-subtab"
               :class="{ 'is-active': activeSubTab === 'assertions' }"
               @click="activeSubTab = 'assertions'"
             >
               <span>{{ t('api.tabAssertions') }}</span>
               <span v-if="assertionsCount > 0" class="sm-subtab-count">{{ assertionsCount }}</span>
-            </button>
-
-            <button
-              type="button"
-              class="sm-subtab"
-              :class="{ 'is-active': activeSubTab === 'mock_rules' }"
-              @click="activeSubTab = 'mock_rules'"
-            >
-              <span>{{ t('api.tabMockRules') }}</span>
-              <span v-if="mockRulesCount > 0" class="sm-subtab-count">{{ mockRulesCount }}</span>
             </button>
           </div>
 
@@ -856,74 +804,30 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
               :workspace-id="workspace.activeWorkspaceId"
               :env-slug="workspace.activeEnvSlug"
               :theme="workbench.theme"
-              @dirty="tabs.markTabDirty(activeTab.id, true)"
+              @dirty="handleBodyDirty"
               @grpc-config-change="handleGrpcConfigChange"
             />
 
-            <div v-else-if="activeSubTab === 'steps'" class="steps-container">
-              <div v-if="!boundApi" class="sm-empty-state">
-                <p class="empty-desc">{{ t('api.quickRequestMockHint') }}</p>
-                <button
-                  v-if="workspace.activeWorkspaceId"
-                  type="button"
-                  class="sm-btn sm-btn--primary sm-btn--sm"
-                  @click="handleConvertQuickToApi"
-                >
-                  <Copy :size="12" />
-                  <span>{{ t('api.saveAsApi') }}</span>
-                </button>
+            <div v-else-if="activeSubTab === 'assertions'" class="assertions-wrap">
+              <div
+                v-if="debugState.protocol !== 'http'"
+                class="sm-alert sm-alert--info assertions-proto-hint"
+                role="status"
+              >
+                <Info :size="14" class="hint-icon" />
+                <span>{{ t('api.assertionsHttpOnlyHint') }}</span>
               </div>
-              <template v-else>
-                <StepPipelineEditor
-                  :model-value="boundApi.pre_steps"
-                  :title="t('api.preStepsTitle')"
-                  :available-api-keys="availableApiKeys"
-                  :available-bank-ops="availableBankOps"
-                  :show-no-js-banner="true"
-                  @update:model-value="handleUpdatePreSteps"
-                />
-                <StepPipelineEditor
-                  :model-value="boundApi.post_steps"
-                  :title="t('api.postStepsTitle')"
-                  :available-api-keys="availableApiKeys"
-                  :available-bank-ops="availableBankOps"
-                  @update:model-value="handleUpdatePostSteps"
-                />
-              </template>
-            </div>
-
-            <AssertionsEditor
-              v-else-if="activeSubTab === 'assertions'"
-              :model-value="activeAssertions"
-              @update:model-value="handleUpdateAssertions"
-            />
-
-            <template v-else-if="activeSubTab === 'mock_rules'">
-              <div v-if="!boundApi" class="sm-empty-state">
-                <p class="empty-desc">{{ t('api.quickRequestMockHint') }}</p>
-                <button
-                  v-if="workspace.activeWorkspaceId"
-                  type="button"
-                  class="sm-btn sm-btn--primary sm-btn--sm"
-                  @click="handleConvertQuickToApi"
-                >
-                  <Save :size="12" />
-                  <span>{{ t('api.saveAsApi') }}</span>
-                </button>
-              </div>
-              <MockRulesEditor
-                v-else
-                :api="boundApi"
-                :workspace-id="workspace.activeWorkspaceId"
-                :theme="workbench.theme"
-                @update:api="handleReplaceApi"
+              <AssertionsEditor
+                :model-value="activeAssertions"
+                @update:model-value="handleUpdateAssertions"
               />
-            </template>
+            </div>
           </div>
         </section>
 
         <!-- Draggable Split Divider -->
         <div
+          v-if="isResponseExpanded"
           class="sm-split-handle"
           :class="[
             workbench.splitDirection === 'horizontal'
@@ -935,16 +839,31 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
         />
 
         <!-- Response & Live Stream Inspector Pane -->
-        <section class="inspector-pane">
+        <section
+          class="inspector-pane"
+          :class="{ 'inspector-pane--collapsed': !isResponseExpanded }"
+        >
           <ResponseInspectorPane
             :tab-id="activeTab.id"
             :state="debugState"
-            :api="boundApi"
+            :api="null"
             :theme="workbench.theme"
-            @append-stub="handleAppendTemplatizedStub"
+            :collapsed="!isResponseExpanded"
+            :split-direction="workbench.splitDirection"
+            @toggle-collapse="debug.toggleResponseExpanded(activeTab.id)"
+            @save-to-mock="handleOpenSaveToMock"
           />
         </section>
       </div>
+
+      <SaveResponseToMockModal
+        :open="workbench.saveToMockModalOpen"
+        :tab-id="activeTab.id"
+        :state="debugState"
+        :request-name="boundRequest?.name || activeTab.title"
+        @close="workbench.setSaveToMockModalOpen(false)"
+        @saved="handleSavedToMock"
+      />
     </template>
   </div>
 </template>
@@ -1014,6 +933,10 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
   height: 30px;
 }
 
+.mock-fill-btn {
+  flex-shrink: 0;
+}
+
 .send-btn {
   height: 30px;
   padding: 0 14px;
@@ -1041,7 +964,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
 }
 
 .meta-name-input {
-  width: 180px;
+  width: 220px;
   height: 25px;
   padding: 0 8px;
   font-size: 12px;
@@ -1060,13 +983,6 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
   white-space: nowrap;
 }
 
-.meta-path-input {
-  width: 210px;
-  height: 25px;
-  padding: 0 8px;
-  font-size: 11.5px;
-}
-
 .meta-select {
   height: 25px;
   padding: 0 6px;
@@ -1080,9 +996,19 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
 }
 
 .meta-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
   font-size: 11.5px;
   font-weight: 500;
+}
+
+.toast-jump-btn {
+  height: 22px;
+  padding: 0 7px;
+  color: var(--sm-wb-accent);
+  text-decoration: underline;
 }
 
 .meta-toast--success {
@@ -1124,6 +1050,10 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
   border-bottom: 1px solid var(--sm-wb-border);
 }
 
+.request-pane--full {
+  flex: 1 1 auto;
+}
+
 .inspector-pane {
   display: flex;
   flex-direction: column;
@@ -1131,6 +1061,12 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
   min-width: 240px;
   min-height: 160px;
   overflow: hidden;
+}
+
+.inspector-pane--collapsed {
+  flex: 0 0 auto;
+  min-width: 0;
+  min-height: 0;
 }
 
 .request-tab-body {
@@ -1142,9 +1078,20 @@ const requestPaneStyle = computed<Record<string, string>>(() => ({
   flex-direction: column;
 }
 
-.steps-container {
+.assertions-wrap {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 10px;
+}
+
+.assertions-proto-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.hint-icon {
+  flex-shrink: 0;
 }
 </style>

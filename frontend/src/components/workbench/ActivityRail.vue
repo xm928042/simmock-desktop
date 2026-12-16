@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Database,
   Gauge,
   GitBranch,
-  Layers,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  Send,
+  Server,
   Settings,
   Sun,
 } from 'lucide-vue-next'
@@ -23,11 +24,17 @@ interface RailModuleItem {
   icon: Component
 }
 
+type TooltipKey = ActivityModule | 'sidebar' | 'theme' | 'locale' | 'settings'
+
+const TOOLTIP_INITIAL_DELAY_MS = 80
+const TOOLTIP_SWITCH_GRACE_MS = 180
+
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 
 const modules: RailModuleItem[] = [
-  { id: 'collections', labelKey: 'workbench.moduleCollections', icon: Layers },
+  { id: 'api_caller', labelKey: 'workbench.moduleApiCaller', icon: Send },
+  { id: 'mock_service', labelKey: 'workbench.moduleMockService', icon: Server },
   { id: 'scenarios', labelKey: 'workbench.moduleScenarios', icon: GitBranch },
   { id: 'load', labelKey: 'workbench.moduleLoad', icon: Gauge },
   { id: 'bank', labelKey: 'workbench.moduleBank', icon: Database },
@@ -44,6 +51,82 @@ const sidebarTooltip = computed(() =>
   workbench.sidebarCollapsed ? t('workbench.expandSidebar') : t('workbench.collapseSidebar'),
 )
 
+const visibleTooltipKey = ref<TooltipKey | null>(null)
+const tooltipPos = ref({ top: 0, left: 0 })
+
+let showTimer: ReturnType<typeof setTimeout> | null = null
+let graceTimer: ReturnType<typeof setTimeout> | null = null
+
+const visibleTooltipText = computed(() => {
+  const key = visibleTooltipKey.value
+  if (!key) return ''
+  if (key === 'sidebar') return sidebarTooltip.value
+  if (key === 'theme') return themeTooltip.value
+  if (key === 'locale') return t('workbench.commandToggleLocale')
+  if (key === 'settings') return t('nav.settings')
+  const mod = modules.find((item) => item.id === key)
+  return mod ? t(mod.labelKey) : ''
+})
+
+function clearShowTimer(): void {
+  if (showTimer !== null) {
+    clearTimeout(showTimer)
+    showTimer = null
+  }
+}
+
+function clearGraceTimer(): void {
+  if (graceTimer !== null) {
+    clearTimeout(graceTimer)
+    graceTimer = null
+  }
+}
+
+function clearAllTooltips(): void {
+  clearShowTimer()
+  clearGraceTimer()
+  visibleTooltipKey.value = null
+}
+
+function showTooltip(key: TooltipKey, event: Event): void {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  tooltipPos.value = {
+    top: Math.round(rect.top + rect.height / 2),
+    left: Math.round(rect.right + 10),
+  }
+
+  clearShowTimer()
+  const instant = visibleTooltipKey.value !== null || graceTimer !== null
+  clearGraceTimer()
+
+  if (instant) {
+    visibleTooltipKey.value = key
+    return
+  }
+
+  showTimer = setTimeout(() => {
+    showTimer = null
+    visibleTooltipKey.value = key
+  }, TOOLTIP_INITIAL_DELAY_MS)
+}
+
+function hideTooltip(key: TooltipKey): void {
+  clearShowTimer()
+  if (visibleTooltipKey.value === key) {
+    visibleTooltipKey.value = null
+    clearGraceTimer()
+    graceTimer = setTimeout(() => {
+      graceTimer = null
+    }, TOOLTIP_SWITCH_GRACE_MS)
+  }
+}
+
+function handleRailLeave(): void {
+  clearAllTooltips()
+}
+
 function selectModule(mod: ActivityModule): void {
   workbench.setActiveModule(mod)
 }
@@ -57,10 +140,19 @@ function handleToggleLocale(): void {
   workbench.setLocale(next)
   setI18nLocale(next)
 }
+
+function handleOpenSettings(): void {
+  clearAllTooltips()
+  workbench.setSettingsModalOpen(true)
+}
+
+onBeforeUnmount(() => {
+  clearAllTooltips()
+})
 </script>
 
 <template>
-  <nav class="activity-rail" :aria-label="t('app.title')">
+  <nav class="activity-rail" :aria-label="t('app.title')" @mouseleave="handleRailLeave">
     <div class="rail-group">
       <button
         v-for="item in modules"
@@ -68,9 +160,12 @@ function handleToggleLocale(): void {
         type="button"
         class="rail-btn"
         :class="{ 'is-active': workbench.activeModule === item.id }"
-        :title="t(item.labelKey)"
         :aria-label="t(item.labelKey)"
         :aria-pressed="workbench.activeModule === item.id"
+        @mouseenter="showTooltip(item.id, $event)"
+        @mouseleave="hideTooltip(item.id)"
+        @focus="showTooltip(item.id, $event)"
+        @blur="hideTooltip(item.id)"
         @click="selectModule(item.id)"
       >
         <span class="rail-indicator" aria-hidden="true" />
@@ -82,8 +177,11 @@ function handleToggleLocale(): void {
       <button
         type="button"
         class="rail-btn"
-        :title="sidebarTooltip"
         :aria-label="sidebarTooltip"
+        @mouseenter="showTooltip('sidebar', $event)"
+        @mouseleave="hideTooltip('sidebar')"
+        @focus="showTooltip('sidebar', $event)"
+        @blur="hideTooltip('sidebar')"
         @click="workbench.toggleSidebar()"
       >
         <PanelLeftOpen v-if="workbench.sidebarCollapsed" :size="17" :stroke-width="1.8" />
@@ -93,8 +191,11 @@ function handleToggleLocale(): void {
       <button
         type="button"
         class="rail-btn"
-        :title="themeTooltip"
         :aria-label="themeTooltip"
+        @mouseenter="showTooltip('theme', $event)"
+        @mouseleave="hideTooltip('theme')"
+        @focus="showTooltip('theme', $event)"
+        @blur="hideTooltip('theme')"
         @click="handleToggleTheme"
       >
         <Sun v-if="workbench.theme === 'dark'" :size="17" :stroke-width="1.8" />
@@ -104,8 +205,11 @@ function handleToggleLocale(): void {
       <button
         type="button"
         class="rail-btn rail-btn--locale sm-mono"
-        :title="t('workbench.commandToggleLocale')"
         :aria-label="t('workbench.commandToggleLocale')"
+        @mouseenter="showTooltip('locale', $event)"
+        @mouseleave="hideTooltip('locale')"
+        @focus="showTooltip('locale', $event)"
+        @blur="hideTooltip('locale')"
         @click="handleToggleLocale"
       >
         {{ localeBadge }}
@@ -115,14 +219,30 @@ function handleToggleLocale(): void {
         type="button"
         class="rail-btn"
         :class="{ 'is-active': workbench.settingsModalOpen }"
-        :title="t('nav.settings')"
         :aria-label="t('nav.settings')"
-        @click="workbench.setSettingsModalOpen(true)"
+        @mouseenter="showTooltip('settings', $event)"
+        @mouseleave="hideTooltip('settings')"
+        @focus="showTooltip('settings', $event)"
+        @blur="hideTooltip('settings')"
+        @click="handleOpenSettings"
       >
         <span class="rail-indicator" aria-hidden="true" />
         <Settings :size="17" :stroke-width="1.8" />
       </button>
     </div>
+
+    <Teleport to="body">
+      <Transition name="rail-tooltip">
+        <div
+          v-if="visibleTooltipText"
+          class="rail-tooltip"
+          role="tooltip"
+          :style="{ top: `${tooltipPos.top}px`, left: `${tooltipPos.left}px` }"
+        >
+          {{ visibleTooltipText }}
+        </div>
+      </Transition>
+    </Teleport>
   </nav>
 </template>
 
@@ -199,5 +319,49 @@ function handleToggleLocale(): void {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.02em;
+}
+
+.rail-tooltip {
+  position: fixed;
+  transform: translateY(-50%);
+  z-index: var(--sm-wb-z-popover);
+  pointer-events: none;
+  padding: 5px 9px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border-strong);
+  background: var(--sm-wb-elevated);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-popover);
+  font-family: var(--sm-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.rail-tooltip::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  background: var(--sm-wb-elevated);
+  border-left: 1px solid var(--sm-wb-border-strong);
+  border-bottom: 1px solid var(--sm-wb-border-strong);
+  transform: translateY(-50%) rotate(45deg);
+}
+
+.rail-tooltip-enter-active,
+.rail-tooltip-leave-active {
+  transition:
+    opacity 90ms ease-out,
+    transform 90ms ease-out;
+}
+
+.rail-tooltip-enter-from,
+.rail-tooltip-leave-to {
+  opacity: 0;
+  transform: translate(-4px, -50%);
 }
 </style>

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -32,11 +33,13 @@ import { formatHostError } from '../../utils/hostError.ts'
 
 type ModalTab = 'import' | 'export'
 type ImportFormatSelection = 'auto' | ImportFormat
+type ImportTargetMode = 'mock_only' | 'both' | 'requests_only'
 
 const MAX_IMPORT_FILE_MB = 10
 const MAX_IMPORT_FILE_BYTES = MAX_IMPORT_FILE_MB * 1024 * 1024
 
 const { t } = useI18n()
+const requests = useRequestsStore()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 
@@ -46,6 +49,7 @@ const statusMessage = ref('')
 
 // Import Tab State
 const importFormat = ref<ImportFormatSelection>('auto')
+const importTargetMode = ref<ImportTargetMode>('mock_only')
 const importPayload = ref('')
 const loadedFileName = ref('')
 const parsing = ref(false)
@@ -91,6 +95,7 @@ const apiOptions = computed<Array<{ key: string; label: string }>>(() =>
 )
 
 function closeModal(): void {
+  importTargetMode.value = 'mock_only'
   workbench.setImportExportModalOpen(false)
 }
 
@@ -105,6 +110,7 @@ watch(
     if (open) {
       resetNotices()
       copiedExport.value = false
+      importTargetMode.value = 'mock_only'
       importReport.value = null
       exportOutput.value = ''
       exportApiKey.value = ''
@@ -185,14 +191,25 @@ async function handleParseImport(): Promise<void> {
 }
 
 function handleMergeImported(): void {
-  if (!importReport.value) return
+  const report = importReport.value
+  if (!report) return
   resetNotices()
-  const outcome = workspace.mergeImportedProject(importReport.value)
-  statusMessage.value = t('importExport.mergeSuccess', {
-    added: outcome.addedApis,
-    updated: outcome.updatedApis,
-    envs: outcome.addedEnvironments,
-  })
+  if (importTargetMode.value === 'requests_only') {
+    const added = requests.copyFromMockApis(report.project.apis, workspace.activeBaseUrl)
+    statusMessage.value = t('importExport.mergeRequestsOnlySuccess', {
+      count: added.length,
+    })
+  } else {
+    const outcome = workspace.mergeImportedProject(report)
+    if (importTargetMode.value === 'both') {
+      requests.copyFromMockApis(report.project.apis, workspace.activeBaseUrl)
+    }
+    statusMessage.value = t('importExport.mergeSuccess', {
+      added: outcome.addedApis,
+      updated: outcome.updatedApis,
+      envs: outcome.addedEnvironments,
+    })
+  }
   importReport.value = null
   importPayload.value = ''
   loadedFileName.value = ''
@@ -411,6 +428,26 @@ onBeforeUnmount(() => {
                 >
                   <span class="stat-val sm-mono">{{ reportSummary.skippedScriptsCount }}</span>
                   <span class="stat-lbl">{{ t('importExport.statSkippedScripts') }}</span>
+                </div>
+              </div>
+
+              <!-- Import Destination Target Selector -->
+              <div class="target-mode-panel" data-testid="import-target-selector">
+                <label class="sm-field">
+                  <span class="sm-field-label">{{ t('importExport.targetLabel') }}</span>
+                  <select v-model="importTargetMode" class="sm-select">
+                    <option value="mock_only">{{ t('importExport.targetMockOnly') }}</option>
+                    <option value="both">{{ t('importExport.targetBoth') }}</option>
+                    <option value="requests_only">{{ t('importExport.targetRequestsOnly') }}</option>
+                  </select>
+                </label>
+
+                <div
+                  v-if="importTargetMode !== 'mock_only'"
+                  class="sm-alert sm-alert--info target-mapping-hint"
+                >
+                  <Info :size="14" class="alert-icon" />
+                  <span>{{ t('importExport.targetRequestsMappingHint') }}</span>
                 </div>
               </div>
 
@@ -655,6 +692,16 @@ onBeforeUnmount(() => {
 .stat-card--warn {
   border-color: var(--sm-wb-warning-border);
   background: var(--sm-wb-warning-soft);
+}
+
+.target-mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.target-mapping-hint {
+  font-size: 11.5px;
 }
 
 .stat-val {

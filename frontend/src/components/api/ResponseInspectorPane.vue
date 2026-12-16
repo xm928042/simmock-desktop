@@ -5,8 +5,14 @@ import {
   Activity,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Copy,
   GitCompare,
+  Loader2,
+  Server,
   Sparkles,
   Trash2,
   X,
@@ -17,7 +23,7 @@ import {
   type DebugResponseTab,
   type TabDebugState,
 } from '../../stores/debug.ts'
-import { useWorkbenchStore } from '../../stores/workbench.ts'
+import { useWorkbenchStore, type SplitDirection } from '../../stores/workbench.ts'
 import type {
   ApiSpec,
   AssertionOutcome,
@@ -27,18 +33,31 @@ import type {
   SchemaDiffKind,
 } from '../../types/host.ts'
 import { createDefaultExampleStub, inferCompactSchema } from '../../utils/apiDraft.ts'
+import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 
-const props = defineProps<{
-  tabId: string
-  state: TabDebugState
-  api: ApiSpec | null
-  theme: 'dark' | 'light'
-}>()
+const props = withDefaults(
+  defineProps<{
+    tabId: string
+    state: TabDebugState
+    api: ApiSpec | null
+    theme: 'dark' | 'light'
+    collapsed?: boolean
+    splitDirection?: SplitDirection
+    showSaveToMock?: boolean
+  }>(),
+  {
+    collapsed: false,
+    splitDirection: 'vertical',
+    showSaveToMock: true,
+  },
+)
 
 const emit = defineEmits<{
   (event: 'append-stub', stub: ExampleStub): void
+  (event: 'toggle-collapse'): void
+  (event: 'save-to-mock'): void
 }>()
 
 const { t } = useI18n()
@@ -194,7 +213,7 @@ const timingSegments = computed<
 })
 
 const timingTooltip = computed<string>(() =>
-  timingSegments.value.map((s) => `${s.label}: ${s.ms}ms`).join(' | '),
+  timingSegments.value.map((s) => `${s.label}: ${formatDurationMs(s.ms)}`).join(' | '),
 )
 
 const rawBodyText = computed<string>(() => {
@@ -469,11 +488,48 @@ function handleConfirmAppendStub(): void {
 </script>
 
 <template>
-  <div class="response-pane">
+  <!-- Collapsed Horizontal Rail -->
+  <button
+    v-if="collapsed && splitDirection === 'horizontal'"
+    type="button"
+    class="response-collapsed-rail"
+    :aria-expanded="false"
+    :title="t('api.responseExpand')"
+    :aria-label="t('api.responseExpand')"
+    @click="emit('toggle-collapse')"
+  >
+    <ChevronLeft :size="14" class="rail-chevron" />
+    <Loader2 v-if="state.running" :size="12" class="spin-icon rail-spinner" />
+    <span v-else-if="state.lastError" class="rail-status-dot rail-status-dot--danger" />
+    <span
+      v-else-if="statusSummary"
+      class="rail-status-dot"
+      :class="`rail-status-dot--${statusSummary.tone}`"
+    />
+    <span class="rail-label">{{ t('debug.response') }}</span>
+  </button>
+
+  <div v-else class="response-pane">
     <!-- Top Response Summary Bar -->
-    <div class="response-header">
+    <div
+      class="response-header"
+      :class="{ 'response-header--collapsed': collapsed }"
+      @click="collapsed && emit('toggle-collapse')"
+    >
       <div class="response-metrics">
         <span class="response-title">{{ t('debug.response') }}</span>
+
+        <template v-if="state.running">
+          <Loader2 :size="12" class="spin-icon metric-spinner" />
+          <span class="metric-item">{{ t('api.sending') }}</span>
+        </template>
+
+        <span
+          v-else-if="collapsed && state.lastError"
+          class="sm-pill-badge sm-pill-badge--danger"
+        >
+          {{ t('api.responseErrorBadge') }}
+        </span>
 
         <span
           v-if="statusSummary"
@@ -484,16 +540,23 @@ function handleConfirmAppendStub(): void {
         </span>
 
         <span v-if="totalDurationMs !== null" class="metric-item sm-mono">
-          {{ totalDurationMs }} ms
+          {{ formatDurationMs(totalDurationMs) }}
         </span>
 
         <span v-if="payloadBytes !== null" class="metric-item sm-mono">
           {{ formatBytes(payloadBytes) }}
         </span>
 
+        <span
+          v-if="collapsed && !state.running && !state.lastError && !statusSummary"
+          class="collapsed-hint"
+        >
+          {{ t('api.responseCollapsedHint') }}
+        </span>
+
         <!-- Inline Timing Waterfall Mini Bar -->
         <div
-          v-if="timingsBreakdown"
+          v-if="!collapsed && timingsBreakdown"
           class="sm-timing-bar"
           :title="timingTooltip"
           @click="setActiveTab('timing')"
@@ -509,7 +572,20 @@ function handleConfirmAppendStub(): void {
 
       <div class="response-actions">
         <button
-          v-if="api"
+          v-if="showSaveToMock && !collapsed"
+          type="button"
+          class="sm-btn sm-btn--primary sm-btn--sm"
+          data-testid="save-to-mock-btn"
+          :disabled="!hasAnyResponse && !state.url.trim()"
+          :title="t('saveToMock.triggerTooltip')"
+          @click="emit('save-to-mock')"
+        >
+          <Server :size="12" />
+          <span>{{ t('saveToMock.triggerBtn') }}</span>
+        </button>
+
+        <button
+          v-if="api && !collapsed"
           type="button"
           class="sm-btn sm-btn--sm"
           :disabled="!canTemplatize || templatizeRunning"
@@ -519,11 +595,25 @@ function handleConfirmAppendStub(): void {
           <Sparkles :size="12" />
           <span>{{ t('api.templatize') }}</span>
         </button>
+
+        <button
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+          :aria-expanded="!collapsed"
+          :title="collapsed ? t('api.responseExpand') : t('api.responseCollapse')"
+          :aria-label="collapsed ? t('api.responseExpand') : t('api.responseCollapse')"
+          @click.stop="emit('toggle-collapse')"
+        >
+          <ChevronUp v-if="collapsed" :size="14" />
+          <ChevronDown v-else-if="splitDirection === 'vertical'" :size="14" />
+          <ChevronRight v-else :size="14" />
+        </button>
       </div>
     </div>
 
-    <!-- Error Banner -->
-    <div v-if="state.lastError" class="response-banner">
+    <template v-if="!collapsed">
+      <!-- Error Banner -->
+      <div v-if="state.lastError" class="response-banner">
       <div class="sm-alert sm-alert--danger" role="alert">
         <XCircle :size="15" class="banner-icon" />
         <span>{{ formatHostError(state.lastError, workbench.locale) }}</span>
@@ -657,9 +747,15 @@ function handleConfirmAppendStub(): void {
         "
         class="sm-empty-state response-empty"
       >
-        <Activity :size="26" class="empty-icon" />
-        <div class="empty-title">{{ t('api.responseEmptyTitle') }}</div>
-        <div class="empty-desc">{{ t('api.responseEmptyDesc') }}</div>
+        <template v-if="state.running">
+          <Loader2 :size="24" class="empty-icon spin-icon" />
+          <div class="empty-title">{{ t('api.sending') }}</div>
+        </template>
+        <template v-else>
+          <Activity :size="26" class="empty-icon" />
+          <div class="empty-title">{{ t('api.responseEmptyTitle') }}</div>
+          <div class="empty-desc">{{ t('api.responseEmptyDesc') }}</div>
+        </template>
       </div>
 
       <!-- Pretty / Raw Body -->
@@ -871,12 +967,12 @@ function handleConfirmAppendStub(): void {
                 :style="{ width: `${Math.max(seg.ms > 0 ? 2 : 0, seg.pct)}%` }"
               />
             </div>
-            <span class="timing-ms sm-mono">{{ seg.ms }} ms</span>
+            <span class="timing-ms sm-mono">{{ formatDurationMs(seg.ms) }}</span>
           </div>
           <div class="timing-row timing-row--total">
             <span class="timing-label">{{ t('api.timingTotal') }}</span>
             <div class="timing-track" />
-            <span class="timing-ms sm-mono">{{ timingsBreakdown.total_ms }} ms</span>
+            <span class="timing-ms sm-mono">{{ formatDurationMs(timingsBreakdown.total_ms) }}</span>
           </div>
         </div>
       </div>
@@ -982,6 +1078,7 @@ function handleConfirmAppendStub(): void {
         <pre v-else class="sm-code-pre sm-scroll response-pre">{{ formattedGraphqlSchema }}</pre>
       </div>
     </div>
+    </template>
   </div>
 </template>
 
@@ -1005,6 +1102,96 @@ function handleConfirmAppendStub(): void {
   border-bottom: 1px solid var(--sm-wb-border);
   background: var(--sm-wb-panel);
   flex-wrap: wrap;
+}
+
+.response-header--collapsed {
+  padding: 5px 12px;
+  min-height: 34px;
+  border-bottom: none;
+  cursor: pointer;
+}
+
+.response-header--collapsed:hover {
+  background: var(--sm-wb-hover);
+}
+
+.response-collapsed-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 34px;
+  height: 100%;
+  padding: 10px 4px;
+  border: none;
+  border-left: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.response-collapsed-rail:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.rail-chevron {
+  flex-shrink: 0;
+}
+
+.rail-spinner,
+.metric-spinner {
+  color: var(--sm-wb-accent);
+}
+
+.rail-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.rail-status-dot--success {
+  background: var(--sm-wb-success);
+}
+
+.rail-status-dot--accent {
+  background: var(--sm-wb-accent);
+}
+
+.rail-status-dot--warning {
+  background: var(--sm-wb-warning);
+}
+
+.rail-status-dot--danger {
+  background: var(--sm-wb-danger);
+}
+
+.rail-status-dot--neutral {
+  background: var(--sm-wb-text-muted);
+}
+
+.rail-label {
+  writing-mode: vertical-rl;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.collapsed-hint {
+  font-size: 11.5px;
+  color: var(--sm-wb-text-muted);
+}
+
+.spin-icon {
+  animation: sm-spin 1s linear infinite;
+}
+
+@keyframes sm-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .response-metrics {

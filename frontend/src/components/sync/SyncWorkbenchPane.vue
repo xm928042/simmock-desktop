@@ -325,7 +325,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="sm-btn sm-btn--primary"
-          @click="workbench.setActiveModule('collections')"
+          @click="workbench.setActiveModule('api_caller')"
         >
           <ArrowLeft :size="14" />
           <span>{{ t('sync.backToCollections') }}</span>

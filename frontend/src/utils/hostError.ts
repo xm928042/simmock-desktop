@@ -10,6 +10,7 @@ const SECRET_LEAK_ERROR_CODES = new Set<string>([
   'protocol.secret_leak_detected',
   'protocol.secret_plaintext_forbidden',
   'desktop.secret_leak_detected',
+  'desktop.request_secret_plaintext_forbidden',
 ])
 
 function isRecord(value: unknown): value is Record<string, unknown> {

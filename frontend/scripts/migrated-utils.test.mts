@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { prettyJsonLossless } from '../src/utils/jsonPretty.ts'
+import { formatDurationMs } from '../src/utils/durationFormat.ts'
 import { formatCodeText, isBareNumber } from '../src/utils/codeFormat.ts'
 import {
   applyQueryRows,
@@ -207,4 +208,29 @@ test('fnText, tplCompletion, and tplCompletionProvider generate desktop template
   assert.equal(result.suggestions.length, 1)
   assert.equal(result.suggestions[0].label, 'base_token')
   disposeTplCompletion()
+})
+
+test('formatDurationMs formats sub-ms, ms, and second durations without IEEE-754 tails', () => {
+  assert.equal(formatDurationMs(Number.NaN), '-')
+  assert.equal(formatDurationMs(Number.POSITIVE_INFINITY), '-')
+  assert.equal(formatDurationMs(Number.NEGATIVE_INFINITY), '-')
+  assert.equal(formatDurationMs(-3.2), '0 ms')
+  assert.equal(formatDurationMs(-0), '0 ms')
+  assert.equal(formatDurationMs(0), '0 ms')
+  assert.equal(formatDurationMs(0.0005), '<0.01 ms')
+  assert.equal(formatDurationMs(0.0099), '<0.01 ms')
+  assert.equal(formatDurationMs(0.01), '0.01 ms')
+  assert.equal(formatDurationMs(0.1), '0.1 ms')
+  assert.equal(formatDurationMs(1.0209590000000002), '1.02 ms')
+  assert.equal(formatDurationMs(1.0000000000000002), '1 ms')
+  assert.equal(formatDurationMs(1.5000000000000002), '1.5 ms')
+  assert.equal(formatDurationMs(9.994), '9.99 ms')
+  assert.equal(formatDurationMs(9.996), '10 ms')
+  assert.equal(formatDurationMs(12), '12 ms')
+  assert.equal(formatDurationMs(12.34), '12.3 ms')
+  assert.equal(formatDurationMs(999.94), '999.9 ms')
+  assert.equal(formatDurationMs(999.95), '1 s')
+  assert.equal(formatDurationMs(1000), '1 s')
+  assert.equal(formatDurationMs(1250), '1.25 s')
+  assert.equal(formatDurationMs(12345.67), '12.35 s')
 })

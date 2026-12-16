@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
@@ -11,12 +11,12 @@ import {
   FolderPlus,
   Plus,
   Search,
+  Send,
   Trash2,
   Upload,
   X,
 } from 'lucide-vue-next'
-import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
-import { useTabsStore } from '../../stores/tabs.ts'
+import { hostClient } from '../../services/hostClient.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { ApiSpec, ProtocolKind } from '../../types/host.ts'
@@ -25,7 +25,7 @@ import {
   createDefaultApiSpec,
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
-import { formatHostError } from '../../utils/hostError.ts'
+import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
 
 type ProtocolFilter = 'all' | ProtocolKind
 
@@ -39,20 +39,19 @@ interface DirectoryGroup {
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
-const tabs = useTabsStore()
 
 const searchQuery = ref('')
 const debouncedQuery = ref('')
 const protocolFilter = ref<ProtocolFilter>('all')
 const remoteMatchedApiKeys = ref<Set<string> | null>(null)
-const newApiMenuOpen = ref(false)
+const newRouteMenuOpen = ref(false)
 const creatingDir = ref(false)
 const newDirPath = ref('')
 const collapsedDirs = reactive<Record<string, boolean>>({})
 const isResizing = ref(false)
-const sidebarError = ref('')
 
-const newApiMenuRef = ref<HTMLElement | null>(null)
+const newRouteMenuRef = ref<HTMLElement | null>(null)
+const sidebarTreeRef = ref<HTMLElement | null>(null)
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let searchSeq = 0
@@ -200,6 +199,16 @@ const directoryGroups = computed<DirectoryGroup[]>(() => {
   return groups
 })
 
+const effectiveSelectedKey = computed<string | null>(() => {
+  const apis = workspace.activeApis
+  if (apis.length === 0) return null
+  const current = workbench.selectedMockApiKey
+  if (current && apis.some((item) => computeApiKey(item) === current)) {
+    return current
+  }
+  return computeApiKey(apis[0])
+})
+
 function isDirCollapsed(dirKey: string): boolean {
   return Boolean(collapsedDirs[dirKey])
 }
@@ -208,19 +217,16 @@ function toggleDir(dirKey: string): void {
   collapsedDirs[dirKey] = !collapsedDirs[dirKey]
 }
 
-function isApiActive(api: ApiSpec): boolean {
-  const active = tabs.activeTab
-  if (!active || active.kind !== 'api') return false
-  return active.workspaceId === workspace.activeWorkspaceId && active.apiKey === computeApiKey(api)
+function isRouteActive(api: ApiSpec): boolean {
+  return effectiveSelectedKey.value === computeApiKey(api)
 }
 
-function handleSelectApi(api: ApiSpec): void {
-  if (!workspace.activeWorkspaceId) return
-  workbench.setActiveModule('collections')
-  tabs.openApiTab(workspace.activeWorkspaceId, api)
+function handleSelectRoute(api: ApiSpec): void {
+  workbench.setActiveModule('mock_service')
+  workbench.selectMockApiKey(computeApiKey(api))
 }
 
-function buildUniqueNewApi(protocol: ProtocolKind, directoryPath = ''): ApiSpec {
+function buildUniqueNewRoute(protocol: ProtocolKind, directoryPath = ''): ApiSpec {
   const spec = createDefaultApiSpec(protocol, directoryPath)
   const existingKeys = new Set(workspace.activeApis.map((item) => computeApiKey(item)))
   let candidateKey = computeApiKey(spec)
@@ -246,44 +252,51 @@ function buildUniqueNewApi(protocol: ProtocolKind, directoryPath = ''): ApiSpec 
   return spec
 }
 
-function handleCreateApi(protocol: ProtocolKind, directoryPath = ''): void {
-  newApiMenuOpen.value = false
+function handleCreateRoute(protocol: ProtocolKind, directoryPath = ''): void {
+  newRouteMenuOpen.value = false
   if (!workspace.activeWorkspaceId) return
   const normalizedTargetDir = normalizeDir(directoryPath)
-  const draft = buildUniqueNewApi(protocol, normalizedTargetDir)
+  const draft = buildUniqueNewRoute(protocol, normalizedTargetDir)
   const inserted = workspace.upsertApi(draft)
   if (inserted) {
-    if (normalizedTargetDir) {
-      collapsedDirs[normalizedTargetDir] = false
+    collapsedDirs[normalizedTargetDir || '__root__'] = false
+    if (protocolFilter.value !== 'all' && protocolFilter.value !== protocol) {
+      protocolFilter.value = 'all'
     }
-    workbench.setActiveModule('collections')
-    tabs.openApiTab(workspace.activeWorkspaceId, inserted)
+    if (searchQuery.value.trim()) {
+      searchSeq += 1
+      searchQuery.value = ''
+      debouncedQuery.value = ''
+      remoteMatchedApiKeys.value = null
+    }
+    workbench.setActiveModule('mock_service')
+    workbench.selectMockApiKey(computeApiKey(inserted))
+    void nextTick(() => {
+      sidebarTreeRef.value?.querySelector('.api-row.is-active')?.scrollIntoView({ block: 'nearest' })
+    })
   }
 }
 
-function handleDuplicateApi(api: ApiSpec): void {
+function handleDuplicateRoute(api: ApiSpec): void {
   if (!workspace.activeWorkspaceId) return
   const copy = workspace.duplicateApi(computeApiKey(api))
   if (copy) {
-    workbench.setActiveModule('collections')
-    tabs.openApiTab(workspace.activeWorkspaceId, copy)
+    workbench.setActiveModule('mock_service')
+    workbench.selectMockApiKey(computeApiKey(copy))
   }
 }
 
-function handleDeleteApi(api: ApiSpec): void {
+function handleDeleteRoute(api: ApiSpec): void {
   const key = computeApiKey(api)
   const deleted = workspace.deleteApi(key)
-  if (deleted) {
-    const matching = tabs.tabs.filter(
-      (tab) =>
-        tab.kind === 'api' &&
-        tab.workspaceId === workspace.activeWorkspaceId &&
-        tab.apiKey === key,
-    )
-    for (const tab of matching) {
-      tabs.closeTab(tab.id)
-    }
+  if (deleted && workbench.selectedMockApiKey === key) {
+    const firstRemaining = workspace.activeApis[0]
+    workbench.selectMockApiKey(firstRemaining ? computeApiKey(firstRemaining) : null)
   }
+}
+
+function handleDebugRouteInApiCaller(api: ApiSpec): void {
+  openMockRouteInApiCaller(api)
 }
 
 function handleCommitNewDir(): void {
@@ -298,36 +311,6 @@ function handleCommitNewDir(): void {
 
 function handleDeleteDir(dirPath: string): void {
   workspace.deleteDirectory(dirPath)
-}
-
-async function handleOpenFolderQuick(): Promise<void> {
-  sidebarError.value = ''
-  if (!isTauriRuntime()) {
-    sidebarError.value = t('workbench.browserPreviewPickFolderHint')
-    return
-  }
-  if (
-    workspace.isDirty &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
-  ) {
-    return
-  }
-  const prevWorkspaceId = workspace.activeWorkspaceId
-  try {
-    const picked = await hostClient.pickFolder()
-    if (!picked) return
-    const snap = await workspace.openWorkspace(picked)
-    if (snap) {
-      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
-        tabs.closeWorkspaceTabs(prevWorkspaceId)
-      }
-    } else if (workspace.lastError) {
-      sidebarError.value = formatHostError(workspace.lastError, workbench.locale)
-    }
-  } catch (err: unknown) {
-    sidebarError.value = formatHostError(err, workbench.locale)
-  }
 }
 
 // Resizable Sidebar Handle
@@ -356,8 +339,13 @@ function onResizeEnd(): void {
 
 function handleDocumentClick(event: MouseEvent): void {
   const target = event.target as Node | null
-  if (newApiMenuOpen.value && newApiMenuRef.value && target && !newApiMenuRef.value.contains(target)) {
-    newApiMenuOpen.value = false
+  if (
+    newRouteMenuOpen.value &&
+    newRouteMenuRef.value &&
+    target &&
+    !newRouteMenuRef.value.contains(target)
+  ) {
+    newRouteMenuOpen.value = false
   }
 }
 
@@ -377,6 +365,7 @@ onBeforeUnmount(() => {
   <aside
     class="collection-sidebar"
     :style="{ width: `${workbench.sidebarWidth}px` }"
+    data-testid="mock-routes-sidebar"
   >
     <!-- Parse Error Diagnostic Banner -->
     <button
@@ -394,6 +383,13 @@ onBeforeUnmount(() => {
 
     <!-- Top Search & Create Actions -->
     <div class="sidebar-header">
+      <div class="sidebar-title-row">
+        <span class="sidebar-title truncate">{{ t('mockService.routesSidebarTitle') }}</span>
+        <span v-if="workspace.apisDirty" class="sidebar-dirty-pill">
+          {{ t('editor.dirty') }}
+        </span>
+      </div>
+
       <div class="search-box">
         <Search :size="13" class="search-icon" />
         <input
@@ -414,26 +410,26 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="header-actions">
-        <div ref="newApiMenuRef" class="new-api-anchor">
+        <div ref="newRouteMenuRef" class="new-api-anchor">
           <button
             type="button"
             class="sm-btn sm-btn--primary sm-btn--sm"
             :disabled="!workspace.activeWorkspaceId"
-            @click="newApiMenuOpen = !newApiMenuOpen"
+            @click="newRouteMenuOpen = !newRouteMenuOpen"
           >
             <Plus :size="13" />
-            <span>{{ t('workbench.newApi') }}</span>
+            <span>{{ t('mockService.newRoute') }}</span>
             <ChevronDown :size="12" />
           </button>
 
-          <div v-if="newApiMenuOpen" class="new-api-menu" role="menu">
+          <div v-if="newRouteMenuOpen" class="new-api-menu" role="menu">
             <button
               v-for="opt in protocolCreateOptions"
               :key="opt.protocol"
               type="button"
               class="new-api-menu-item"
               role="menuitem"
-              @click="handleCreateApi(opt.protocol)"
+              @click="handleCreateRoute(opt.protocol)"
             >
               <span
                 class="sm-proto-badge sm-proto-badge--sm"
@@ -494,46 +490,18 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Directory Tree / Empty States -->
-    <div class="sidebar-tree sm-scroll">
-      <!-- No workspace open -->
-      <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
-        <FolderOpen :size="26" class="empty-icon" />
-        <p class="empty-text">{{ t('tree.noWorkspaceSelected') }}</p>
-        <div v-if="sidebarError" class="sm-alert sm-alert--danger" role="alert">
-          <span>{{ sidebarError }}</span>
-        </div>
-        <div class="empty-actions">
-          <button
-            type="button"
-            class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="workbench.openCreateWorkspaceModal()"
-          >
-            <Plus :size="13" />
-            <span>{{ t('workbench.workspaceCreate') }}</span>
-          </button>
-          <button
-            type="button"
-            class="sm-btn sm-btn--sm"
-            @click="handleOpenFolderQuick"
-          >
-            <FolderOpen :size="13" />
-            <span>{{ t('workbench.workspaceOpen') }}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Workspace has zero APIs -->
-      <div v-else-if="workspace.activeApis.length === 0" class="sm-empty-state">
+    <div ref="sidebarTreeRef" class="sidebar-tree sm-scroll">
+      <div v-if="workspace.activeApis.length === 0" class="sm-empty-state">
         <Folder :size="26" class="empty-icon" />
         <p class="empty-text">{{ t('workbench.noApisInWorkspace') }}</p>
         <div class="empty-actions">
           <button
             type="button"
             class="sm-btn sm-btn--primary sm-btn--sm"
-            @click="handleCreateApi('http')"
+            @click="handleCreateRoute('http')"
           >
             <Plus :size="13" />
-            <span>{{ t('workbench.newApi') }}</span>
+            <span>{{ t('mockService.newRoute') }}</span>
           </button>
           <button
             type="button"
@@ -546,13 +514,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Filtered empty -->
       <div v-else-if="directoryGroups.length === 0" class="sm-empty-state">
         <Search :size="22" class="empty-icon" />
         <p class="empty-text">{{ t('modals.commandEmpty') }}</p>
       </div>
 
-      <!-- Directory Tree Groups -->
       <div v-else class="tree-groups">
         <div
           v-for="group in directoryGroups"
@@ -582,8 +548,8 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="row-action-btn"
-                :title="t('workbench.newApi')"
-                @click="handleCreateApi('http', group.isRoot ? '' : group.dirPath)"
+                :title="t('mockService.newRoute')"
+                @click="handleCreateRoute('http', group.isRoot ? '' : group.dirPath)"
               >
                 <Plus :size="12" />
               </button>
@@ -607,9 +573,9 @@ onBeforeUnmount(() => {
               v-for="api in group.apis"
               :key="computeApiKey(api)"
               class="api-row"
-              :class="{ 'is-active': isApiActive(api) }"
+              :class="{ 'is-active': isRouteActive(api) }"
               :title="`${api.name || api.path}\n${api.method} ${api.path}`"
-              @click="handleSelectApi(api)"
+              @click="handleSelectRoute(api)"
             >
               <span
                 class="sm-proto-badge sm-proto-badge--sm"
@@ -635,8 +601,16 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="row-action-btn"
+                  :title="t('mockService.debugInApiCaller')"
+                  @click="handleDebugRouteInApiCaller(api)"
+                >
+                  <Send :size="12" />
+                </button>
+                <button
+                  type="button"
+                  class="row-action-btn"
                   :title="t('workbench.duplicateApi')"
-                  @click="handleDuplicateApi(api)"
+                  @click="handleDuplicateRoute(api)"
                 >
                   <Copy :size="12" />
                 </button>
@@ -644,7 +618,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="row-action-btn row-action-btn--danger"
                   :title="t('workbench.deleteApi')"
-                  @click="handleDeleteApi(api)"
+                  @click="handleDeleteRoute(api)"
                 >
                   <Trash2 :size="12" />
                 </button>
@@ -715,6 +689,32 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 10px 10px 8px;
   border-bottom: 1px solid var(--sm-wb-border);
+}
+
+.sidebar-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sidebar-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--sm-wb-text-secondary);
+  text-transform: uppercase;
+}
+
+.sidebar-dirty-pill {
+  padding: 1px 6px;
+  border-radius: var(--sm-wb-radius-pill);
+  background: var(--sm-wb-warning-soft);
+  border: 1px solid var(--sm-wb-warning-border);
+  color: var(--sm-wb-warning);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
 .search-box {

@@ -154,7 +154,7 @@ async function handleSubmit(): Promise<void> {
     if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
       tabs.closeWorkspaceTabs(prevWorkspaceId)
     }
-    workbench.setActiveModule('collections')
+    workbench.setActiveModule('api_caller')
     emit('created', snap.record.id)
     workbench.closeCreateWorkspaceModal()
   } finally {

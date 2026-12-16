@@ -36,6 +36,7 @@ use crate::runtime_db::{
     RequestLogRecord, SearchIndexEntry, WorkspaceRecord, DEFAULT_MAX_EXAMPLE_VERSIONS,
 };
 use crate::tray::{TrayServiceSummary, TrayState};
+use crate::workspace_store::SavedRequestSpec;
 
 const DEFAULT_WORKSPACE_PORT: u16 = 9000;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
@@ -311,6 +312,18 @@ pub async fn workspace_save(
     let snapshot = runtime.save_workspace_project(&workspace_id, project).await?;
     refresh_tray_from_runtime(&app, &runtime, &tray);
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn workspace_save_requests(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+    requests: Vec<SavedRequestSpec>,
+    request_directories: Vec<String>,
+) -> Result<WorkspaceSnapshot, DesktopHostError> {
+    runtime
+        .save_workspace_requests(&workspace_id, requests, request_directories)
+        .await
 }
 
 #[tauri::command]

@@ -18,6 +18,7 @@ import type {
   ScenarioStepKind,
   SimMockProjectEnvelope,
   SyncPlan,
+  WsFrameType,
 } from './contracts.ts'
 
 export type {
@@ -249,6 +250,41 @@ export interface WorkspaceSummary {
   parse_error_count: number
 }
 
+export type RequestBodyMode = 'none' | 'json' | 'raw' | 'form'
+
+export interface RequestKvItem {
+  key: string
+  value: string
+  enabled: boolean
+  description: string
+}
+
+export interface SavedRequestSpec {
+  id: string
+  name: string
+  directory_path: string
+  sort_order: number
+  protocol: ProtocolKind
+  method: string
+  url: string
+  params: RequestKvItem[]
+  headers: RequestKvItem[]
+  body_mode: RequestBodyMode
+  body_text: string
+  graphql_query: string
+  graphql_variables: string
+  graphql_operation_name: string
+  grpc_service: string
+  grpc_method: string
+  grpc_call_type: GrpcCallType
+  grpc_message_json: string
+  grpc_metadata: RequestKvItem[]
+  ws_send_text: string
+  ws_frame_type: WsFrameType
+  assertions: AssertionSpec[]
+  description: string
+}
+
 export interface WorkspaceSnapshot {
   record: WorkspaceRecord
   project: SimMockProjectEnvelope
@@ -256,6 +292,8 @@ export interface WorkspaceSnapshot {
   proto_sources: Record<string, string>
   layout: WorkspaceLayoutKind
   mock_status: MockServerStatus | null
+  requests: SavedRequestSpec[]
+  request_directories: string[]
 }
 
 export interface MockServerStatus {

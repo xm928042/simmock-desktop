@@ -1245,7 +1245,7 @@ function formatTimestamp(iso: string): string {
           type="button"
           class="sm-btn sm-btn--primary"
           data-testid="load-back-collections-btn"
-          @click="workbench.setActiveModule('collections')"
+          @click="workbench.setActiveModule('api_caller')"
         >
           <ArrowLeft :size="14" />
           <span>{{ t('load.backToCollections') }}</span>

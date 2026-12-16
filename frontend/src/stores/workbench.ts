@@ -3,7 +3,13 @@ import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type { WorkspaceTrafficNotification } from '../types/host.ts'
 
-export type ActivityModule = 'collections' | 'scenarios' | 'load' | 'bank' | 'sync'
+export type ActivityModule =
+  | 'api_caller'
+  | 'mock_service'
+  | 'scenarios'
+  | 'load'
+  | 'bank'
+  | 'sync'
 export type SplitDirection = 'horizontal' | 'vertical'
 export type WorkbenchTheme = 'dark' | 'light'
 export type WorkbenchLocale = 'zh-CN' | 'en-US'
@@ -14,7 +20,7 @@ export const SIDEBAR_MAX_WIDTH = 440
 export const SIDEBAR_DEFAULT_WIDTH = 276
 export const SPLIT_MIN_RATIO = 0.25
 export const SPLIT_MAX_RATIO = 0.75
-export const SPLIT_DEFAULT_RATIO = 0.5
+export const SPLIT_DEFAULT_RATIO = 0.55
 export const TRAFFIC_DRAWER_MIN_HEIGHT = 140
 export const TRAFFIC_DRAWER_MAX_HEIGHT = 460
 export const TRAFFIC_DRAWER_DEFAULT_HEIGHT = 240
@@ -24,6 +30,7 @@ interface PersistedWorkbenchPrefs {
   sidebarCollapsed: boolean
   sidebarWidth: number
   splitDirection: SplitDirection
+  splitDirectionCustomized: boolean
   splitRatio: number
   trafficDrawerHeight: number
   theme: WorkbenchTheme
@@ -63,7 +70,13 @@ function readPersistedPrefs(): Partial<PersistedWorkbenchPrefs> {
     if (typeof obj.sidebarWidth === 'number') {
       out.sidebarWidth = clampSidebarWidth(obj.sidebarWidth)
     }
-    if (obj.splitDirection === 'horizontal' || obj.splitDirection === 'vertical') {
+    if (typeof obj.splitDirectionCustomized === 'boolean') {
+      out.splitDirectionCustomized = obj.splitDirectionCustomized
+    }
+    if (
+      out.splitDirectionCustomized === true &&
+      (obj.splitDirection === 'horizontal' || obj.splitDirection === 'vertical')
+    ) {
       out.splitDirection = obj.splitDirection
     }
     if (typeof obj.splitRatio === 'number') {
@@ -92,6 +105,7 @@ function writePersistedPrefs(prefs: PersistedWorkbenchPrefs): void {
       sidebarCollapsed: prefs.sidebarCollapsed,
       sidebarWidth: clampSidebarWidth(prefs.sidebarWidth),
       splitDirection: prefs.splitDirection,
+      splitDirectionCustomized: prefs.splitDirectionCustomized,
       splitRatio: clampSplitRatio(prefs.splitRatio),
       trafficDrawerHeight: clampTrafficDrawerHeight(prefs.trafficDrawerHeight),
       theme: prefs.theme,
@@ -116,10 +130,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   const initial = readPersistedPrefs()
 
-  const activeModule = ref<ActivityModule>('collections')
+  const activeModule = ref<ActivityModule>('api_caller')
+  const selectedMockApiKey = ref<string | null>(null)
+  const selectedMockStubName = ref<string | null>(null)
   const sidebarCollapsed = ref<boolean>(initial.sidebarCollapsed ?? false)
   const sidebarWidth = ref<number>(initial.sidebarWidth ?? SIDEBAR_DEFAULT_WIDTH)
-  const splitDirection = ref<SplitDirection>(initial.splitDirection ?? 'horizontal')
+  const splitDirectionCustomized = ref<boolean>(initial.splitDirectionCustomized ?? false)
+  const splitDirection = ref<SplitDirection>(initial.splitDirection ?? 'vertical')
   const splitRatio = ref<number>(initial.splitRatio ?? SPLIT_DEFAULT_RATIO)
   const trafficDrawerOpen = ref<boolean>(false)
   const trafficDrawerHeight = ref<number>(
@@ -131,6 +148,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const settingsModalOpen = ref<boolean>(false)
   const createWorkspaceModalOpen = ref<boolean>(false)
   const envManagerModalOpen = ref<boolean>(false)
+  const saveToMockModalOpen = ref<boolean>(false)
 
   const hasOpenModal = computed<boolean>(
     () =>
@@ -139,7 +157,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       parseErrorDrawerOpen.value ||
       settingsModalOpen.value ||
       createWorkspaceModalOpen.value ||
-      envManagerModalOpen.value,
+      envManagerModalOpen.value ||
+      saveToMockModalOpen.value,
   )
 
   const theme = ref<WorkbenchTheme>(initial.theme ?? 'dark')
@@ -155,6 +174,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       sidebarCollapsed: sidebarCollapsed.value,
       sidebarWidth: sidebarWidth.value,
       splitDirection: splitDirection.value,
+      splitDirectionCustomized: splitDirectionCustomized.value,
       splitRatio: splitRatio.value,
       trafficDrawerHeight: trafficDrawerHeight.value,
       theme: theme.value,
@@ -174,6 +194,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     activeModule.value = mod
   }
 
+  function selectMockApiKey(apiKey: string | null): void {
+    selectedMockApiKey.value = apiKey
+    selectedMockStubName.value = null
+  }
+
+  function selectMockRoute(apiKey: string | null, stubName: string | null = null): void {
+    selectedMockApiKey.value = apiKey
+    selectedMockStubName.value = stubName
+  }
+
   function toggleSidebar(collapsed?: boolean): void {
     sidebarCollapsed.value = typeof collapsed === 'boolean' ? collapsed : !sidebarCollapsed.value
     persist()
@@ -186,11 +216,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   function setSplitDirection(direction: SplitDirection): void {
     splitDirection.value = direction
+    splitDirectionCustomized.value = true
     persist()
   }
 
   function toggleSplitDirection(): void {
     splitDirection.value = splitDirection.value === 'horizontal' ? 'vertical' : 'horizontal'
+    splitDirectionCustomized.value = true
     persist()
   }
 
@@ -240,11 +272,16 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     envManagerModalOpen.value = open
   }
 
+  function setSaveToMockModalOpen(open: boolean): void {
+    saveToMockModalOpen.value = open
+  }
+
   async function hydratePreferences(): Promise<void> {
     const saved = readPersistedPrefs()
     if (saved.sidebarCollapsed !== undefined) sidebarCollapsed.value = saved.sidebarCollapsed
     if (saved.sidebarWidth !== undefined) sidebarWidth.value = saved.sidebarWidth
-    if (saved.splitDirection !== undefined) splitDirection.value = saved.splitDirection
+    splitDirectionCustomized.value = saved.splitDirectionCustomized ?? false
+    splitDirection.value = saved.splitDirection ?? 'vertical'
     if (saved.splitRatio !== undefined) splitRatio.value = saved.splitRatio
     if (saved.trafficDrawerHeight !== undefined) {
       trafficDrawerHeight.value = saved.trafficDrawerHeight
@@ -321,9 +358,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   return {
     activeModule,
+    selectedMockApiKey,
+    selectedMockStubName,
     sidebarCollapsed,
     sidebarWidth,
     splitDirection,
+    splitDirectionCustomized,
     splitRatio,
     trafficDrawerOpen,
     trafficDrawerHeight,
@@ -333,6 +373,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     settingsModalOpen,
     createWorkspaceModalOpen,
     envManagerModalOpen,
+    saveToMockModalOpen,
     hasOpenModal,
     theme,
     locale,
@@ -343,6 +384,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setClient,
     onLocaleChange,
     setActiveModule,
+    selectMockApiKey,
+    selectMockRoute,
     toggleSidebar,
     setSidebarWidth,
     setSplitDirection,
@@ -358,6 +401,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     openCreateWorkspaceModal,
     closeCreateWorkspaceModal,
     setEnvManagerModalOpen,
+    setSaveToMockModalOpen,
     hydratePreferences,
     setTheme,
     toggleTheme,

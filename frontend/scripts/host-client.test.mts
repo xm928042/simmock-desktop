@@ -116,11 +116,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 56 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 57 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 56)
+  assert.equal(commands.length, 57)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -129,7 +129,7 @@ test('all 56 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 56 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 57 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -173,11 +173,12 @@ test('HostClient maps all 56 IPC commands, camelCase Tauri arguments, Channels, 
   const sampleProject = makeSampleProject()
   const sampleStub = makeSampleStub()
 
-  // Workspace (13)
+  // Workspace (14)
   await client.workspaceList()
   await client.workspaceOpen('/tmp/ws')
   await client.workspaceCreate('/tmp/ws-new', 'demo', 'Demo', 9100)
   await client.workspaceSave('ws-1', sampleProject)
+  await client.workspaceSaveRequests('ws-1', [], ['orders'])
   await client.workspaceClose('ws-1')
   await client.workspaceGetSnapshot('ws-1')
   await client.workspaceSetActiveEnv('ws-1', 'local-mock')
@@ -257,7 +258,7 @@ test('HostClient maps all 56 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 56)
+  assert.equal(recorded.length, 57)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -265,6 +266,11 @@ test('HostClient maps all 56 IPC commands, camelCase Tauri arguments, Channels, 
 
   // Verify Tauri v2 camelCase parameter keys on critical commands
   const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(byCmd('workspace_save_requests'), {
+    workspaceId: 'ws-1',
+    requests: [],
+    requestDirectories: ['orders'],
+  })
   assert.deepEqual(byCmd('workspace_preview_csv_asset'), {
     workspaceId: 'ws-1',
     assetKey: 'users_csv',
@@ -479,6 +485,70 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
     updatedProject.project.name = 'Payments Updated'
     const saved = await client.workspaceSave(created.record.id, updatedProject)
     assert.equal(saved.record.name, 'Payments Updated')
+
+    // Saved requests round-trip, search index entry, and secret gate in demo transport
+    const savedReqResp = await client.workspaceSaveRequests(
+      created.record.id,
+      [
+        {
+          id: 'req-demo-1',
+          name: 'Create Payment',
+          directory_path: 'payments',
+          sort_order: 1,
+          protocol: 'http',
+          method: 'POST',
+          url: 'https://pay.example.com/v1/charges',
+          params: [],
+          headers: [
+            {
+              key: 'Authorization',
+              value: 'Bearer ${vars.PAY_TOKEN}',
+              enabled: true,
+              description: '',
+            },
+          ],
+          body_mode: 'json',
+          body_text: '{"amount":100}',
+          graphql_query: '',
+          graphql_variables: '{}',
+          graphql_operation_name: '',
+          grpc_service: '',
+          grpc_method: '',
+          grpc_call_type: 'unary',
+          grpc_message_json: '{}',
+          grpc_metadata: [],
+          ws_send_text: '',
+          ws_frame_type: 'text',
+          assertions: [],
+          description: '',
+        },
+      ],
+      ['payments'],
+    )
+    assert.equal(savedReqResp.requests.length, 1)
+    assert.deepEqual(savedReqResp.request_directories, ['payments'])
+    const reqSearchHits = await client.workspaceSearch(created.record.id, 'Create Payment', 'http', 10)
+    assert.ok(
+      reqSearchHits.some((hit) => hit.entity_kind === 'request' && hit.entity_key === 'req-demo-1'),
+    )
+    await assert.rejects(
+      () =>
+        client.workspaceSaveRequests(
+          created.record.id,
+          [
+            {
+              ...savedReqResp.requests[0],
+              headers: [
+                { key: 'Authorization', value: 'Bearer raw-secret-value', enabled: true, description: '' },
+              ],
+            },
+          ],
+          ['payments'],
+        ),
+      (err: unknown) =>
+        isSecretLeakError(err) &&
+        parseHostError(err).code === 'desktop.request_secret_plaintext_forbidden',
+    )
 
     // Secret hygiene hard-gate rejects plaintext secret default_value on save
     const leakyProject = structuredClone(created.project)

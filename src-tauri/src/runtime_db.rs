@@ -18,6 +18,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::error::{scrub_sensitive_text, DesktopHostError};
+use crate::workspace_store::SavedRequestSpec;
 
 /// Default maximum number of traffic log rows retained per workspace.
 pub const DEFAULT_LOG_MAX_ROWS: usize = 10_000;
@@ -943,6 +944,18 @@ impl RuntimeDb {
         workspace_id: &str,
         project: &SimMockProjectEnvelope,
     ) -> Result<usize, DesktopHostError> {
+        self.rebuild_search_index_with_requests(workspace_id, project, &[])
+            .await
+    }
+
+    /// Transactionally rebuilds `search_index` entries for `project` entities plus desktop-local
+    /// `requests` (`entity_kind = "request"`).
+    pub async fn rebuild_search_index_with_requests(
+        &self,
+        workspace_id: &str,
+        project: &SimMockProjectEnvelope,
+        requests: &[SavedRequestSpec],
+    ) -> Result<usize, DesktopHostError> {
         let mut tx = self
             .begin_write_tx("开启搜索索引事务失败", "Failed to begin search index transaction")
             .await?;
@@ -962,7 +975,7 @@ impl RuntimeDb {
             })?;
 
         let updated_at = now_utc_rfc3339();
-        let rows = build_search_rows(workspace_id, project, &updated_at);
+        let rows = build_search_rows(workspace_id, project, requests, &updated_at);
         let total = rows.len();
 
         for item in rows {
@@ -1987,9 +2000,52 @@ struct SearchIndexRowInput {
 fn build_search_rows(
     workspace_id: &str,
     project: &SimMockProjectEnvelope,
+    requests: &[SavedRequestSpec],
     updated_at: &str,
 ) -> Vec<SearchIndexRowInput> {
     let mut rows = Vec::new();
+
+    for req in requests {
+        let method_upper = req.method.trim().to_ascii_uppercase();
+        let proto = protocol_kind_str(req.protocol).to_string();
+        let title = if !req.name.trim().is_empty() {
+            req.name.trim().to_string()
+        } else if !req.url.trim().is_empty() {
+            req.url.trim().to_string()
+        } else {
+            req.id.clone()
+        };
+        let target_label = if req.url.trim().is_empty() {
+            req.id.as_str()
+        } else {
+            req.url.trim()
+        };
+        let subtitle = if req.directory_path.trim().is_empty() {
+            format!("{method_upper} {target_label}").trim().to_string()
+        } else {
+            format!("{} · {method_upper} {target_label}", req.directory_path.trim())
+        };
+        let search_text = join_search_tokens(&[
+            &req.name,
+            &method_upper,
+            &req.url,
+            &req.directory_path,
+            &req.description,
+            &proto,
+            &req.grpc_service,
+            &req.grpc_method,
+        ]);
+        rows.push(SearchIndexRowInput {
+            workspace_id: workspace_id.to_string(),
+            entity_kind: "request".to_string(),
+            entity_key: req.id.clone(),
+            title,
+            subtitle,
+            protocol: Some(proto),
+            search_text,
+            updated_at: updated_at.to_string(),
+        });
+    }
 
     for api in &project.apis {
         let method_upper = api.method.to_ascii_uppercase();
@@ -3046,6 +3102,92 @@ mod tests {
             .expect("search removed scenario");
         assert_eq!(scenario_hits.len(), 1); // only load_plan remains referencing checkout-flow
         assert_eq!(scenario_hits[0].entity_kind, "load_plan");
+    }
+
+    #[tokio::test]
+    async fn search_index_indexes_saved_requests_and_clears_stale_entries() {
+        use crate::workspace_store::{RequestBodyMode, SavedRequestSpec};
+        use simmock_protocol::{GrpcCallType, WsFrameType};
+
+        let tmp = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        db.upsert_workspace(&sample_workspace("ws-req-search", "/tmp/simmock/req-search"))
+            .await
+            .expect("upsert workspace");
+
+        let project = sample_project();
+        let req_http = SavedRequestSpec {
+            id: "req-1".to_string(),
+            name: "Query External Billing".to_string(),
+            directory_path: "billing".to_string(),
+            sort_order: 1,
+            protocol: ProtocolKind::Http,
+            method: "POST".to_string(),
+            url: "https://billing.example.com/invoices".to_string(),
+            params: Vec::new(),
+            headers: Vec::new(),
+            body_mode: RequestBodyMode::Json,
+            body_text: "{}".to_string(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            description: "Fetch invoices".to_string(),
+        };
+        let req_gql = SavedRequestSpec {
+            id: "req-2".to_string(),
+            name: "Billing GraphQL".to_string(),
+            directory_path: "billing".to_string(),
+            sort_order: 2,
+            protocol: ProtocolKind::Graphql,
+            method: "POST".to_string(),
+            url: "https://billing.example.com/graphql".to_string(),
+            ..req_http.clone()
+        };
+
+        let total = db
+            .rebuild_search_index_with_requests("ws-req-search", &project, &[req_http.clone(), req_gql])
+            .await
+            .expect("rebuild with requests");
+        assert_eq!(total, 11);
+
+        let all_hits = db
+            .search_entities("ws-req-search", "billing", None, 50)
+            .await
+            .expect("search billing");
+        let request_hits: Vec<_> = all_hits
+            .iter()
+            .filter(|e| e.entity_kind == "request")
+            .collect();
+        assert_eq!(request_hits.len(), 2);
+
+        let gql_hits = db
+            .search_entities("ws-req-search", "billing", Some("graphql"), 50)
+            .await
+            .expect("search graphql request");
+        assert_eq!(gql_hits.len(), 1);
+        assert_eq!(gql_hits[0].entity_kind, "request");
+        assert_eq!(gql_hits[0].entity_key, "req-2");
+
+        // Rebuilding without req-2 clears stale row.
+        db.rebuild_search_index_with_requests("ws-req-search", &project, &[req_http])
+            .await
+            .expect("rebuild pruned requests");
+        let after_prune = db
+            .search_entities("ws-req-search", "billing", Some("graphql"), 50)
+            .await
+            .expect("search pruned graphql request");
+        assert!(after_prune.is_empty());
     }
 
     #[tokio::test]

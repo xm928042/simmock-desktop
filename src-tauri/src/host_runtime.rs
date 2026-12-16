@@ -60,7 +60,7 @@ use crate::watcher::{
     DEFAULT_SELF_WRITE_SUPPRESSION_MS,
 };
 use crate::workspace_store::{
-    self, WorkspaceLayoutKind, WorkspaceLoadResult, WorkspaceParseError,
+    self, SavedRequestSpec, WorkspaceLayoutKind, WorkspaceLoadResult, WorkspaceParseError,
 };
 
 const TRAFFIC_CHANNEL_CAPACITY: usize = 512;
@@ -134,6 +134,12 @@ pub struct WorkspaceSnapshot {
     pub layout: WorkspaceLayoutKind,
     /// Live status of the workspace's mock server, if running.
     pub mock_status: Option<MockServerStatus>,
+    /// Loaded desktop-local API caller requests from `requests/`.
+    #[serde(default)]
+    pub requests: Vec<SavedRequestSpec>,
+    /// Loaded desktop-local API caller folder list from `requests/collection.json`.
+    #[serde(default)]
+    pub request_directories: Vec<String>,
 }
 
 /// Live status summary of a workspace's single-port five-protocol mock server.
@@ -746,7 +752,11 @@ impl DesktopHostRuntime {
         let persisted = self.inner.db.upsert_workspace(&record).await?;
         self.inner
             .db
-            .rebuild_search_index(&persisted.id, &load_result.project)
+            .rebuild_search_index_with_requests(
+                &persisted.id,
+                &load_result.project,
+                &load_result.requests,
+            )
             .await?;
 
         self.ensure_not_shutdown()?;
@@ -790,6 +800,8 @@ impl DesktopHostRuntime {
             proto_sources: load_result.proto_sources,
             layout: load_result.layout,
             mock_status,
+            requests: load_result.requests,
+            request_directories: load_result.request_directories,
         })
     }
 
@@ -869,7 +881,11 @@ impl DesktopHostRuntime {
             .await?;
         self.inner
             .db
-            .rebuild_search_index(&persisted.id, &load_result.project)
+            .rebuild_search_index_with_requests(
+                &persisted.id,
+                &load_result.project,
+                &load_result.requests,
+            )
             .await?;
 
         {
@@ -897,6 +913,72 @@ impl DesktopHostRuntime {
             proto_sources: load_result.proto_sources,
             layout: load_result.layout,
             mock_status,
+            requests: load_result.requests,
+            request_directories: load_result.request_directories,
+        })
+    }
+
+    /// Saves desktop-local API caller `requests` & `request_directories` atomically under
+    /// `requests/` with secret hard-gating and search index refresh, without reloading Mock routes.
+    pub async fn save_workspace_requests(
+        &self,
+        workspace_id: &str,
+        requests: Vec<SavedRequestSpec>,
+        request_directories: Vec<String>,
+    ) -> Result<WorkspaceSnapshot, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let (root_path, existing_record) =
+            self.resolve_workspace_root_and_record(workspace_id).await?;
+
+        let write_root = root_path.clone();
+        let tracker = self.inner.watcher.tracker();
+        let load_result = tokio::task::spawn_blocking(move || {
+            workspace_store::save_workspace_requests(
+                &write_root,
+                &requests,
+                &request_directories,
+                Some(&tracker),
+            )?;
+            workspace_store::load_workspace(&write_root)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("保存 API 请求集合后台任务异常中断：{err}"),
+                format!("Workspace requests save blocking task failed: {err}"),
+            )
+        })??;
+
+        self.inner
+            .db
+            .rebuild_search_index_with_requests(
+                &existing_record.id,
+                &load_result.project,
+                &load_result.requests,
+            )
+            .await?;
+
+        let latest_record = {
+            let mut guard = self.inner.open_workspaces.write().await;
+            if let Some(open) = guard.get_mut(&existing_record.id) {
+                open.root_path = root_path;
+                open.load_result = load_result.clone();
+                open.record.clone()
+            } else {
+                existing_record
+            }
+        };
+
+        let mock_status = self.mock_status_for(&latest_record.id);
+        Ok(WorkspaceSnapshot {
+            record: latest_record,
+            project: load_result.project,
+            parse_errors: load_result.parse_errors,
+            proto_sources: load_result.proto_sources,
+            layout: load_result.layout,
+            mock_status,
+            requests: load_result.requests,
+            request_directories: load_result.request_directories,
         })
     }
 
@@ -952,6 +1034,8 @@ impl DesktopHostRuntime {
             proto_sources: state.load_result.proto_sources,
             layout: state.load_result.layout,
             mock_status,
+            requests: state.load_result.requests,
+            request_directories: state.load_result.request_directories,
         })
     }
 
@@ -2799,6 +2883,8 @@ impl DesktopHostRuntime {
                 parse_errors: snap.parse_errors,
                 proto_sources: snap.proto_sources,
                 layout: snap.layout,
+                requests: snap.requests,
+                request_directories: snap.request_directories,
             },
         })
     }
@@ -2906,7 +2992,11 @@ impl DesktopHostRuntime {
         let _ = self
             .inner
             .db
-            .rebuild_search_index(&persisted.id, &load_result.project)
+            .rebuild_search_index_with_requests(
+                &persisted.id,
+                &load_result.project,
+                &load_result.requests,
+            )
             .await;
 
         {
@@ -2920,16 +3010,26 @@ impl DesktopHostRuntime {
             }
         }
 
-        let (mock_reloaded, reload_error) = match self
-            .hot_reload_running_mock(
-                &event.workspace_id,
-                &load_result.project,
-                &load_result.proto_sources,
-            )
-            .await
-        {
-            Ok(reloaded) => (reloaded, None),
-            Err(err) => (false, Some(err)),
+        let needs_mock_reload = event.changed_relative_paths.is_empty()
+            || event
+                .changed_relative_paths
+                .iter()
+                .any(|p| !p.starts_with("requests/"));
+
+        let (mock_reloaded, reload_error) = if needs_mock_reload {
+            match self
+                .hot_reload_running_mock(
+                    &event.workspace_id,
+                    &load_result.project,
+                    &load_result.proto_sources,
+                )
+                .await
+            {
+                Ok(reloaded) => (reloaded, None),
+                Err(err) => (false, Some(err)),
+            }
+        } else {
+            (false, None)
         };
 
         let _ = self.inner.reload_tx.send(WorkspaceReloadNotification {
@@ -6320,6 +6420,165 @@ service Greeter {
             .await
             .expect_err("malformed UTF-8 over 256 KiB must be rejected");
         assert_eq!(err.code, "desktop.invalid_input");
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn save_workspace_requests_persists_indexes_rejects_secrets_and_skips_mock_reload() {
+        use crate::workspace_store::{RequestBodyMode, RequestKvItem, SavedRequestSpec};
+        use simmock_protocol::WsFrameType;
+
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("save-requests-runtime-ws");
+        let mut snap = runtime
+            .create_workspace(&ws_dir, "save-req", "Save Req WS", 0)
+            .await
+            .expect("create workspace");
+
+        let mock_api = ApiSpec {
+            protocol: ProtocolKind::Http,
+            directory_path: String::new(),
+            method: "GET".to_string(),
+            path: "/ping".to_string(),
+            match_type: simmock_matcher::MatchType::Exact,
+            priority: 10,
+            name: "Ping Mock".to_string(),
+            description: String::new(),
+            sort_order: 0,
+            pre_steps: Vec::new(),
+            post_steps: Vec::new(),
+            grpc: None,
+            assertions: Vec::new(),
+            examples: vec![ExampleStub {
+                name: "ok".to_string(),
+                match_headers: BTreeMap::new(),
+                match_query: BTreeMap::new(),
+                match_body: BTreeMap::new(),
+                match_mode: simmock_matcher::MatchMode::All,
+                match_path_params: BTreeMap::new(),
+                pre_steps: Vec::new(),
+                status_code: 200,
+                response_headers: BTreeMap::new(),
+                response_body: r#"{"pong":true}"#.to_string(),
+                response_format: "json".to_string(),
+                response_delay: 0,
+                delay_strategy: "fixed".to_string(),
+                delay_min: 0,
+                delay_max: 0,
+                asset_delivery: "inline".to_string(),
+                is_recorded: false,
+                sort_order: 0,
+                is_default: true,
+                sse_events: None,
+                ws_rules: None,
+            }],
+        };
+        snap.project.apis.push(mock_api);
+        let snap = runtime
+            .save_workspace_project(&snap.record.id, snap.project)
+            .await
+            .expect("save mock api");
+
+        let started_status = runtime
+            .start_mock_server(&snap.record.id, Some(0))
+            .await
+            .expect("start mock");
+        let started_at_before = started_status.started_at_utc.clone();
+        let port = started_status.port;
+
+        let req_item = SavedRequestSpec {
+            id: "req-billing-1".to_string(),
+            name: "Fetch Billing Status".to_string(),
+            directory_path: "billing".to_string(),
+            sort_order: 1,
+            protocol: ProtocolKind::Http,
+            method: "GET".to_string(),
+            url: format!("http://127.0.0.1:{port}/ping"),
+            params: Vec::new(),
+            headers: vec![RequestKvItem {
+                key: "Authorization".to_string(),
+                value: "Bearer ${vars.TOKEN}".to_string(),
+                enabled: true,
+                description: String::new(),
+            }],
+            body_mode: RequestBodyMode::None,
+            body_text: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
+            graphql_operation_name: String::new(),
+            grpc_service: String::new(),
+            grpc_method: String::new(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: String::new(),
+            grpc_metadata: Vec::new(),
+            ws_send_text: String::new(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: Vec::new(),
+            description: "Caller request".to_string(),
+        };
+
+        let after_req_save = runtime
+            .save_workspace_requests(
+                &snap.record.id,
+                vec![req_item.clone()],
+                vec!["billing".to_string()],
+            )
+            .await
+            .expect("save workspace requests");
+
+        assert_eq!(after_req_save.requests, vec![req_item.clone()]);
+        assert_eq!(
+            after_req_save.request_directories,
+            vec!["billing".to_string()]
+        );
+        assert_eq!(
+            after_req_save
+                .mock_status
+                .as_ref()
+                .map(|m| m.started_at_utc.as_str()),
+            Some(started_at_before.as_str())
+        );
+
+        let search_hits = runtime
+            .db()
+            .search_entities(&snap.record.id, "Fetch Billing", Some("http"), 20)
+            .await
+            .expect("search saved request");
+        assert!(search_hits
+            .iter()
+            .any(|h| h.entity_kind == "request" && h.entity_key == "req-billing-1"));
+
+        let debug_res = runtime
+            .execute_http(DebugHttpRequest {
+                workspace_id: Some(snap.record.id.clone()),
+                method: "GET".to_string(),
+                url: format!("http://127.0.0.1:{port}/ping"),
+                ..DebugHttpRequest::default()
+            })
+            .await
+            .expect("debug execute local mock");
+        assert_eq!(debug_res.status, 200);
+        assert!(debug_res.body_text.contains("pong"));
+
+        let mut bad_req = req_item.clone();
+        bad_req.headers = vec![RequestKvItem {
+            key: "Authorization".to_string(),
+            value: "Bearer real-plaintext-secret".to_string(),
+            enabled: true,
+            description: String::new(),
+        }];
+        let secret_err = runtime
+            .save_workspace_requests(&snap.record.id, vec![bad_req], vec!["billing".to_string()])
+            .await
+            .expect_err("must reject plaintext secret");
+        assert_eq!(secret_err.code, "desktop.request_secret_plaintext_forbidden");
+
+        let reloaded = runtime
+            .get_workspace_snapshot(&snap.record.id)
+            .await
+            .expect("snapshot after rejected save");
+        assert_eq!(reloaded.requests, vec![req_item]);
 
         runtime.shutdown_all().await;
     }

@@ -12,9 +12,9 @@ use simmock_matcher::MatchType;
 use simmock_protocol::{
     validate_project_json_secrets, validate_project_secrets, ApiSpec, AssertionSpec, AssetKind,
     AssetManifestEntry, BankOperationSpec, BankSpec, BankVariableSpec, DataSourceSpec,
-    EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ExampleStub, GrpcMethodSpec, LoadPlanSpec,
-    ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepSpec, SimMockProjectEnvelope,
-    PROJECT_FORMAT,
+    EnvVariableSpec, EnvironmentScope, EnvironmentSpec, ExampleStub, GrpcCallType,
+    GrpcMethodSpec, LoadPlanSpec, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepSpec,
+    SimMockProjectEnvelope, WsFrameType, PROJECT_FORMAT,
 };
 use simmock_runner::DEFAULT_MAX_RESPONSE_BYTES;
 
@@ -55,6 +55,99 @@ pub struct WorkspaceLoadResult {
     pub proto_sources: BTreeMap<String, String>,
     /// Detected layout kind for this workspace.
     pub layout: WorkspaceLayoutKind,
+    /// Loaded desktop-local API caller requests from `requests/`.
+    #[serde(default)]
+    pub requests: Vec<SavedRequestSpec>,
+    /// Loaded desktop-local API caller folder list from `requests/collection.json`.
+    #[serde(default)]
+    pub request_directories: Vec<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_grpc_unary() -> GrpcCallType {
+    GrpcCallType::Unary
+}
+
+const fn default_ws_text() -> WsFrameType {
+    WsFrameType::Text
+}
+
+/// HTTP/raw request body mode persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestBodyMode {
+    #[default]
+    None,
+    Json,
+    Raw,
+    Form,
+}
+
+/// Key-value row persisted in [`SavedRequestSpec`] (`params`, `headers`, `grpc_metadata`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestKvItem {
+    pub key: String,
+    pub value: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Desktop-local Postman-style API caller request stored under `requests/<dir>/<slug>.req.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedRequestSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub directory_path: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    pub protocol: ProtocolKind,
+    pub method: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub params: Vec<RequestKvItem>,
+    #[serde(default)]
+    pub headers: Vec<RequestKvItem>,
+    #[serde(default)]
+    pub body_mode: RequestBodyMode,
+    #[serde(default)]
+    pub body_text: String,
+    #[serde(default)]
+    pub graphql_query: String,
+    #[serde(default)]
+    pub graphql_variables: String,
+    #[serde(default)]
+    pub graphql_operation_name: String,
+    #[serde(default)]
+    pub grpc_service: String,
+    #[serde(default)]
+    pub grpc_method: String,
+    #[serde(default = "default_grpc_unary")]
+    pub grpc_call_type: GrpcCallType,
+    #[serde(default)]
+    pub grpc_message_json: String,
+    #[serde(default)]
+    pub grpc_metadata: Vec<RequestKvItem>,
+    #[serde(default)]
+    pub ws_send_text: String,
+    #[serde(default = "default_ws_text")]
+    pub ws_frame_type: WsFrameType,
+    #[serde(default)]
+    pub assertions: Vec<AssertionSpec>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RequestCollectionManifest {
+    #[serde(default)]
+    directories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,6 +631,121 @@ pub fn save_workspace(
     Ok(())
 }
 
+/// Validates request secret hygiene & path safety first, then atomically writes desktop-local
+/// API caller requests (`requests/collection.json` + `requests/<dir>/<slug>.req.json`).
+pub fn save_workspace_requests(
+    root: &Path,
+    requests: &[SavedRequestSpec],
+    request_directories: &[String],
+    tracker: Option<&SelfWriteTracker>,
+) -> Result<(), DesktopHostError> {
+    // 1. Validate directories, unique request IDs, and secret hygiene BEFORE touching disk.
+    let mut normalized_dirs = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    for dir in request_directories {
+        let segs = sanitize_logical_directory_segments(dir)?;
+        if segs.is_empty() {
+            continue;
+        }
+        let joined = segs.join("/");
+        if seen_dirs.insert(joined.clone()) {
+            normalized_dirs.push(joined);
+        }
+    }
+    normalized_dirs.sort();
+
+    let mut seen_ids = HashSet::new();
+    let mut planned_req_dirs = Vec::with_capacity(requests.len());
+    for (idx, req) in requests.iter().enumerate() {
+        let trimmed_id = req.id.trim();
+        if trimmed_id.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                format!("第 {} 条 API 请求缺少有效的 id", idx + 1),
+                format!("Saved request at index {idx} is missing a non-empty id"),
+            ));
+        }
+        if !seen_ids.insert(trimmed_id.to_string()) {
+            return Err(DesktopHostError::invalid_input(
+                format!("检测到重复的请求 id `{trimmed_id}`"),
+                format!("Duplicate saved request id `{trimmed_id}`"),
+            ));
+        }
+        let segs = sanitize_logical_directory_segments(&req.directory_path)?;
+        let display_rel = if req.name.trim().is_empty() {
+            format!("requests/{trimmed_id}.req.json")
+        } else {
+            format!("requests/{} ({trimmed_id})", req.name.trim())
+        };
+        validate_saved_request_secrets(req, &display_rel)?;
+        planned_req_dirs.push(segs);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        if !meta.is_dir() && !meta.file_type().is_symlink() {
+            return Err(invalid_workspace_path_error(
+                format!("工作区路径 `{}` 不是目录", root.display()),
+                format!("Workspace path `{}` is not a directory", root.display()),
+            ));
+        }
+    }
+
+    ensure_dir_all_tracked(root, tracker)?;
+    let canonical_root = canonicalize_workspace_root(root)?;
+
+    for managed_rel in ["requests", "requests/collection.json"] {
+        let _ = resolve_safe_workspace_path(&canonical_root, managed_rel)?;
+    }
+
+    let requests_dir = resolve_safe_workspace_path(&canonical_root, "requests")?;
+    ensure_dir_all_tracked(&requests_dir, tracker)?;
+
+    // 2. Write `requests/collection.json`.
+    let collection_manifest = RequestCollectionManifest {
+        directories: normalized_dirs,
+    };
+    let manifest_path = resolve_safe_workspace_path(&canonical_root, "requests/collection.json")?;
+    atomic_write_bytes(
+        &manifest_path,
+        to_pretty_json_deterministic(&collection_manifest)?.as_bytes(),
+        tracker,
+    )?;
+
+    // 3. Write `requests/<sanitized_dir>/<slug>.req.json`.
+    let mut written_files = HashSet::new();
+    written_files.insert(manifest_path);
+    let mut used_slugs: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+
+    for (req, dir_segments) in requests.iter().zip(planned_req_dirs.iter()) {
+        let mut rel_dir = PathBuf::from("requests");
+        for seg in dir_segments {
+            rel_dir.push(seg);
+        }
+        let rel_dir_str = path_to_slash_string(&rel_dir);
+        let abs_dir = resolve_safe_workspace_path(&canonical_root, &rel_dir_str)?;
+        ensure_dir_all_tracked(&abs_dir, tracker)?;
+
+        let dir_used = used_slugs.entry(rel_dir.clone()).or_default();
+        let raw_slug = build_request_slug(req);
+        let unique_slug = disambiguate_slug(dir_used, &raw_slug);
+        let req_rel = format!("{rel_dir_str}/{unique_slug}.req.json");
+        let req_path = resolve_safe_workspace_path(&canonical_root, &req_rel)?;
+
+        let mut normalized_req = req.clone();
+        normalized_req.id = req.id.trim().to_string();
+        normalized_req.directory_path = dir_segments.join("/");
+
+        atomic_write_bytes(
+            &req_path,
+            to_pretty_json_deterministic(&normalized_req)?.as_bytes(),
+            tracker,
+        )?;
+        written_files.insert(req_path);
+    }
+
+    cleanup_stale_request_tree(&requests_dir, &written_files, tracker)?;
+    Ok(())
+}
+
 /// Loads a workspace directory (either split directory layout or single-file monolithic
 /// `simmock.project.json`), enforcing path/symlink safety, secret hygiene, and single-file fault isolation.
 pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostError> {
@@ -609,11 +817,15 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
         let mut parse_errors = Vec::new();
         let proto_sources =
             load_manifest_proto_sources(&canonical_root, &project, &mut parse_errors)?;
+        let (requests, request_directories) =
+            load_split_requests(&canonical_root, &mut parse_errors)?;
         return Ok(WorkspaceLoadResult {
             project,
             parse_errors,
             proto_sources,
             layout: WorkspaceLayoutKind::MonolithicFile,
+            requests,
+            request_directories,
         });
     }
 
@@ -650,6 +862,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
     let scenarios = load_split_scenarios(&canonical_root, &mut parse_errors)?;
     let load_plans = load_split_load_plans(&canonical_root, &mut parse_errors)?;
     let assets_manifest = load_split_assets_manifest(&canonical_root, &mut parse_errors)?;
+    let (requests, request_directories) =
+        load_split_requests(&canonical_root, &mut parse_errors)?;
 
     validate_project_directory_paths(&manifest.directories, &apis)?;
     validate_assets_manifest_paths(&canonical_root, &assets_manifest)?;
@@ -674,6 +888,8 @@ pub fn load_workspace(root: &Path) -> Result<WorkspaceLoadResult, DesktopHostErr
         parse_errors,
         proto_sources,
         layout: WorkspaceLayoutKind::SplitDirectory,
+        requests,
+        request_directories,
     })
 }
 
@@ -854,10 +1070,13 @@ fn load_split_apis(
     let mut api_files = Vec::new();
     let mut visited_dirs = HashSet::new();
     visited_dirs.insert(canonical_apis_root.clone());
-    collect_recursive_api_files(
+    collect_recursive_files_with_suffix(
         canonical_root,
         &canonical_apis_root,
         &canonical_apis_root,
+        ".api.json",
+        Some(".stubs"),
+        "apis/",
         &mut visited_dirs,
         &mut api_files,
     )?;
@@ -931,6 +1150,160 @@ fn load_split_apis(
     });
 
     Ok(loaded.into_iter().map(|(_, _, api)| api).collect())
+}
+
+fn load_split_requests(
+    canonical_root: &Path,
+    parse_errors: &mut Vec<WorkspaceParseError>,
+) -> Result<(Vec<SavedRequestSpec>, Vec<String>), DesktopHostError> {
+    let Some(requests_dir) = resolve_optional_existing_dir(canonical_root, "requests")? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let canonical_requests_root = fs::canonicalize(&requests_dir).map_err(|err| {
+        DesktopHostError::io(
+            "无法解析工作区 requests 根目录",
+            "Failed to resolve workspace requests root directory",
+            err,
+        )
+    })?;
+
+    let mut request_directories = Vec::new();
+    if let Some(collection_path) =
+        resolve_optional_existing_file(canonical_root, "requests/collection.json")?
+    {
+        let rel = "requests/collection.json";
+        match read_and_parse_json_value(&collection_path, rel)
+            .and_then(|val| {
+                validate_no_smp_tokens_in_json(&val, rel)?;
+                serde_json::from_value::<RequestCollectionManifest>(val)
+                    .map_err(|err| invalid_json_error(rel, err))
+            })
+            .and_then(|manifest| {
+                let mut valid_dirs = Vec::new();
+                let mut seen = HashSet::new();
+                for dir in &manifest.directories {
+                    let segs = sanitize_logical_directory_segments(dir)?;
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    let joined = segs.join("/");
+                    if seen.insert(joined.clone()) {
+                        valid_dirs.push(joined);
+                    }
+                }
+                valid_dirs.sort();
+                Ok(valid_dirs)
+            }) {
+            Ok(dirs) => request_directories = dirs,
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel.to_string(),
+                    error: err,
+                });
+            }
+        }
+    }
+
+    let mut req_files = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    visited_dirs.insert(canonical_requests_root.clone());
+    collect_recursive_files_with_suffix(
+        canonical_root,
+        &canonical_requests_root,
+        &canonical_requests_root,
+        ".req.json",
+        None,
+        "requests/",
+        &mut visited_dirs,
+        &mut req_files,
+    )?;
+    req_files.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+    let mut requests = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for (rel_path, abs_path) in req_files {
+        let value = match read_and_parse_json_value(&abs_path, &rel_path) {
+            Ok(val) => val,
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel_path,
+                    error: err,
+                });
+                continue;
+            }
+        };
+        if let Err(err) = validate_no_smp_tokens_in_json(&value, &rel_path) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: err,
+            });
+            continue;
+        }
+        let mut req: SavedRequestSpec = match serde_json::from_value(value) {
+            Ok(spec) => spec,
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel_path.clone(),
+                    error: invalid_json_error(&rel_path, err),
+                });
+                continue;
+            }
+        };
+
+        let trimmed_id = req.id.trim().to_string();
+        if trimmed_id.is_empty() {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: DesktopHostError::invalid_input(
+                    "请求文件缺少非空 id 字段",
+                    "Request file is missing a non-empty id field",
+                ),
+            });
+            continue;
+        }
+        if !seen_ids.insert(trimmed_id.clone()) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: DesktopHostError::invalid_input(
+                    format!("检测到重复的请求 id `{trimmed_id}`"),
+                    format!("Duplicate saved request id `{trimmed_id}`"),
+                ),
+            });
+            continue;
+        }
+        req.id = trimmed_id;
+
+        match sanitize_logical_directory_segments(&req.directory_path) {
+            Ok(segs) => req.directory_path = segs.join("/"),
+            Err(err) => {
+                parse_errors.push(WorkspaceParseError {
+                    relative_path: rel_path,
+                    error: err,
+                });
+                continue;
+            }
+        }
+
+        if let Err(err) = validate_saved_request_secrets(&req, &rel_path) {
+            parse_errors.push(WorkspaceParseError {
+                relative_path: rel_path,
+                error: err,
+            });
+            continue;
+        }
+
+        requests.push(req);
+    }
+
+    requests.sort_by(|a, b| {
+        a.directory_path
+            .cmp(&b.directory_path)
+            .then_with(|| a.sort_order.cmp(&b.sort_order))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok((requests, request_directories))
 }
 
 fn load_stubs_from_dir(
@@ -1449,25 +1822,29 @@ fn collect_flat_files_with_suffix(
     Ok(files)
 }
 
-fn collect_recursive_api_files(
+#[allow(clippy::too_many_arguments)]
+fn collect_recursive_files_with_suffix(
     canonical_root: &Path,
-    canonical_apis_root: &Path,
+    canonical_scope_root: &Path,
     dir: &Path,
+    file_suffix: &str,
+    skip_dir_suffix: Option<&str>,
+    scope_label: &str,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), DesktopHostError> {
     let mut entries = Vec::new();
     for entry_res in fs::read_dir(dir).map_err(|err| {
         DesktopHostError::io(
-            format!("无法遍历 API 目录 `{}`", dir.display()),
-            format!("Failed to traverse API directory `{}`", dir.display()),
+            format!("无法遍历目录 `{}`", dir.display()),
+            format!("Failed to traverse directory `{}`", dir.display()),
             err,
         )
     })? {
         let entry = entry_res.map_err(|err| {
             DesktopHostError::io(
-                format!("无法读取 API 目录项 `{}`", dir.display()),
-                format!("Failed to read API directory entry `{}`", dir.display()),
+                format!("无法读取目录项 `{}`", dir.display()),
+                format!("Failed to read directory entry `{}`", dir.display()),
                 err,
             )
         })?;
@@ -1482,8 +1859,8 @@ fn collect_recursive_api_files(
             .unwrap_or_else(|_| path.display().to_string());
         let meta = fs::symlink_metadata(&path).map_err(|err| {
             DesktopHostError::io(
-                format!("无法读取 API 路径元数据 `{rel_path}`"),
-                format!("Failed to inspect API path metadata `{rel_path}`"),
+                format!("无法读取路径元数据 `{rel_path}`"),
+                format!("Failed to inspect path metadata `{rel_path}`"),
                 err,
             )
         })?;
@@ -1498,49 +1875,54 @@ fn collect_recursive_api_files(
             if path.is_dir() {
                 return Err(invalid_workspace_path_error(
                     format!(
-                        "检测到 API 目录下存在符号链接目录 `{rel_path}`，为防止循环递归或目录越界已拒绝"
+                        "检测到 {scope_label} 目录下存在符号链接目录 `{rel_path}`，为防止循环递归或目录越界已拒绝"
                     ),
                     format!(
-                        "Directory symlink `{rel_path}` inside apis/ is rejected to prevent recursive loops or directory escape"
+                        "Directory symlink `{rel_path}` inside {scope_label} is rejected to prevent recursive loops or directory escape"
                     ),
                 ));
             }
-            if path.is_file() && file_name.ends_with(".api.json") {
+            if path.is_file() && file_name.ends_with(file_suffix) {
                 out.push((rel_path, path));
             }
             continue;
         }
 
         if meta.is_dir() {
-            if file_name.ends_with(".stubs") {
-                continue;
+            if let Some(skip_suffix) = skip_dir_suffix {
+                if file_name.ends_with(skip_suffix) {
+                    continue;
+                }
             }
             let canonical_dir = fs::canonicalize(&path).map_err(|err| {
                 invalid_workspace_path_error(
-                    format!("无法解析 API 子目录 `{rel_path}`：{err}"),
-                    format!("Failed to resolve API subdirectory `{rel_path}`: {err}"),
+                    format!("无法解析子目录 `{rel_path}`：{err}"),
+                    format!("Failed to resolve subdirectory `{rel_path}`: {err}"),
                 )
             })?;
-            if !canonical_dir.starts_with(canonical_apis_root) {
+            if !canonical_dir.starts_with(canonical_scope_root) {
                 return Err(invalid_workspace_path_error(
-                    format!("检测到 API 子目录 `{rel_path}` 逃逸出 apis/ 根目录"),
-                    format!("API subdirectory `{rel_path}` escapes apis/ root directory"),
+                    format!("检测到子目录 `{rel_path}` 逃逸出 {scope_label} 根目录"),
+                    format!("Subdirectory `{rel_path}` escapes {scope_label} root directory"),
                 ));
             }
             if !visited_dirs.insert(canonical_dir) {
                 return Err(invalid_workspace_path_error(
-                    format!("检测到 API 目录循环引用 `{rel_path}`"),
-                    format!("Recursive API directory cycle detected at `{rel_path}`"),
+                    format!("检测到目录循环引用 `{rel_path}`"),
+                    format!("Recursive directory cycle detected at `{rel_path}`"),
                 ));
             }
-            collect_recursive_api_files(
+            collect_recursive_files_with_suffix(
                 canonical_root,
-                canonical_apis_root,
+                canonical_scope_root,
                 &path,
+                file_suffix,
+                skip_dir_suffix,
+                scope_label,
                 visited_dirs,
                 out,
             )?;
-        } else if meta.is_file() && file_name.ends_with(".api.json") {
+        } else if meta.is_file() && file_name.ends_with(file_suffix) {
             out.push((rel_path, path));
         }
     }
@@ -1634,6 +2016,229 @@ fn validate_datasources_secrets(datasources: &[DataSourceSpec]) -> Result<(), De
     let mut probe = create_default_project("probe", "probe", 8787);
     probe.bank.datasources = datasources.to_vec();
     validate_project_secrets(&probe).map_err(DesktopHostError::from)
+}
+
+const REQUEST_SENSITIVE_KEY_NAMES: [&str; 8] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "x-simmock-token",
+    "x-auth-token",
+    "x-access-token",
+];
+
+const REQUEST_SENSITIVE_KEY_SUBSTRINGS: [&str; 8] = [
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "credential",
+    "api-key",
+    "api_key",
+    "apikey",
+];
+
+const AUTH_SCHEME_PREFIXES: [&str; 5] = ["bearer", "basic", "token", "apikey", "digest"];
+
+fn request_secret_forbidden_error(zh: impl Into<String>, en: impl Into<String>) -> DesktopHostError {
+    DesktopHostError::new("desktop.request_secret_plaintext_forbidden", zh, en)
+}
+
+fn is_sensitive_request_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    REQUEST_SENSITIVE_KEY_NAMES.contains(&lower.as_str())
+        || REQUEST_SENSITIVE_KEY_SUBSTRINGS
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+fn strip_template_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with("${") {
+            let after_prefix = &rest[2..];
+            let mut depth = 1usize;
+            let mut consumed = None;
+            for (idx, ch) in after_prefix.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            consumed = Some(2 + idx + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(len) = consumed {
+                rest = &rest[len..];
+                continue;
+            }
+        } else if rest.starts_with("{{") {
+            if let Some(end_idx) = rest[2..].find("}}") {
+                rest = &rest[2 + end_idx + 2..];
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn strip_auth_scheme_prefixes(input: &str) -> String {
+    let mut current = input.trim_start();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut matched_len = None;
+        for scheme in AUTH_SCHEME_PREFIXES {
+            if let Some(after) = lower.strip_prefix(scheme) {
+                if after.is_empty() || after.starts_with(char::is_whitespace) {
+                    matched_len = Some(scheme.len());
+                    break;
+                }
+            }
+        }
+        let Some(len) = matched_len else {
+            break;
+        };
+        current = current[len..].trim_start();
+    }
+    current.trim().to_string()
+}
+
+fn has_pem_private_key(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("-----BEGIN") && upper.contains("PRIVATE KEY-----")
+}
+
+fn has_non_templated_bearer_literal(text: &str) -> bool {
+    let stripped = strip_template_placeholders(text);
+    let lower = stripped.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        if lower[i..].starts_with("bearer") {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let after = &lower[i + 6..];
+            if prev_ok && after.starts_with(char::is_whitespace) {
+                let tail = after.trim_start();
+                let token = tail
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
+                    .next()
+                    .unwrap_or("");
+                if !token.is_empty() {
+                    return true;
+                }
+            }
+        }
+        let ch = lower[i..].chars().next().unwrap_or_default();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn contains_smp_token_in_json(value: &Value) -> bool {
+    match value {
+        Value::String(s) => contains_raw_smp_token(s),
+        Value::Array(items) => items.iter().any(contains_smp_token_in_json),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| contains_raw_smp_token(k) || contains_smp_token_in_json(v)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Validates that a desktop-local [`SavedRequestSpec`] contains zero plaintext secrets,
+/// `smp_` tokens, PEM private keys, or non-templated sensitive header/param values.
+pub fn validate_saved_request_secrets(
+    req: &SavedRequestSpec,
+    display_rel: &str,
+) -> Result<(), DesktopHostError> {
+    let raw_val = serde_json::to_value(req).map_err(|err| {
+        DesktopHostError::internal(
+            format!("序列化请求用于安全校验失败：{err}"),
+            format!("Failed to serialize saved request for secret check: {err}"),
+        )
+    })?;
+    if contains_smp_token_in_json(&raw_val) {
+        return Err(request_secret_forbidden_error(
+            format!(
+                "请求 `{display_rel}` 中检测到明文 `smp_` 项目令牌，禁止落盘，请改用 `${{vars.TOKEN}}` 或系统钥匙串"
+            ),
+            format!(
+                "Plaintext `smp_` project token detected in `{display_rel}`; use `${{vars.TOKEN}}` or OS Keyring instead"
+            ),
+        ));
+    }
+
+    for (section_zh, section_en, items) in [
+        ("请求头", "header", &req.headers),
+        ("gRPC 元数据", "gRPC metadata", &req.grpc_metadata),
+        ("Query 参数", "query parameter", &req.params),
+    ] {
+        for item in items {
+            if !is_sensitive_request_key(&item.key) {
+                continue;
+            }
+            let stripped = strip_template_placeholders(&item.value);
+            let literal = strip_auth_scheme_prefixes(&stripped);
+            if !literal.is_empty() {
+                return Err(request_secret_forbidden_error(
+                    format!(
+                        "请求 `{display_rel}` 的敏感{section_zh} `{}` 包含明文凭据，禁止写入 `requests/`，请改用 `${{vars.*}}` 或 `{{{{ vars.* }}}}` 变量占位符",
+                        item.key.trim()
+                    ),
+                    format!(
+                        "Sensitive {section_en} `{}` in `{display_rel}` contains a plaintext secret; use `${{vars.*}}` or `{{{{ vars.* }}}}` placeholders instead",
+                        item.key.trim()
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (field_zh, field_en, text) in [
+        ("URL", "URL", &req.url),
+        ("请求体", "body", &req.body_text),
+        ("GraphQL 变量", "GraphQL variables", &req.graphql_variables),
+        ("gRPC 消息体", "gRPC message", &req.grpc_message_json),
+        ("WebSocket 消息", "WebSocket payload", &req.ws_send_text),
+    ] {
+        if has_pem_private_key(text) {
+            return Err(request_secret_forbidden_error(
+                format!(
+                    "请求 `{display_rel}` 的{field_zh}包含 PEM 私钥明文，禁止写入 `requests/`，请改用 `${{vars.*}}` 变量占位符"
+                ),
+                format!(
+                    "Plaintext PEM private key detected in {field_en} of `{display_rel}`; use `${{vars.*}}` placeholders instead"
+                ),
+            ));
+        }
+        if has_non_templated_bearer_literal(text) {
+            return Err(request_secret_forbidden_error(
+                format!(
+                    "请求 `{display_rel}` 的{field_zh}包含明文 `Bearer` 令牌，禁止写入 `requests/`，请改用 `${{vars.*}}` 变量占位符"
+                ),
+                format!(
+                    "Plaintext `Bearer` token detected in {field_en} of `{display_rel}`; use `${{vars.*}}` placeholders instead"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_no_smp_tokens_in_json(value: &Value, display_rel: &str) -> Result<(), DesktopHostError> {
@@ -1790,6 +2395,28 @@ fn build_api_slug(api: &ApiSpec) -> String {
         api.name.trim()
     };
     slugify_filename(&format!("{method_part}-{path_or_name}"), "api")
+}
+
+fn build_request_slug(req: &SavedRequestSpec) -> String {
+    let method_part = if req.method.trim().is_empty() {
+        match req.protocol {
+            ProtocolKind::Http => "http",
+            ProtocolKind::Graphql => "graphql",
+            ProtocolKind::Sse => "sse",
+            ProtocolKind::Websocket => "ws",
+            ProtocolKind::Grpc => "grpc",
+        }
+    } else {
+        req.method.trim()
+    };
+    let label = if !req.name.trim().is_empty() {
+        req.name.trim()
+    } else if !req.url.trim().is_empty() {
+        req.url.trim()
+    } else {
+        req.id.trim()
+    };
+    slugify_filename(&format!("{method_part}-{label}"), "request")
 }
 
 fn slugify_filename(raw: &str, fallback: &str) -> String {
@@ -2035,41 +2662,58 @@ fn cleanup_stale_api_tree(
     keep: &HashSet<PathBuf>,
     tracker: Option<&SelfWriteTracker>,
 ) -> Result<(), DesktopHostError> {
-    cleanup_stale_api_dir_recursive(apis_root, apis_root, keep, tracker)
+    cleanup_stale_managed_dir_recursive(apis_root, apis_root, keep, tracker, &|dir, name| {
+        let in_stubs_dir = dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(".stubs"));
+        name.ends_with(".api.json")
+            || (in_stubs_dir && (name.ends_with(".meta.json") || name.contains(".template.")))
+    })
 }
 
-fn cleanup_stale_api_dir_recursive(
-    apis_root: &Path,
-    dir: &Path,
+fn cleanup_stale_request_tree(
+    requests_root: &Path,
     keep: &HashSet<PathBuf>,
     tracker: Option<&SelfWriteTracker>,
 ) -> Result<(), DesktopHostError> {
+    cleanup_stale_managed_dir_recursive(requests_root, requests_root, keep, tracker, &|_dir, name| {
+        name.ends_with(".req.json")
+    })
+}
+
+fn cleanup_stale_managed_dir_recursive<F>(
+    tree_root: &Path,
+    dir: &Path,
+    keep: &HashSet<PathBuf>,
+    tracker: Option<&SelfWriteTracker>,
+    is_managed: &F,
+) -> Result<(), DesktopHostError>
+where
+    F: Fn(&Path, &str) -> bool,
+{
     if !dir.is_dir() {
         return Ok(());
     }
-    let in_stubs_dir = dir
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().ends_with(".stubs"));
 
     for entry_res in fs::read_dir(dir).map_err(|err| {
         DesktopHostError::io(
-            format!("无法遍历 API 目录进行清理 `{}`", dir.display()),
-            format!("Failed to scan API directory for cleanup `{}`", dir.display()),
+            format!("无法遍历目录进行清理 `{}`", dir.display()),
+            format!("Failed to scan directory for cleanup `{}`", dir.display()),
             err,
         )
     })? {
         let entry = entry_res.map_err(|err| {
             DesktopHostError::io(
-                "读取 API 目录项失败",
-                "Failed to read API directory entry during cleanup",
+                "读取目录项失败",
+                "Failed to read directory entry during cleanup",
                 err,
             )
         })?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path).map_err(|err| {
             DesktopHostError::io(
-                "检查 API 文件元数据失败",
-                "Failed to inspect API file metadata during cleanup",
+                "检查文件元数据失败",
+                "Failed to inspect file metadata during cleanup",
                 err,
             )
         })?;
@@ -2077,20 +2721,18 @@ fn cleanup_stale_api_dir_recursive(
             continue;
         }
         if meta.is_dir() {
-            cleanup_stale_api_dir_recursive(apis_root, &path, keep, tracker)?;
+            cleanup_stale_managed_dir_recursive(tree_root, &path, keep, tracker, is_managed)?;
         } else if meta.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let is_managed = name.ends_with(".api.json")
-                || (in_stubs_dir && (name.ends_with(".meta.json") || name.contains(".template.")));
-            if is_managed && !keep.contains(&path) {
+            if is_managed(dir, &name) && !keep.contains(&path) {
                 if let Some(t) = tracker {
                     t.record_write(dir);
                     t.record_write(&path);
                 }
                 fs::remove_file(&path).map_err(|err| {
                     DesktopHostError::io(
-                        format!("清理陈旧 API/Stub 文件失败 `{}`", path.display()),
-                        format!("Failed to remove stale API/Stub file `{}`", path.display()),
+                        format!("清理陈旧文件失败 `{}`", path.display()),
+                        format!("Failed to remove stale file `{}`", path.display()),
                         err,
                     )
                 })?;
@@ -2101,7 +2743,7 @@ fn cleanup_stale_api_dir_recursive(
         }
     }
 
-    if dir != apis_root {
+    if dir != tree_root {
         let is_empty = fs::read_dir(dir)
             .map(|mut it| it.next().is_none())
             .unwrap_or(false);
@@ -2448,6 +3090,7 @@ mod tests {
                             interval_push: Some(WsIntervalPushSpec {
                                 enabled: true,
                                 interval_ms: 1000,
+                                frame_type: WsFrameType::Text,
                                 payload: "{\"tick\":1}".to_string(),
                             }),
                         }),
@@ -3230,5 +3873,245 @@ mod tests {
         let err = load_workspace(&ws_mono_api)
             .expect_err("monolithic load must reject traversal in api.directory_path");
         assert_eq!(err.code, "desktop.invalid_workspace_path");
+    }
+
+    fn make_saved_request(id: &str, name: &str, protocol: ProtocolKind) -> SavedRequestSpec {
+        SavedRequestSpec {
+            id: id.to_string(),
+            name: name.to_string(),
+            directory_path: String::new(),
+            sort_order: 0,
+            protocol,
+            method: match protocol {
+                ProtocolKind::Graphql | ProtocolKind::Grpc => "POST".to_string(),
+                _ => "GET".to_string(),
+            },
+            url: "https://api.example.com/v1/orders".to_string(),
+            params: vec![RequestKvItem {
+                key: "page".to_string(),
+                value: "1".to_string(),
+                enabled: true,
+                description: "Page index".to_string(),
+            }],
+            headers: vec![RequestKvItem {
+                key: "Authorization".to_string(),
+                value: "Bearer ${vars.API_TOKEN}".to_string(),
+                enabled: true,
+                description: String::new(),
+            }],
+            body_mode: RequestBodyMode::Json,
+            body_text: r#"{"ok":true}"#.to_string(),
+            graphql_query: "query { orders { id } }".to_string(),
+            graphql_variables: r#"{"limit":10}"#.to_string(),
+            graphql_operation_name: "Orders".to_string(),
+            grpc_service: "orders.OrderService".to_string(),
+            grpc_method: "GetOrder".to_string(),
+            grpc_call_type: GrpcCallType::Unary,
+            grpc_message_json: r#"{"id":"ord-1"}"#.to_string(),
+            grpc_metadata: vec![RequestKvItem {
+                key: "x-api-key".to_string(),
+                value: "{{ vars.GRPC_KEY }}".to_string(),
+                enabled: true,
+                description: String::new(),
+            }],
+            ws_send_text: r#"{"action":"ping"}"#.to_string(),
+            ws_frame_type: WsFrameType::Text,
+            assertions: vec![AssertionSpec {
+                target: "status".to_string(),
+                operator: MatchOperator::EqualTo,
+                expected: Some(json!(200)),
+            }],
+            description: "Sample request".to_string(),
+        }
+    }
+
+    #[test]
+    fn saved_requests_five_protocol_round_trip_and_stale_cleanup() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("ws-requests");
+        let project = create_default_project("req-ws", "Request WS", 9000);
+        save_workspace(&root, &project, None).expect("save base workspace");
+
+        // Legacy workspace without requests/ loads cleanly with empty collections.
+        let initial = load_workspace(&root).expect("load legacy workspace without requests");
+        assert!(initial.requests.is_empty());
+        assert!(initial.request_directories.is_empty());
+        assert!(initial.parse_errors.is_empty());
+
+        let mut http_req = make_saved_request("req-http", "Get Orders", ProtocolKind::Http);
+        http_req.directory_path = "orders/v1".to_string();
+        http_req.sort_order = 1;
+
+        let mut gql_req = make_saved_request("req-gql", "GQL Query", ProtocolKind::Graphql);
+        gql_req.directory_path = "orders/v1".to_string();
+        gql_req.sort_order = 2;
+
+        let mut sse_req = make_saved_request("req-sse", "Order Stream", ProtocolKind::Sse);
+        sse_req.directory_path = "realtime".to_string();
+
+        let mut ws_req = make_saved_request("req-ws", "WS Channel", ProtocolKind::Websocket);
+        ws_req.directory_path = "realtime".to_string();
+
+        let grpc_req = make_saved_request("req-grpc", "gRPC Call", ProtocolKind::Grpc);
+
+        let tracker = SelfWriteTracker::new(std::time::Duration::from_millis(200));
+        save_workspace_requests(
+            &root,
+            &[
+                http_req.clone(),
+                gql_req.clone(),
+                sse_req.clone(),
+                ws_req.clone(),
+                grpc_req.clone(),
+            ],
+            &[
+                "orders/v1".to_string(),
+                "realtime".to_string(),
+                "empty-folder".to_string(),
+            ],
+            Some(&tracker),
+        )
+        .expect("save five-protocol requests");
+
+        assert!(root.join("requests/collection.json").is_file());
+        assert!(root.join("requests/orders/v1").is_dir());
+
+        let loaded = load_workspace(&root).expect("load workspace with requests");
+        assert!(loaded.parse_errors.is_empty());
+        assert_eq!(
+            loaded.request_directories,
+            vec![
+                "empty-folder".to_string(),
+                "orders/v1".to_string(),
+                "realtime".to_string()
+            ]
+        );
+        assert_eq!(loaded.requests.len(), 5);
+        assert!(loaded.requests.contains(&http_req));
+        assert!(loaded.requests.contains(&gql_req));
+        assert!(loaded.requests.contains(&sse_req));
+        assert!(loaded.requests.contains(&ws_req));
+        assert!(loaded.requests.contains(&grpc_req));
+
+        // Remove `realtime` requests and verify stale files and empty subdirs are cleaned up.
+        save_workspace_requests(
+            &root,
+            &[http_req, grpc_req],
+            &["orders/v1".to_string()],
+            None,
+        )
+        .expect("save pruned requests");
+        assert!(!root.join("requests/realtime").exists());
+        let reloaded = load_workspace(&root).expect("reload pruned requests");
+        assert_eq!(reloaded.requests.len(), 2);
+        assert_eq!(reloaded.request_directories, vec!["orders/v1".to_string()]);
+    }
+
+    #[test]
+    fn monolithic_workspace_loads_sibling_requests_and_isolates_corrupt_req_file() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("ws-mono-requests");
+        fs::create_dir_all(&root).expect("mkdir");
+        let mono_project = create_default_project("mono", "Mono", 9001);
+        fs::write(
+            root.join("simmock.project.json"),
+            to_pretty_json_deterministic(&mono_project).expect("json"),
+        )
+        .expect("write mono project");
+
+        let req = make_saved_request("req-1", "Healthy Request", ProtocolKind::Http);
+        save_workspace_requests(&root, std::slice::from_ref(&req), &["smoke".to_string()], None)
+            .expect("save requests alongside mono project");
+
+        fs::write(root.join("requests/broken.req.json"), "{ invalid json").expect("write broken");
+
+        let loaded = load_workspace(&root).expect("mono workspace load succeeds with isolation");
+        assert_eq!(loaded.layout, WorkspaceLayoutKind::MonolithicFile);
+        assert_eq!(loaded.requests, vec![req]);
+        assert_eq!(loaded.request_directories, vec!["smoke".to_string()]);
+        assert_eq!(loaded.parse_errors.len(), 1);
+        assert_eq!(loaded.parse_errors[0].relative_path, "requests/broken.req.json");
+    }
+
+    #[test]
+    fn saved_requests_secret_gating_blocks_plaintext_and_allows_templates() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("ws-req-secrets");
+        let project = create_default_project("sec-req", "Secret Req", 9002);
+        save_workspace(&root, &project, None).expect("save base workspace");
+
+        // 1. Raw Bearer secret in Authorization header.
+        let mut bad_auth = make_saved_request("req-bad-auth", "Bad Auth", ProtocolKind::Http);
+        bad_auth.headers = vec![RequestKvItem {
+            key: "Authorization".to_string(),
+            value: "Bearer secret123".to_string(),
+            enabled: true,
+            description: String::new(),
+        }];
+        let err = save_workspace_requests(&root, &[bad_auth], &[], None)
+            .expect_err("must reject raw Bearer token");
+        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+
+        // 2. Raw X-Api-Key literal.
+        let mut bad_apikey = make_saved_request("req-bad-key", "Bad Key", ProtocolKind::Http);
+        bad_apikey.headers = vec![RequestKvItem {
+            key: "X-Api-Key".to_string(),
+            value: "sk-abc-plaintext".to_string(),
+            enabled: true,
+            description: String::new(),
+        }];
+        let err = save_workspace_requests(&root, &[bad_apikey], &[], None)
+            .expect_err("must reject raw X-Api-Key");
+        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+
+        // 3. Raw smp_ token in body.
+        let mut bad_smp = make_saved_request("req-bad-smp", "Bad SMP", ProtocolKind::Http);
+        bad_smp.body_text = r#"{"token":"smp_live_123456"}"#.to_string();
+        let err = save_workspace_requests(&root, &[bad_smp], &[], None)
+            .expect_err("must reject raw smp_ token");
+        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+
+        // 4. PEM private key in body.
+        let mut bad_pem = make_saved_request("req-bad-pem", "Bad PEM", ProtocolKind::Http);
+        bad_pem.body_text = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+            .to_string();
+        let err = save_workspace_requests(&root, &[bad_pem], &[], None)
+            .expect_err("must reject PEM private key");
+        assert_eq!(err.code, "desktop.request_secret_plaintext_forbidden");
+
+        // 5. Templated placeholders (${vars.*} and {{ vars.* }}) are allowed.
+        let clean = make_saved_request("req-clean", "Clean Templated", ProtocolKind::Http);
+        save_workspace_requests(&root, &[clean], &[], None)
+            .expect("templated auth headers must be allowed");
+    }
+
+    #[test]
+    fn saved_requests_reject_path_traversal_and_symlink_escape() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let root = temp.path().join("ws-req-traversal");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let project = create_default_project("trav", "Traversal", 9003);
+        save_workspace(&root, &project, None).expect("save base workspace");
+
+        let mut bad_req = make_saved_request("req-trav", "Traversal", ProtocolKind::Http);
+        bad_req.directory_path = "../escape".to_string();
+        let err = save_workspace_requests(&root, &[bad_req], &[], None)
+            .expect_err("must reject ../escape in directory_path");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
+
+        let err = save_workspace_requests(&root, &[], &["../escape".to_string()], None)
+            .expect_err("must reject ../escape in request_directories");
+        assert_eq!(err.code, "desktop.invalid_workspace_path");
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join("requests")).expect("mkdir requests");
+            std::os::unix::fs::symlink(&outside, root.join("requests/escape-link"))
+                .expect("create escaping dir symlink");
+            let err = load_workspace(&root)
+                .expect_err("must reject symlink directory inside requests/");
+            assert_eq!(err.code, "desktop.invalid_workspace_path");
+        }
     }
 }

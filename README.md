@@ -37,11 +37,14 @@
 ### 快捷启动脚本
 
 ```bash
-# 启动原生 Tauri 桌面工作台（前端 Vite HMR @ 127.0.0.1:5173 + Rust 宿主）
+# 启动原生 Tauri 桌面工作台（前端 Vite HMR @ 127.0.0.1:5273 + Rust 宿主）
 ./scripts/dev-desktop.sh
 
 # 启动纯浏览器预览模式（内置零写盘内存 Demo 适配器，便于纯 UI 迭代）
 ./scripts/dev-web.sh
+
+# 端口可用 DESKTOP_PORT 覆盖；默认 5273 与 simmock-server 前端 5173 错开，
+# 因此 server 与 desktop 两套开发环境可以同时启动、互不冲突。
 ```
 
 ### 前端类型检查、单元测试与生产构建

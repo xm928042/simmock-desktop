@@ -333,6 +333,7 @@ pub fn run() {
             commands::workspace_open,
             commands::workspace_create,
             commands::workspace_save,
+            commands::workspace_save_requests,
             commands::workspace_close,
             commands::workspace_get_snapshot,
             commands::workspace_set_active_env,
