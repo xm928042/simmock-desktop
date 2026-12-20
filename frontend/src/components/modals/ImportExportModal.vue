@@ -72,6 +72,7 @@ const IMPORT_FORMATS: Array<{ value: ImportFormatSelection; labelKey: string }> 
   { value: 'curl', labelKey: 'importExport.formatCurl' },
   { value: 'har', labelKey: 'importExport.formatHar' },
   { value: 'proto', labelKey: 'importExport.formatProto' },
+  { value: 'websocat', labelKey: 'importExport.formatWebsocat' },
 ]
 
 const EXPORT_FORMATS: Array<{ value: ExportFormatInput; labelKey: string; ext: string }> = [

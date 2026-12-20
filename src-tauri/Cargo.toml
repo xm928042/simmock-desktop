@@ -13,11 +13,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "62462f59810e0bf1bf579609bf5a1e8ae251c068" }
-simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "62462f59810e0bf1bf579609bf5a1e8ae251c068" }
-simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "62462f59810e0bf1bf579609bf5a1e8ae251c068" }
-simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "62462f59810e0bf1bf579609bf5a1e8ae251c068" }
-simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "62462f59810e0bf1bf579609bf5a1e8ae251c068" }
+simmock-faker = { git = "https://github.com/xm928042/simmock-core.git", rev = "ec9d0fcb866a8430ed8a4027fbc05e59c4e33d46" }
+simmock-template = { git = "https://github.com/xm928042/simmock-core.git", rev = "ec9d0fcb866a8430ed8a4027fbc05e59c4e33d46" }
+simmock-matcher = { git = "https://github.com/xm928042/simmock-core.git", rev = "ec9d0fcb866a8430ed8a4027fbc05e59c4e33d46" }
+simmock-protocol = { git = "https://github.com/xm928042/simmock-core.git", rev = "ec9d0fcb866a8430ed8a4027fbc05e59c4e33d46" }
+simmock-runner = { git = "https://github.com/xm928042/simmock-core.git", rev = "ec9d0fcb866a8430ed8a4027fbc05e59c4e33d46" }
 
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"

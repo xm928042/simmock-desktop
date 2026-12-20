@@ -25,6 +25,7 @@ use simmock_protocol::{
     environment_canonical_sha256, export_api_to_curl, export_native_json, export_openapi_json,
     export_openapi_yaml, export_postman_collection, export_proto, import_auto, import_curl,
     import_har, import_native_json, import_openapi, import_postman_collection, import_proto,
+    import_websocat,
     load_plan_canonical_sha256, scenario_canonical_sha256, validate_project_json_secrets,
     validate_project_secrets, ApiSpec, AssertionSpec, AssetKind, AssetManifestEntry,
     BankVariableScope, DataSourceSpec, EnvironmentScope, EnvironmentSpec, GrpcCallType,
@@ -2249,6 +2250,7 @@ impl DesktopHostRuntime {
             Some(ImportFormat::Curl) => import_curl(content, &opts),
             Some(ImportFormat::Har) => import_har(content, &opts),
             Some(ImportFormat::Proto) => import_proto(content, &opts),
+            Some(ImportFormat::Websocat) => import_websocat(content, &opts),
         };
         res.map_err(DesktopHostError::from)
     }
@@ -4878,6 +4880,19 @@ service Greeter {
             .expect("import curl");
         assert_eq!(curl_report.format, ImportFormat::Curl);
         assert_eq!(curl_report.project.apis.len(), 1);
+
+        // 2b. Import websocat command (explicit & auto-detect).
+        let ws_cmd = "websocat 'ws://localhost:8080/ws/chat?token=secret_val&room=vip'";
+        let ws_explicit = runtime
+            .import_content(ws_cmd, Some(ImportFormat::Websocat), None)
+            .expect("import websocat explicit");
+        assert_eq!(ws_explicit.format, ImportFormat::Websocat);
+        assert_eq!(ws_explicit.project.apis[0].examples[0].delay_strategy, "fixed");
+        assert!(!ws_explicit.project.apis[0].examples[0].match_query.contains_key("token"));
+        let ws_auto = runtime
+            .import_content(ws_cmd, None, None)
+            .expect("import websocat auto");
+        assert_eq!(ws_auto.format, ImportFormat::Websocat);
 
         // 3. Helpers: preview_template, templatize_payload, compute_schema_diff.
         let rendered = runtime
