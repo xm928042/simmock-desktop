@@ -106,22 +106,6 @@ impl DesktopHostError {
         )
     }
 
-    /// Creates a `"desktop.load_confirm_required"` error gating high-RPS non-loopback load tests.
-    #[must_use]
-    pub fn load_confirm_required(target: impl AsRef<str>, estimated_rps: u64) -> Self {
-        let target = scrub_sensitive_text(target.as_ref());
-        let target_en = sanitize_ascii(&target);
-        Self::new(
-            "desktop.load_confirm_required",
-            format!(
-                "压测目标 `{target}` 非本机环回地址且预计峰值达到 {estimated_rps} RPS，请二次确认后再启动"
-            ),
-            format!(
-                "Load target `{target_en}` is non-loopback with estimated peak {estimated_rps} RPS; explicit confirmation is required"
-            ),
-        )
-    }
-
     /// Converts this error into a core [`BilingualError`].
     #[must_use]
     pub fn to_bilingual(&self) -> BilingualError {
@@ -615,8 +599,5 @@ mod tests {
             DesktopHostError::io("读取失败", "Read failed", "permission denied").code,
             "desktop.io_error"
         );
-        let confirm = DesktopHostError::load_confirm_required("https://api.example.com", 2500);
-        assert_eq!(confirm.code, "desktop.load_confirm_required");
-        assert!(confirm.message_en.contains("2500 RPS"));
     }
 }

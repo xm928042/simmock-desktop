@@ -2421,8 +2421,7 @@ export function createBrowserDemoTransport(): HostTransport {
         return cloneDeep(entry.snapshot)
       }
 
-      case HOST_IPC_COMMANDS.secretSet:
-      case 'set_secret': {
+      case HOST_IPC_COMMANDS.secretSet: {
         const scope = String(args.scope ?? '').trim()
         const key = String(args.key ?? '').trim()
         const value = String(args.value ?? '')
@@ -2438,23 +2437,20 @@ export function createBrowserDemoTransport(): HostTransport {
         return false
       }
 
-      case HOST_IPC_COMMANDS.secretDelete:
-      case 'delete_secret': {
+      case HOST_IPC_COMMANDS.secretDelete: {
         const scope = String(args.scope ?? '').trim()
         const key = String(args.key ?? '').trim()
         secretsVault.get(scope)?.delete(key)
         return undefined
       }
 
-      case HOST_IPC_COMMANDS.secretListKeys:
-      case 'list_secret_keys': {
+      case HOST_IPC_COMMANDS.secretListKeys: {
         const scope = String(args.scope ?? '').trim()
         const bucket = secretsVault.get(scope)
         return bucket ? Array.from(bucket.keys()).sort() : []
       }
 
-      case HOST_IPC_COMMANDS.secretHas:
-      case 'has_secret': {
+      case HOST_IPC_COMMANDS.secretHas: {
         const scope = String(args.scope ?? '').trim()
         const key = String(args.key ?? '').trim()
         return Boolean(secretsVault.get(scope)?.has(key))

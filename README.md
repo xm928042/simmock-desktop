@@ -16,7 +16,7 @@
   - 应用私有 SQLite（WAL 模式）仅用于高速搜索索引缓存、实时流量与请求日志、Stub 快照历史（最多保留 50 份）及三路同步基线。
 - **独立轻量压测子进程隔离**：
   - 高并发性能压测通过独立 Rust 子进程 `simmock-cli worker --stdio-ipc` 执行，隔离 CPU/内存与连接池资源，确保桌面 UI 与本地 Mock 服务持续流畅；工作区目录与计划模型亦直接兼容 `simmock-cli load --remote-workers` 分布式集群压测与 `simmock-cli worker --grpc-listen` 无头节点。
-- **全新自研类 Postman 五区工作台前端 (`frontend/`)**：
+- **全新自研 SimMock 五区工作台前端 (`frontend/`)**：
   - 采用 **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor**，100% 原生自研轻量组件，无重型第三方 UI 框架包袱。
   - **多协议调试与动态 Mock 融合工作台 (`Collections`)**：支持 HTTP / GraphQL / SSE / WebSocket / gRPC 全协议调试、Stub 分身规则与模板预览、`Schema Diff` 及一键 `Templatize`。
   - **双轨环境与三路同步冲突对比 (`Environment Manager` & `Sync & History`)**：区分 `Local`（个人）与 `Server`（团队）环境作用域；支持与 SimMock Server 进行五态三路哈希对比、行级 Diff 裁决（保留本地 / 采用远端）及原子的 `sync_commit_resolution` 基线推进，默认跳过个人 `Local` 环境并强制保护 `managed_by_server` 服务端只读数据源预设。

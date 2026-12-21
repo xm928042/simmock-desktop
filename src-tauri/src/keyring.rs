@@ -281,23 +281,6 @@ impl KeyringVault {
         Ok(None)
     }
 
-    /// Exports all secrets within a single `scope` for controlled worker child-process injection.
-    #[allow(dead_code)]
-    pub(crate) fn export_scope_for_worker(
-        &self,
-        scope: &str,
-    ) -> Result<BTreeMap<String, String>, DesktopHostError> {
-        validate_component("scope", scope)?;
-        let keys = self.list_secret_keys(scope);
-        let mut resolved = BTreeMap::new();
-        for key in keys {
-            if let Some(value) = self.get_secret_raw(scope, &key)? {
-                resolved.insert(key, value);
-            }
-        }
-        Ok(resolved)
-    }
-
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, VaultState>, DesktopHostError> {
         self.inner.lock().map_err(|_| {
             DesktopHostError::internal(
@@ -783,16 +766,6 @@ mod tests {
                 .get_secret_raw("checkout-core", "ds-orders-mysql")
                 .expect("read secret"),
             Some("s3cr3t-db-pass".to_string())
-        );
-
-        // Export scope for worker returns only that scope's secrets.
-        let exported = reloaded
-            .export_scope_for_worker("checkout-core")
-            .expect("export scope");
-        assert_eq!(exported.len(), 1);
-        assert_eq!(
-            exported.get("ds-orders-mysql").map(String::as_str),
-            Some("s3cr3t-db-pass")
         );
     }
 

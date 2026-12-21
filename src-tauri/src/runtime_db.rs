@@ -659,17 +659,6 @@ impl RuntimeDb {
         rows.into_iter().map(parse_workspace_row).collect()
     }
 
-    /// Deletes a workspace and cascades deletion to all child tables.
-    pub async fn delete_workspace(&self, workspace_id: &str) -> Result<bool, DesktopHostError> {
-        let result = sqlx::query("DELETE FROM workspaces WHERE id = ?")
-            .bind(workspace_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| db_error("删除工作区失败", "Failed to delete workspace", err))?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
     /// Updates only the project manifest metadata (`project_code`, `name`, `updated_at`) for an
     /// existing workspace without touching `local_port_override`, `active_env_slug`,
     /// `last_sync_hashes_json`, or remote server bindings.
@@ -936,17 +925,6 @@ impl RuntimeDb {
     // -------------------------------------------------------------------------
     // Search Index
     // -------------------------------------------------------------------------
-
-    /// Transactionally rebuilds `search_index` entries for APIs, Stubs, Scenarios, LoadPlans,
-    /// DataSources, BankOperations, and Environments in `project`.
-    pub async fn rebuild_search_index(
-        &self,
-        workspace_id: &str,
-        project: &SimMockProjectEnvelope,
-    ) -> Result<usize, DesktopHostError> {
-        self.rebuild_search_index_with_requests(workspace_id, project, &[])
-            .await
-    }
 
     /// Transactionally rebuilds `search_index` entries for `project` entities plus desktop-local
     /// `requests` (`entity_kind = "request"`).
@@ -1268,33 +1246,6 @@ impl RuntimeDb {
             .await
             .map_err(|err| db_error("清空流量日志失败", "Failed to clear request logs", err))?;
         Ok(res.rows_affected())
-    }
-
-    /// Prunes traffic logs for `workspace_id` exceeding `retention_days` or `max_rows`.
-    pub async fn prune_request_logs(
-        &self,
-        workspace_id: &str,
-        max_rows: usize,
-        retention_days: i64,
-    ) -> Result<u64, DesktopHostError> {
-        let mut tx = self
-            .begin_write_tx(
-                "开启日志裁剪事务失败",
-                "Failed to begin request log prune transaction",
-            )
-            .await?;
-
-        let deleted = prune_request_logs_tx(&mut tx, workspace_id, max_rows, retention_days).await?;
-
-        tx.commit().await.map_err(|err| {
-            db_error(
-                "提交日志裁剪事务失败",
-                "Failed to commit request log prune transaction",
-                err,
-            )
-        })?;
-
-        Ok(deleted)
     }
 
     // -------------------------------------------------------------------------
@@ -2969,7 +2920,7 @@ mod tests {
         assert_eq!(all.len(), 1);
 
         // Populate all 4 child tables.
-        db.rebuild_search_index("ws-alpha", &sample_project())
+        db.rebuild_search_index_with_requests("ws-alpha", &sample_project(), &[])
             .await
             .expect("rebuild search index");
         db.insert_request_log(
@@ -3011,8 +2962,18 @@ mod tests {
         .await
         .expect("save load report");
 
-        assert!(db.delete_workspace("ws-alpha").await.expect("delete workspace"));
-        assert!(!db.delete_workspace("ws-alpha").await.expect("delete again"));
+        let del = sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind("ws-alpha")
+            .execute(&db.pool)
+            .await
+            .expect("delete workspace");
+        assert_eq!(del.rows_affected(), 1);
+        let del_again = sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind("ws-alpha")
+            .execute(&db.pool)
+            .await
+            .expect("delete again");
+        assert_eq!(del_again.rows_affected(), 0);
 
         // Verify CASCADE deleted every child row across all 4 tables.
         for table in [
@@ -3042,7 +3003,7 @@ mod tests {
 
         let project = sample_project();
         let indexed = db
-            .rebuild_search_index("ws-search", &project)
+            .rebuild_search_index_with_requests("ws-search", &project, &[])
             .await
             .expect("rebuild index");
         // 2 apis + 2 stubs + 1 scenario + 1 load_plan + 1 datasource + 1 bank_op + 1 env = 9
@@ -3092,7 +3053,7 @@ mod tests {
         let mut smaller_project = project;
         smaller_project.scenarios.clear();
         let rebuilt_count = db
-            .rebuild_search_index("ws-search", &smaller_project)
+            .rebuild_search_index_with_requests("ws-search", &smaller_project, &[])
             .await
             .expect("rebuild smaller index");
         assert_eq!(rebuilt_count, 8);
@@ -3674,10 +3635,11 @@ mod tests {
         assert_eq!(trunc_row.response_preview, r#"{"api_key": "[REDACTED]"#);
 
         // 3. Overflow-safe retention_days (i64::MAX must not panic and keeps recent rows).
-        let pruned = db
-            .prune_request_logs("ws-hard", 100, i64::MAX)
+        let mut tx = db.begin_write_tx("tx", "tx").await.expect("begin tx");
+        let pruned = prune_request_logs_tx(&mut tx, "ws-hard", 100, i64::MAX)
             .await
             .expect("prune with i64::MAX retention_days must not panic");
+        tx.commit().await.expect("commit tx");
         assert_eq!(pruned, 0);
 
         // Saturating huge offset must return empty slice cleanly instead of wrapping to 0.

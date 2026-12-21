@@ -322,7 +322,6 @@ test('zh-CN and en-US i18n dictionaries have 100% symmetrical keys and non-empty
     'importExport.',
     'parseErrors.',
     'settings.',
-    'placeholder.',
     'topbar.',
     'editor.',
     'modals.',

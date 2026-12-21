@@ -35,8 +35,6 @@ export const SLA_METRICS = [
   'total_requests',
 ] as const
 
-export type SlaMetricName = (typeof SLA_METRICS)[number]
-
 export const SLA_OPERATORS: readonly SlaOperator[] = ['lt', 'lte', 'gt', 'gte', 'eq'] as const
 
 export const LOAD_PROFILE_MODES: readonly LoadProfileMode[] = [

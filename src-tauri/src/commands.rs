@@ -970,42 +970,6 @@ pub async fn secret_has(
     run_secret_has(vault.inner().clone(), scope, key).await
 }
 
-#[tauri::command]
-pub async fn set_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-    value: String,
-) -> Result<bool, DesktopHostError> {
-    run_secret_set(vault.inner().clone(), scope, key, value).await
-}
-
-#[tauri::command]
-pub async fn delete_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-) -> Result<(), DesktopHostError> {
-    run_secret_delete(vault.inner().clone(), scope, key).await
-}
-
-#[tauri::command]
-pub async fn list_secret_keys(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-) -> Result<Vec<String>, DesktopHostError> {
-    run_secret_list_keys(vault.inner().clone(), scope).await
-}
-
-#[tauri::command]
-pub async fn has_secret(
-    vault: State<'_, KeyringVault>,
-    scope: String,
-    key: String,
-) -> Result<bool, DesktopHostError> {
-    run_secret_has(vault.inner().clone(), scope, key).await
-}
-
 // =============================================================================
 // Platform, Window, Dialog & Tray Commands
 // =============================================================================

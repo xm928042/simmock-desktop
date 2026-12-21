@@ -664,7 +664,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
         </button>
       </div>
 
-      <!-- Compact Saved Request Metadata Strip (Pure Postman Metadata: Name + Folder) -->
+      <!-- Compact Saved Request Metadata Strip (Request Metadata: Name + Folder) -->
       <div v-if="boundRequest" class="api-meta-strip">
         <input
           type="text"

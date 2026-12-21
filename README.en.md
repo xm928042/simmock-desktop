@@ -16,7 +16,7 @@ English | [简体中文](README.md)
   - App-private SQLite (`WAL` mode) stores search indexes, live traffic & persistent call logs, stub revision snapshots (up to 50 retained), and three-way sync baselines.
 - **Isolated Load-Test Worker Subprocess**:
   - High-concurrency load execution runs in an isolated `simmock-cli worker --stdio-ipc` child process so CPU, memory, and connection pools never starve the UI or local mock listener. Projects and load plans are also directly runnable across multi-node clusters via `simmock-cli load --remote-workers` and `simmock-cli worker --grpc-listen`.
-- **Native Five-Zone Postman-Style Workbench (`frontend/`)**:
+- **Native Five-Zone SimMock Workbench (`frontend/`)**:
   - Built with **Vue 3 + TypeScript + Pinia + vue-i18n + lucide-vue-next + Monaco Editor** and zero heavy third-party UI kit bloat.
   - **Multi-Protocol Collections & Mock Workbench**: HTTP / GraphQL / SSE / WebSocket / gRPC request execution, stub match rules & live template previews, `Schema Diff`, and one-click `Templatize`.
   - **Dual-Track Environments & Three-Way Sync (`Environment Manager` & `Sync & History`)**: Separates `Local` (personal) and `Server` (team) environment scopes with five-state hash comparison, line-level conflict resolution, atomic `sync_commit_resolution` baseline advancement, and read-only server preset protection (`managed_by_server`).

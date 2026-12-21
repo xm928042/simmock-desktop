@@ -95,15 +95,6 @@ function seedKindToMonaco(kind: SeedKind): MonacoType.languages.CompletionItemKi
   return monacoRef!.languages.CompletionItemKind[kind]
 }
 
-export function setCompletionWorkspace(workspaceId: number, vars: BankVarMeta[] = []): void {
-  const wid = workspaceId || 0
-  if (wid !== currentWorkspaceId) {
-    currentWorkspaceId = wid
-    interfaceCaps = []
-  }
-  workspaceVars = vars.slice()
-}
-
 export function setCompletionWorkspaceVars(vars: BankVarMeta[]): void {
   workspaceVars = vars.slice()
 }

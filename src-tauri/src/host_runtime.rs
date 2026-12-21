@@ -35,7 +35,7 @@ use simmock_protocol::{
 use simmock_runner::{
     detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
     BankConnectorManager, BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry,
-    GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GraphQlSchemaSummary, GrpcClient,
+    GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GrpcClient,
     GrpcClientRequest, GrpcClientResponse, HttpTimingBreakdown, MockServerConfig, MockServerHandle,
     MockTrafficEvent, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
     ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig, SecretProvider, SseClient,
@@ -1717,51 +1717,6 @@ impl DesktopHostRuntime {
                     headers,
                     timeout_ms: req.timeout_ms,
                 })
-                .await
-                .map_err(DesktopHostError::from)
-        }
-        .await;
-
-        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
-    }
-
-    /// Runs standard GraphQL `__schema` introspection against `url`.
-    pub async fn introspect_graphql_schema(
-        &self,
-        workspace_id: Option<&str>,
-        env_slug: Option<&str>,
-        url: &str,
-        headers: BTreeMap<String, String>,
-        timeout_ms: Option<u64>,
-    ) -> Result<GraphQlSchemaSummary, DesktopHostError> {
-        let local_port = workspace_id.and_then(|id| self.running_mock_port(id));
-        let empty_vars = BTreeMap::new();
-        let resolved_ctx = self
-            .resolve_debug_vars(workspace_id, env_slug, &empty_vars)
-            .await?;
-        let secrets = resolved_ctx.secrets.clone();
-
-        let result = async {
-            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
-
-            let rendered_url = render_template_text_if_needed(&mut engine, url, &tpl_ctx)?;
-            let mut rendered_headers = BTreeMap::new();
-            for (k, v) in &headers {
-                rendered_headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
-
-            let client = GraphQlClient::new(
-                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
-                OutboundCaller::RunnerStep,
-            )
-            .with_local_mock_port(local_port);
-
-            client
-                .introspect(&rendered_url, rendered_headers, timeout_ms)
                 .await
                 .map_err(DesktopHostError::from)
         }

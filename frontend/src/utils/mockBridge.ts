@@ -108,6 +108,9 @@ export interface MockToDebugHydration {
   wsFrameType: WsFrameType
 }
 
+const POSTMAN_HEADER_RE = /postman/i
+const SIMMOCK_USER_AGENT = 'SimMock'
+
 /**
  * Removes hop-by-hop headers (case-insensitively) so recorded responses do not replay framing headers.
  */
@@ -121,6 +124,26 @@ export function filterHopByHopHeaders(
     if (!cleanKey) continue
     if (HOP_BY_HOP_HEADER_NAMES.has(cleanKey.toLowerCase())) continue
     out[cleanKey] = value
+  }
+  return out
+}
+
+/**
+ * Filters hop-by-hop and Postman-specific headers from captured traffic, normalizing
+ * PostmanRuntime `User-Agent` values to `SimMock`.
+ */
+export function sanitizeTrafficRequestHeaders(
+  headers: Record<string, string> | null | undefined,
+): Record<string, string> {
+  const filtered = filterHopByHopHeaders(headers)
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(filtered)) {
+    if (POSTMAN_HEADER_RE.test(key)) continue
+    if (key.toLowerCase() === 'user-agent' && POSTMAN_HEADER_RE.test(value)) {
+      out[key] = SIMMOCK_USER_AGENT
+    } else {
+      out[key] = value
+    }
   }
   return out
 }
@@ -595,7 +618,7 @@ export function buildDebugRequestFromTrafficItem(
   }
 
   const params = protocol === 'grpc' ? [] : parseQueryParamsFromUrl(fullUrl)
-  const cleanHeaders = filterHopByHopHeaders(item.request_headers)
+  const cleanHeaders = sanitizeTrafficRequestHeaders(item.request_headers)
   const headers: KvRow[] = Object.entries(cleanHeaders).map(([k, v]) => createKvRow(k, v, true))
 
   const reqPreview = item.request_preview ?? ''

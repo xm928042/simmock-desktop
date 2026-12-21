@@ -202,7 +202,7 @@ const allCommands = computed<CommandEntry[]>(() => {
         group: 'actions',
         title: t('workbench.commandGoApiCaller'),
         icon: Send,
-        keywords: `api caller postman request debug ${t('workbench.commandGoApiCaller')}`.toLowerCase(),
+        keywords: `api caller simmock request debug ${t('workbench.commandGoApiCaller')}`.toLowerCase(),
         run: () => {
           workbench.setActiveModule('api_caller')
         },

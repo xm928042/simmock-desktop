@@ -379,15 +379,11 @@ pub fn run() {
             commands::sync_pull,
             commands::sync_push,
             commands::sync_commit_resolution,
-            // Credentials (Canonical + Compatibility Aliases)
+            // Credentials
             commands::secret_set,
             commands::secret_delete,
             commands::secret_list_keys,
             commands::secret_has,
-            commands::set_secret,
-            commands::delete_secret,
-            commands::list_secret_keys,
-            commands::has_secret,
             // Platform, Window, Dialog & Tray
             commands::get_platform_info,
             commands::set_window_theme_bg,

@@ -25,3 +25,5 @@ Thumbs.db
 
 # Local dev data
 .dev-data/
+
+graphify-out

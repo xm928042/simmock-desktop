@@ -275,7 +275,12 @@ test('Mock-to-API and Traffic-to-API reverse launch hydrate debug tabs and switc
     match_source: 'stub',
     matched_api_key: null,
     matched_example_name: null,
-    request_headers: { Host: '127.0.0.1:9010', 'X-Actor': 'qa' },
+    request_headers: {
+      Host: '127.0.0.1:9010',
+      'X-Actor': 'qa',
+      'postman-token': '[REDACTED]',
+      'user-agent': 'PostmanRuntime/7.53.0',
+    },
     response_headers: {},
     request_preview: '{"status":"shipped"}',
     response_preview: '{"ok":true}',
@@ -283,8 +288,13 @@ test('Mock-to-API and Traffic-to-API reverse launch hydrate debug tabs and switc
   }
   const builtTraffic = buildDebugRequestFromTrafficItem(trafficEvent, 9010)
   assert.equal(builtTraffic.url, 'http://127.0.0.1:9010/orders/42?confirm=yes')
-  assert.equal(builtTraffic.headers.length, 1)
-  assert.equal(builtTraffic.headers[0]?.key, 'X-Actor')
+  assert.deepEqual(
+    builtTraffic.headers.map((h) => [h.key, h.value]),
+    [
+      ['X-Actor', 'qa'],
+      ['user-agent', 'SimMock'],
+    ],
+  )
 
   const replayTab = openTrafficItemInApiCaller(trafficEvent)
   assert.equal(workbench.activeModule, 'api_caller')

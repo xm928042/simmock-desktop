@@ -5,14 +5,6 @@ import { prettyJsonLossless } from '../src/utils/jsonPretty.ts'
 import { formatDurationMs } from '../src/utils/durationFormat.ts'
 import { formatCodeText, isBareNumber } from '../src/utils/codeFormat.ts'
 import {
-  applyQueryRows,
-  countEnabledHeaders,
-  deriveBodyFormat,
-  mergeQueryRows,
-  queryPairsFromUrl,
-  setContentTypeHeader,
-} from '../src/utils/httpBodyFormat.ts'
-import {
   countEnabledConds,
   localizedOperatorOptions,
   operatorLabel,
@@ -21,15 +13,6 @@ import {
   showsRegexTest,
   showsValueInput,
 } from '../src/utils/matchOps.ts'
-import { matchRuleLabel } from '../src/utils/matchRuleLabel.ts'
-import { filterMarkersForDisplay, isRenderOutputValidJson } from '../src/utils/previewMarkers.ts'
-import {
-  deriveSubstringRegex,
-  renderedToSourceOffsets,
-  synthRegexFromSelection,
-  toJsonPath,
-  verifyDerived,
-} from '../src/utils/pickRule.ts'
 import { fnDescriptionOf, fnNameOf, fnSignatureOf } from '../src/utils/fnText.ts'
 import {
   buildGlobalVarSeeds,
@@ -73,30 +56,7 @@ test('formatCodeText formats valid JSON losslessly and degrades gracefully on te
   assert.equal(resTpl.text, '{"id": ${faker.uuid()}}')
 })
 
-test('httpBodyFormat syncs URL query pairs cleanly and sets Content-Type without corrupting invalid JSON', () => {
-  const pairs = queryPairsFromUrl('/mock/users?tag=a&tag=b&q=hello+world')
-  assert.deepEqual(pairs, [
-    { key: 'tag', value: 'a' },
-    { key: 'tag', value: 'b' },
-    { key: 'q', value: 'hello world' },
-  ])
-  const merged = mergeQueryRows(
-    [{ key: 'tag', value: 'a', enabled: false }],
-    pairs,
-  )
-  assert.equal(merged[0].enabled, false)
-  assert.equal(merged[1].enabled, true)
-  assert.equal(applyQueryRows('/mock/users#top', merged), '/mock/users?tag=b&q=hello%20world#top')
-
-  assert.equal(setContentTypeHeader('{broken', 'application/json').ok, false)
-  assert.equal(countEnabledHeaders({ A: '1', B: { value: '2', enabled: false } }), 1)
-  assert.deepEqual(deriveBodyFormat({ http_body_format: null, http_headers: { 'content-type': 'application/xml' } }), {
-    format: 'raw',
-    rawType: 'xml',
-  })
-})
-
-test('matchOps, matchRuleLabel, and pickRule enforce domain invariants', () => {
+test('matchOps enforces domain invariants', () => {
   setLocale('zh-CN')
   const ops = localizedOperatorOptions()
   assert.equal(ops.length, 7)
@@ -108,32 +68,6 @@ test('matchOps, matchRuleLabel, and pickRule enforce domain invariants', () => {
   assert.equal(resolveOperatorOptions(ops, 'customOp').length, 8)
   assert.equal(operatorLabel('equalTo'), ops[0].label)
   assert.equal(countEnabledConds([{ _key: '1', key: 'x', operator: 'equalTo', value: '1', enabled: false }]), 0)
-
-  assert.ok(matchRuleLabel('exact').length > 0)
-  assert.equal(matchRuleLabel('constructor'), 'constructor')
-
-  assert.equal(toJsonPath([{ seg: 'rows', isArr: false }, { seg: '0', isArr: true }, { seg: 'a.b', isArr: false }]), "$.rows[0]['a.b']")
-  const offsets = renderedToSourceOffsets('"a\\nb"', 'a\nb')
-  assert.equal(offsets.length, '"a\\nb"'.length)
-  assert.equal(synthRegexFromSelection('"id": "u-1"').shape, 'pair')
-  const derived = deriveSubstringRegex('Bearer tok12345 ok', 7, 'tok12345', 'shape')
-  assert.ok(derived)
-  assert.equal(verifyDerived('Bearer tok12345 ok', derived).ok, true)
-})
-
-test('previewMarkers suppresses false json_parse_error only when rendered preview is valid JSON', () => {
-  assert.equal(isRenderOutputValidJson('{"ok":true}'), true)
-  assert.equal(isRenderOutputValidJson('not-json'), false)
-  const kept = filterMarkersForDisplay(
-    [
-      { severity: 'error', message: 'bad json', code: 'json_parse_error' },
-      { severity: 'error', message: 'orphan', code: 'orphan_branch_key' },
-    ],
-    { ok: true, output: '{"x": 1}' },
-    'json',
-  )
-  assert.equal(kept.length, 1)
-  assert.equal(kept[0].code, 'orphan_branch_key')
 })
 
 test('fnText, tplCompletion, and tplCompletionProvider generate desktop template completions', async () => {

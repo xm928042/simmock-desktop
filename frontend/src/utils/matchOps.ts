@@ -44,10 +44,6 @@ export function resolveOperatorOptions(
   return [...options, { label: tr('matchOps.unknownOp', { op: current }), value: current }]
 }
 
-export function matchValuePlaceholder(op: string): string {
-  return tr(op === 'matches' ? 'matchOps.regexPlaceholder' : 'matchOps.valuePlaceholder')
-}
-
 const EXISTENCE_OPS: string[] = ['absent', 'exists']
 
 export function showsCaseToggle(op: string): boolean {

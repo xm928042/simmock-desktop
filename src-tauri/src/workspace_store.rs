@@ -97,7 +97,7 @@ pub struct RequestKvItem {
     pub description: String,
 }
 
-/// Desktop-local Postman-style API caller request stored under `requests/<dir>/<slug>.req.json`.
+/// Desktop-local SimMock API caller request stored under `requests/<dir>/<slug>.req.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedRequestSpec {
     pub id: String,

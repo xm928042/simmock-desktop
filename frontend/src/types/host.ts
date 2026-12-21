@@ -164,8 +164,6 @@ export interface RequestLogRecord {
   timestamp_utc: string
 }
 
-export type RequestLogEntry = RequestLogRecord
-
 export interface RequestLogFilter {
   protocol?: string | null
   match_source?: string | null
