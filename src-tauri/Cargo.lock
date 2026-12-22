@@ -4499,7 +4499,6 @@ dependencies = [
 [[package]]
 name = "simmock-faker"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
 dependencies = [
  "rand 0.8.8",
  "schemars 0.8.22",
@@ -4510,7 +4509,6 @@ dependencies = [
 [[package]]
 name = "simmock-matcher"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
 dependencies = [
  "regex",
  "schemars 0.8.22",
@@ -4523,7 +4521,6 @@ dependencies = [
 [[package]]
 name = "simmock-protocol"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4542,13 +4539,14 @@ dependencies = [
 [[package]]
 name = "simmock-runner"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "brotli",
  "bytes",
  "chrono",
  "csv",
+ "flate2",
  "futures-util",
  "hdrhistogram",
  "http",
@@ -4583,7 +4581,6 @@ dependencies = [
 [[package]]
 name = "simmock-template"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=393f2c85098c14d3b4b435ae29e6b6e747e9ada0#393f2c85098c14d3b4b435ae29e6b6e747e9ada0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7017,3 +7014,7 @@ dependencies = [
  "syn 3.0.10",
  "winnow",
 ]
+
+[[patch.unused]]
+name = "simmock-cli"
+version = "0.1.0"

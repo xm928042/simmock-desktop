@@ -23,17 +23,19 @@ use tauri_plugin_opener::OpenerExt;
 use crate::error::DesktopHostError;
 use crate::host_runtime::{
     CsvAssetPreview, DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult,
-    DebugSseRequest, DebugWsRequest, DesktopHostRuntime, ExportFormatKind, MockServerStatus,
-    ProtoMethodSummary, ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome,
-    SyncResolutionRequest, WorkspaceSnapshot, WorkspaceSummary,
+    DebugSseRequest, DebugWsRequest, DesktopHostRuntime, ExportFormatKind, ExtractedVarApplyItem,
+    ExtractedVarOutcome, MockServerStatus, ProtoMethodSummary, ProtoServiceSummary,
+    ScenarioExecutionBundle, SyncPushOutcome, SyncResolutionRequest, WorkspaceSnapshot,
+    WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
 use crate::load_worker::{
     ActiveLoadRunSummary, LoadStartReceipt, LoadStartRequest, LoadStreamEvent, LoadWorkerManager,
 };
 use crate::runtime_db::{
-    ExampleVersionSummary, LoadReportComparison, LoadReportSummaryRow, RequestLogFilter,
-    RequestLogRecord, SearchIndexEntry, WorkspaceRecord, DEFAULT_MAX_EXAMPLE_VERSIONS,
+    DebugHistoryQuery, DebugHistoryRecord, ExampleVersionSummary, LoadReportComparison,
+    LoadReportSummaryRow, RequestLogFilter, RequestLogRecord, SearchIndexEntry, WorkspaceRecord,
+    DEFAULT_MAX_EXAMPLE_VERSIONS,
 };
 use crate::tray::{TrayServiceSummary, TrayState};
 use crate::workspace_store::SavedRequestSpec;
@@ -579,6 +581,62 @@ pub async fn debug_execute_http(
     req: DebugHttpRequest,
 ) -> Result<DebugHttpResult, DesktopHostError> {
     runtime.execute_http(req).await
+}
+
+#[tauri::command]
+pub fn debug_cancel_request(
+    runtime: State<'_, DesktopHostRuntime>,
+    request_id: String,
+) -> bool {
+    runtime.cancel_debug_request(&request_id)
+}
+
+#[tauri::command]
+pub async fn debug_history_list(
+    runtime: State<'_, DesktopHostRuntime>,
+    query: Option<DebugHistoryQuery>,
+) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+    runtime.query_debug_history(query.unwrap_or_default()).await
+}
+
+#[tauri::command]
+pub async fn debug_history_delete(
+    runtime: State<'_, DesktopHostRuntime>,
+    id: String,
+) -> Result<bool, DesktopHostError> {
+    runtime.delete_debug_history(&id).await
+}
+
+#[tauri::command]
+pub async fn debug_history_clear(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: Option<String>,
+) -> Result<u64, DesktopHostError> {
+    runtime.clear_debug_history(workspace_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn debug_save_response_file(
+    runtime: State<'_, DesktopHostRuntime>,
+    path: String,
+    body_base64: Option<String>,
+    body_text: Option<String>,
+) -> Result<usize, DesktopHostError> {
+    runtime
+        .save_response_file(&path, body_base64.as_deref(), body_text.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn debug_apply_extracted_vars(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: Option<String>,
+    env_slug: Option<String>,
+    items: Vec<ExtractedVarApplyItem>,
+) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
+    runtime
+        .apply_extracted_vars(workspace_id.as_deref(), env_slug.as_deref(), items)
+        .await
 }
 
 #[tauri::command]

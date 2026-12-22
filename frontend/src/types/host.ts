@@ -248,7 +248,59 @@ export interface WorkspaceSummary {
   parse_error_count: number
 }
 
-export type RequestBodyMode = 'none' | 'json' | 'raw' | 'form'
+export type RequestBodyMode =
+  | 'none'
+  | 'json'
+  | 'text'
+  | 'xml'
+  | 'html'
+  | 'javascript'
+  | 'raw'
+  | 'multipart'
+  | 'urlencoded'
+  | 'binary'
+
+export type MultipartFieldKind = 'text' | 'file'
+
+export interface MultipartFieldSpec {
+  key: string
+  field_type: MultipartFieldKind
+  value: string
+  file_path: string
+  content_type: string
+  enabled: boolean
+  description: string
+}
+
+export type RequestAuthKind = 'none' | 'bearer' | 'basic' | 'api_key'
+export type ApiKeyLocation = 'header' | 'query'
+
+export interface RequestAuthSpec {
+  kind: RequestAuthKind
+  token: string
+  username: string
+  password: string
+  api_key_name: string
+  api_key_value: string
+  api_key_in: ApiKeyLocation
+}
+
+export interface RequestExtractRuleSpec {
+  id: string
+  enabled: boolean
+  variable_name: string
+  source: string
+  save_as_secret: boolean
+}
+
+export interface RequestSettingsSpec {
+  timeout_ms: number | null
+  follow_redirects: boolean
+  max_redirects: number | null
+  max_response_bytes: number | null
+  insecure_tls: boolean
+  auto_decompress: boolean
+}
 
 export interface RequestKvItem {
   key: string
@@ -266,9 +318,14 @@ export interface SavedRequestSpec {
   method: string
   url: string
   params: RequestKvItem[]
+  path_params?: RequestKvItem[]
   headers: RequestKvItem[]
+  disabled_auto_headers?: string[]
   body_mode: RequestBodyMode
   body_text: string
+  multipart_fields?: MultipartFieldSpec[]
+  binary_file_path?: string
+  auth?: RequestAuthSpec
   graphql_query: string
   graphql_variables: string
   graphql_operation_name: string
@@ -280,6 +337,8 @@ export interface SavedRequestSpec {
   ws_send_text: string
   ws_frame_type: WsFrameType
   assertions: AssertionSpec[]
+  extract_rules?: RequestExtractRuleSpec[]
+  settings?: RequestSettingsSpec
   description: string
 }
 
@@ -397,19 +456,76 @@ export interface AssertionOutcome {
   message_en: string
 }
 
+export interface ResolvedHttpRequestSnapshot {
+  method: string
+  url: string
+  headers: Record<string, string>
+  body_size_bytes: number
+  body_preview: string
+}
+
+export interface ExtractedVarOutcome {
+  variable_name: string
+  source: string
+  value_preview: string
+  save_as_secret: boolean
+  applied: boolean
+  message_zh: string
+  message_en: string
+}
+
+export interface ExtractedVarApplyItem {
+  variable_name: string
+  value: string
+  save_as_secret: boolean
+}
+
+export interface DebugHistoryRecord {
+  id: string
+  workspace_id?: string | null
+  protocol: string
+  method: string
+  url: string
+  status_code?: number | null
+  latency_ms?: number | null
+  response_size_bytes?: number | null
+  request_snapshot_json: string
+  response_snapshot_json: string
+  error_json?: string | null
+  created_at_utc: string
+}
+
+export interface DebugHistoryQuery {
+  workspace_id?: string | null
+  search?: string | null
+  method?: string | null
+  limit?: number | null
+}
+
 export interface DebugHttpRequest {
+  request_id?: string | null
   workspace_id?: string | null
   env_slug?: string | null
   method: string
   url: string
   headers?: Record<string, string>
+  body_mode?: RequestBodyMode | null
   body?: string | null
   body_base64?: string | null
+  multipart_fields?: MultipartFieldSpec[]
+  binary_file_path?: string | null
+  auth?: RequestAuthSpec | null
+  path_params?: Record<string, string>
+  disabled_auto_headers?: string[]
   timeout_ms?: number | null
   follow_redirects?: boolean
   max_redirects?: number | null
   max_response_bytes?: number | null
+  insecure_tls?: boolean
+  auto_decompress?: boolean
   assertions?: AssertionSpec[]
+  extract_rules?: RequestExtractRuleSpec[]
+  record_history?: boolean
   extra_vars?: Record<string, JsonValue>
 }
 
@@ -417,12 +533,20 @@ export interface DebugHttpResult {
   status: number
   final_url: string
   headers: Record<string, string>
+  set_cookies?: string[]
+  raw_headers?: Array<[string, string]>
+  content_type?: string | null
+  decompressed_from?: string | null
+  redirect_count?: number
   body_text: string
+  body_base64?: string | null
   body_json: JsonValue | null
   body_size_bytes: number
   timings: HttpTimingBreakdown
   assertions: AssertionOutcome[]
   assertions_passed: boolean
+  resolved_request?: ResolvedHttpRequestSnapshot
+  extracted_vars?: ExtractedVarOutcome[]
 }
 
 export interface DebugGraphQlRequest {

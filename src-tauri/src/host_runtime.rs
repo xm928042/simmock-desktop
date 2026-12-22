@@ -8,7 +8,7 @@ use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -33,11 +33,12 @@ use simmock_protocol::{
     PROJECT_FORMAT,
 };
 use simmock_runner::{
-    detect_main_bank_ops, evaluate_assertions, AssertionOutcome, BankConnectorConfig,
-    BankConnectorManager, BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry,
-    GraphQlClient, GraphQlClientRequest, GraphQlClientResponse, GrpcClient,
-    GrpcClientRequest, GrpcClientResponse, HttpTimingBreakdown, MockServerConfig, MockServerHandle,
-    MockTrafficEvent, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
+    detect_main_bank_ops, encode_multipart_form_data, evaluate_assertions,
+    generate_multipart_boundary, AssertionOutcome, BankConnectorConfig, BankConnectorManager,
+    BankOperationResult, DataSourceHealthReport, DynamicProtoRegistry, GraphQlClient,
+    GraphQlClientRequest, GraphQlClientResponse, GrpcClient, GrpcClientRequest, GrpcClientResponse,
+    HttpTimingBreakdown, MockServerConfig, MockServerHandle, MockTrafficEvent, MultipartField,
+    MultipartFieldValue, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
     ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig, SecretProvider, SseClient,
     SseClientRequest, SseReceivedEvent, SseStreamResult, StepResponseView, WsClient,
     WsClientRequest, WsSessionResult, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
@@ -54,14 +55,17 @@ use uuid::Uuid;
 use crate::error::{sanitize_ascii, scrub_sensitive_text, DesktopHostError};
 use crate::keyring::KeyringVault;
 use crate::runtime_db::{
-    RuntimeDb, WorkspaceRecord, DEFAULT_LOG_MAX_ROWS, DEFAULT_LOG_RETENTION_DAYS,
+    DebugHistoryQuery, DebugHistoryRecord, RuntimeDb, WorkspaceRecord, DEFAULT_LOG_MAX_ROWS,
+    DEFAULT_LOG_RETENTION_DAYS,
 };
 use crate::watcher::{
     WorkspaceChangedEvent, WorkspaceWatcher, DEFAULT_DEBOUNCE_MS,
     DEFAULT_SELF_WRITE_SUPPRESSION_MS,
 };
 use crate::workspace_store::{
-    self, SavedRequestSpec, WorkspaceLayoutKind, WorkspaceLoadResult, WorkspaceParseError,
+    self, ApiKeyLocation, MultipartFieldKind, MultipartFieldSpec, RequestAuthKind, RequestAuthSpec,
+    RequestBodyMode, RequestExtractRuleSpec, SavedRequestSpec, WorkspaceLayoutKind,
+    WorkspaceLoadResult, WorkspaceParseError,
 };
 
 const TRAFFIC_CHANNEL_CAPACITY: usize = 512;
@@ -70,6 +74,9 @@ const TRAFFIC_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CSV_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_CSV_ASSET_BYTES: usize = 5 * 1024 * 1024;
+const MAX_DEBUG_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_HISTORY_BODY_PREVIEW_BYTES: usize = 64 * 1024;
+const DEFAULT_DESKTOP_USER_AGENT: &str = "SimMock/1.0.0";
 
 const EXACT_SENSITIVE_HEADERS: [&str; 8] = [
     "authorization",
@@ -198,6 +205,9 @@ pub struct WorkspaceReloadNotification {
 /// Outbound HTTP debug request executed in-process via [`RunnerHttpClient`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DebugHttpRequest {
+    /// Optional client-assigned request identifier enabling cancellation via `cancel_debug_request`.
+    #[serde(default)]
+    pub request_id: Option<String>,
     /// Optional workspace ID used to resolve environment variables and local mock port.
     #[serde(default)]
     pub workspace_id: Option<String>,
@@ -206,17 +216,35 @@ pub struct DebugHttpRequest {
     pub env_slug: Option<String>,
     /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.).
     pub method: String,
-    /// Target URL (`http://` or `https://`), supporting `${vars.*}` templates.
+    /// Target URL (`http://` or `https://`), supporting `${vars.*}`, `:param`, and `{param}` templates.
     pub url: String,
-    /// Optional request headers, supporting `${vars.*}` templates.
+    /// Optional custom request headers, supporting `${vars.*}` templates.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Optional body mode used to infer default `Content-Type` and multipart encoding.
+    #[serde(default)]
+    pub body_mode: Option<RequestBodyMode>,
     /// Optional UTF-8 request body string, supporting `${vars.*}` templates.
     #[serde(default)]
     pub body: Option<String>,
     /// Optional base64-encoded binary request body (used when `body` is omitted).
     #[serde(default)]
     pub body_base64: Option<String>,
+    /// Optional `multipart/form-data` rows (text and local file parts).
+    #[serde(default)]
+    pub multipart_fields: Vec<MultipartFieldSpec>,
+    /// Optional local file path uploaded as raw binary request body.
+    #[serde(default)]
+    pub binary_file_path: Option<String>,
+    /// Optional declarative authentication configuration (Bearer / Basic / API Key).
+    #[serde(default)]
+    pub auth: Option<RequestAuthSpec>,
+    /// Optional path parameter substitutions for `:param` and `{param}` segments.
+    #[serde(default)]
+    pub path_params: BTreeMap<String, String>,
+    /// Lowercased auto-generated header names explicitly disabled by the user.
+    #[serde(default)]
+    pub disabled_auto_headers: Vec<String>,
     /// Optional request timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -229,9 +257,21 @@ pub struct DebugHttpRequest {
     /// Optional maximum response payload bytes (defaults to `DEFAULT_MAX_RESPONSE_BYTES`).
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
+    /// When `true`, skips TLS server certificate verification for this local debug request.
+    #[serde(default)]
+    pub insecure_tls: bool,
+    /// Whether to automatically decompress `gzip`, `deflate`, and `br` responses (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub auto_decompress: bool,
     /// Optional declarative response assertions evaluated after receiving the response.
     #[serde(default)]
     pub assertions: Vec<AssertionSpec>,
+    /// Optional declarative response variable extraction rules applied to active local env or keyring.
+    #[serde(default)]
+    pub extract_rules: Vec<RequestExtractRuleSpec>,
+    /// Whether to persist a secret-scrubbed entry in SQLite `debug_history` (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub record_history: bool,
     /// Optional ad-hoc variable overrides merged into `${vars.*}`.
     #[serde(default)]
     pub extra_vars: BTreeMap<String, Value>,
@@ -240,21 +280,66 @@ pub struct DebugHttpRequest {
 impl Default for DebugHttpRequest {
     fn default() -> Self {
         Self {
+            request_id: None,
             workspace_id: None,
             env_slug: None,
             method: default_get_method(),
             url: String::new(),
             headers: BTreeMap::new(),
+            body_mode: None,
             body: None,
             body_base64: None,
+            multipart_fields: Vec::new(),
+            binary_file_path: None,
+            auth: None,
+            path_params: BTreeMap::new(),
+            disabled_auto_headers: Vec::new(),
             timeout_ms: None,
             follow_redirects: true,
             max_redirects: None,
             max_response_bytes: None,
+            insecure_tls: false,
+            auto_decompress: true,
             assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            record_history: true,
             extra_vars: BTreeMap::new(),
         }
     }
+}
+
+/// Secret-scrubbed snapshot of the effective outbound HTTP request sent on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolvedHttpRequestSnapshot {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body_size_bytes: usize,
+    #[serde(default)]
+    pub body_preview: String,
+}
+
+/// Outcome of evaluating and optionally applying one single-request extract rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedVarOutcome {
+    pub variable_name: String,
+    pub source: String,
+    pub value_preview: String,
+    pub save_as_secret: bool,
+    pub applied: bool,
+    pub message_zh: String,
+    pub message_en: String,
+}
+
+/// Item passed to `apply_extracted_vars` to persist extracted values into local env or OS keyring.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedVarApplyItem {
+    pub variable_name: String,
+    pub value: String,
+    #[serde(default)]
+    pub save_as_secret: bool,
 }
 
 /// Structured HTTP debug response with phase timings and assertion evaluation results.
@@ -266,11 +351,29 @@ pub struct DebugHttpResult {
     pub final_url: String,
     /// Lowercased response headers.
     pub headers: BTreeMap<String, String>,
+    /// Preserved individual `Set-Cookie` headers in wire order.
+    #[serde(default)]
+    pub set_cookies: Vec<String>,
+    /// Lowercased raw response headers preserving duplicate keys.
+    #[serde(default)]
+    pub raw_headers: Vec<(String, String)>,
+    /// Normalized response `Content-Type` header if present.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// Decompressed encoding label (`gzip`, `deflate`, `br`) if auto-decompressed.
+    #[serde(default)]
+    pub decompressed_from: Option<String>,
+    /// Number of HTTP 3xx redirects followed.
+    #[serde(default)]
+    pub redirect_count: usize,
     /// Lossy UTF-8 response body text.
     pub body_text: String,
+    /// Optional base64-encoded exact raw response bytes for binary preview/download.
+    #[serde(default)]
+    pub body_base64: Option<String>,
     /// Parsed JSON response body when valid JSON.
     pub body_json: Option<Value>,
-    /// Raw response body size in bytes.
+    /// Raw (or decompressed) response body size in bytes.
     pub body_size_bytes: usize,
     /// Network phase timing breakdown in milliseconds.
     pub timings: HttpTimingBreakdown,
@@ -278,6 +381,12 @@ pub struct DebugHttpResult {
     pub assertions: Vec<AssertionOutcome>,
     /// Whether all requested assertions passed (`true` when `assertions` is empty).
     pub assertions_passed: bool,
+    /// Secret-scrubbed snapshot of the actual outbound request sent.
+    #[serde(default)]
+    pub resolved_request: ResolvedHttpRequestSnapshot,
+    /// Outcomes for any configured single-request extract rules.
+    #[serde(default)]
+    pub extracted_vars: Vec<ExtractedVarOutcome>,
 }
 
 /// Outbound GraphQL debug request executed in-process via [`GraphQlClient`].
@@ -564,6 +673,7 @@ struct DesktopHostInner {
     open_workspaces: RwLock<HashMap<String, OpenWorkspaceState>>,
     running_mocks: StdRwLock<HashMap<String, WorkspaceMockSlot>>,
     mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
+    active_debug_cancels: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     traffic_tx: broadcast::Sender<WorkspaceTrafficNotification>,
     reload_tx: broadcast::Sender<WorkspaceReloadNotification>,
     watcher_shutdown_tx: watch::Sender<bool>,
@@ -628,6 +738,7 @@ impl DesktopHostRuntime {
             open_workspaces: RwLock::new(HashMap::new()),
             running_mocks: StdRwLock::new(HashMap::new()),
             mock_status_index: StdRwLock::new(HashMap::new()),
+            active_debug_cancels: StdMutex::new(HashMap::new()),
             traffic_tx,
             reload_tx,
             watcher_shutdown_tx,
@@ -1562,12 +1673,271 @@ impl DesktopHostRuntime {
     // In-Process Multi-Protocol Debug, Data Bank, Scenario, Helpers & Sync
     // =========================================================================
 
+    /// Cancels an in-flight HTTP debug request identified by `request_id`.
+    ///
+    /// Returns `true` if a matching active request was signalled, `false` if already completed.
+    #[must_use]
+    pub fn cancel_debug_request(&self, request_id: &str) -> bool {
+        let trimmed = request_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let sender = self
+            .inner
+            .active_debug_cancels
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(trimmed));
+        if let Some(tx) = sender {
+            let _ = tx.send(());
+            return true;
+        }
+        false
+    }
+
+    /// Queries client-side debug history from the application-private SQLite cache.
+    pub async fn query_debug_history(
+        &self,
+        query: DebugHistoryQuery,
+    ) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+        self.inner.db.query_debug_history(&query).await
+    }
+
+    /// Deletes a single client-side debug history record by ID.
+    pub async fn delete_debug_history(&self, id: &str) -> Result<bool, DesktopHostError> {
+        self.inner.db.delete_debug_history(id).await
+    }
+
+    /// Clears client-side debug history for a workspace (`None` clears all buckets).
+    pub async fn clear_debug_history(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<u64, DesktopHostError> {
+        self.inner.db.clear_debug_history(workspace_id).await
+    }
+
+    /// Writes exact decoded response bytes to `path` for the response "Save to File" action.
+    pub async fn save_response_file(
+        &self,
+        path: &str,
+        body_base64: Option<&str>,
+        body_text: Option<&str>,
+    ) -> Result<usize, DesktopHostError> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(DesktopHostError::invalid_input(
+                "保存文件路径不能为空",
+                "Target file path cannot be empty",
+            ));
+        }
+        let bytes = if let Some(b64) = body_base64 {
+            BASE64.decode(b64.trim()).map_err(|err| {
+                DesktopHostError::invalid_input(
+                    format!("响应体 Base64 解码失败：{err}"),
+                    format!("Failed to decode response body base64: {err}"),
+                )
+            })?
+        } else {
+            body_text.unwrap_or_default().as_bytes().to_vec()
+        };
+        let len = bytes.len();
+        tokio::fs::write(trimmed, &bytes).await.map_err(|err| {
+            DesktopHostError::io(
+                format!("保存响应文件失败 `{trimmed}`"),
+                format!("Failed to save response file `{}`", sanitize_ascii(trimmed)),
+                err,
+            )
+        })?;
+        Ok(len)
+    }
+
+    /// Applies extracted variables to the active `local` workspace environment or OS keyring.
+    ///
+    /// Non-secret writes targeting a `server`-scoped environment are blocked with clear bilingual
+    /// feedback so local debugging never silently mutates shared server environments.
+    pub async fn apply_extracted_vars(
+        &self,
+        workspace_id: Option<&str>,
+        env_slug: Option<&str>,
+        items: Vec<ExtractedVarApplyItem>,
+    ) -> Result<Vec<ExtractedVarOutcome>, DesktopHostError> {
+        let mut outcomes = Vec::with_capacity(items.len());
+        let mut env_updates: Vec<(String, String)> = Vec::new();
+
+        for item in items {
+            let var_name = item.variable_name.trim().to_string();
+            if var_name.is_empty() {
+                continue;
+            }
+            if item.save_as_secret {
+                let scope = env_slug
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("env/{s}"))
+                    .unwrap_or_else(|| "debug-extract".to_string());
+                let res = self.inner.vault.set_secret(&scope, &var_name, &item.value);
+                match res {
+                    Ok(_) => outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name.clone(),
+                        source: "manual".to_string(),
+                        value_preview: "[REDACTED]".to_string(),
+                        save_as_secret: true,
+                        applied: true,
+                        message_zh: format!("已存入 OS 钥匙串 `{scope}/{var_name}`"),
+                        message_en: format!(
+                            "Stored in OS keyring as `{}/{}`",
+                            sanitize_ascii(&scope),
+                            sanitize_ascii(&var_name)
+                        ),
+                    }),
+                    Err(err) => outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "manual".to_string(),
+                        value_preview: "[REDACTED]".to_string(),
+                        save_as_secret: true,
+                        applied: false,
+                        message_zh: err.message_zh,
+                        message_en: err.message_en,
+                    }),
+                }
+            } else {
+                env_updates.push((var_name, item.value));
+            }
+        }
+
+        if !env_updates.is_empty() {
+            let Some(ws_id) = workspace_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                for (var_name, val) in env_updates {
+                    outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "manual".to_string(),
+                        value_preview: truncate_utf8_preview(&scrub_sensitive_text(&val), 80),
+                        save_as_secret: false,
+                        applied: false,
+                        message_zh: "未打开工作区，无法写入环境变量；请打开工作区或改存 OS 钥匙串".to_string(),
+                        message_en: "No active workspace to update environment variable; open a workspace or save to OS keyring".to_string(),
+                    });
+                }
+                return Ok(outcomes);
+            };
+
+            let mut snap = self.get_workspace_snapshot(ws_id).await?;
+            let target_slug = env_slug
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| snap.record.active_env_slug.clone());
+
+            let Some(slug) = target_slug else {
+                for (var_name, val) in env_updates {
+                    outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "manual".to_string(),
+                        value_preview: truncate_utf8_preview(&scrub_sensitive_text(&val), 80),
+                        save_as_secret: false,
+                        applied: false,
+                        message_zh: "未选择激活环境，无法写入提取变量".to_string(),
+                        message_en: "No active environment selected for extracted variables".to_string(),
+                    });
+                }
+                return Ok(outcomes);
+            };
+
+            let env_pos = snap.project.environments.iter().position(|e| e.slug == slug);
+            let Some(idx) = env_pos else {
+                for (var_name, val) in env_updates {
+                    outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "manual".to_string(),
+                        value_preview: truncate_utf8_preview(&scrub_sensitive_text(&val), 80),
+                        save_as_secret: false,
+                        applied: false,
+                        message_zh: format!("未找到环境 `{slug}`"),
+                        message_en: format!("Environment `{}` not found", sanitize_ascii(&slug)),
+                    });
+                }
+                return Ok(outcomes);
+            };
+
+            if snap.project.environments[idx].scope == EnvironmentScope::Server {
+                for (var_name, val) in env_updates {
+                    outcomes.push(ExtractedVarOutcome {
+                        variable_name: var_name,
+                        source: "manual".to_string(),
+                        value_preview: truncate_utf8_preview(&scrub_sensitive_text(&val), 80),
+                        save_as_secret: false,
+                        applied: false,
+                        message_zh: format!("环境 `{slug}` 属于 server 作用域，禁止自动写回；请切换 local 环境或勾选存入 OS 钥匙串"),
+                        message_en: format!("Environment `{}` is server-scoped; switch to a local environment or store in OS keyring", sanitize_ascii(&slug)),
+                    });
+                }
+                return Ok(outcomes);
+            }
+
+            {
+                let env = &mut snap.project.environments[idx];
+                for (var_name, val) in &env_updates {
+                    if let Some(existing) = env.variables.iter_mut().find(|v| v.key == *var_name) {
+                        existing.default_value = Some(val.clone());
+                    } else {
+                        env.variables.push(simmock_protocol::EnvVariableSpec {
+                            key: var_name.clone(),
+                            default_value: Some(val.clone()),
+                            is_secret: false,
+                            description: "Extracted from API debug response".to_string(),
+                        });
+                    }
+                }
+            }
+
+            self.save_workspace_project(ws_id, snap.project).await?;
+            for (var_name, val) in env_updates {
+                outcomes.push(ExtractedVarOutcome {
+                    variable_name: var_name.clone(),
+                    source: "manual".to_string(),
+                    value_preview: truncate_utf8_preview(&scrub_sensitive_text(&val), 80),
+                    save_as_secret: false,
+                    applied: true,
+                    message_zh: format!("已写入 local 环境 `{slug}` 变量 `{var_name}`"),
+                    message_en: format!(
+                        "Updated variable `{}` in local environment `{}`",
+                        sanitize_ascii(&var_name),
+                        sanitize_ascii(&slug)
+                    ),
+                });
+            }
+        }
+
+        Ok(outcomes)
+    }
+
     /// Executes an HTTP debug request in-process with [`DesktopLocalPolicy`], optional workspace
-    /// variable/secret resolution, and declarative response assertions.
+    /// variable/secret resolution, auto-generated default headers, multipart/binary encoding,
+    /// cancellation, response decompression, declarative assertions, extract rules, and SQLite
+    /// debug history recording.
     pub async fn execute_http(
         &self,
         req: DebugHttpRequest,
     ) -> Result<DebugHttpResult, DesktopHostError> {
+        let cancel_rx = req
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|req_id| {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                if let Ok(mut map) = self.inner.active_debug_cancels.lock() {
+                    map.insert(req_id.to_string(), tx);
+                }
+                (req_id.to_string(), rx)
+            });
+
+        let _cancel_guard = cancel_rx.as_ref().map(|(req_id, _)| DebugCancelGuard {
+            runtime: self.clone(),
+            request_id: req_id.clone(),
+        });
+        let cancel_waiter = cancel_rx.map(|(_, rx)| rx);
+
         let local_port = req
             .workspace_id
             .as_deref()
@@ -1579,13 +1949,20 @@ impl DesktopHostRuntime {
                 &req.extra_vars,
             )
             .await?;
-        let secrets = resolved_ctx.secrets.clone();
+        let mut secrets = resolved_ctx.secrets.clone();
+        let req_ws_id = req.workspace_id.clone();
+        let req_env_slug = req.env_slug.clone();
+        let req_method_upper = req.method.to_ascii_uppercase();
+        let req_record_history = req.record_history;
+        let req_url_raw_for_history = req.url.clone();
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
             let tpl_ctx = json!({ "vars": resolved_ctx.vars });
 
-            let rendered_url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let substituted_url = substitute_url_path_params(&req.url, &req.path_params);
+            let mut rendered_url =
+                render_template_text_if_needed(&mut engine, &substituted_url, &tpl_ctx)?;
             let mut rendered_headers = BTreeMap::new();
             for (k, v) in &req.headers {
                 rendered_headers.insert(
@@ -1594,8 +1971,37 @@ impl DesktopHostRuntime {
                 );
             }
 
-            let body_bytes = if let Some(body_str) = &req.body {
+            if let Some(auth) = &req.auth {
+                apply_request_auth(
+                    auth,
+                    &mut engine,
+                    &tpl_ctx,
+                    &mut rendered_url,
+                    &mut rendered_headers,
+                    &mut secrets,
+                )?;
+            }
+
+            let mut inferred_content_type: Option<String> = None;
+            let has_multipart = req.body_mode == Some(RequestBodyMode::Multipart)
+                || !req.multipart_fields.is_empty();
+            let body_bytes = if has_multipart {
+                let (ct, bytes) =
+                    build_multipart_body(&req.multipart_fields, &mut engine, &tpl_ctx).await?;
+                inferred_content_type = Some(ct);
+                Some(bytes)
+            } else if let Some(bin_path) = req
+                .binary_file_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (mime, bytes) = read_binary_upload_file(bin_path).await?;
+                inferred_content_type = Some(mime);
+                Some(bytes)
+            } else if let Some(body_str) = &req.body {
                 let rendered = render_template_text_if_needed(&mut engine, body_str, &tpl_ctx)?;
+                inferred_content_type = req.body_mode.and_then(default_content_type_for_body_mode);
                 Some(rendered.into_bytes())
             } else if let Some(b64) = &req.body_base64 {
                 let decoded = BASE64.decode(b64.trim()).map_err(|err| {
@@ -1604,9 +2010,38 @@ impl DesktopHostRuntime {
                         format!("Failed to decode base64 request body: {err}"),
                     )
                 })?;
+                inferred_content_type = req.body_mode.and_then(default_content_type_for_body_mode);
                 Some(decoded)
             } else {
                 None
+            };
+
+            apply_auto_default_headers(
+                &mut rendered_headers,
+                &req.disabled_auto_headers,
+                req.auto_decompress,
+                inferred_content_type.as_deref(),
+            );
+
+            let req_body_size = body_bytes.as_ref().map_or(0, Vec::len);
+            let req_body_preview = body_bytes
+                .as_deref()
+                .map(|bytes| {
+                    let preview = String::from_utf8_lossy(
+                        &bytes[..bytes.len().min(MAX_HISTORY_BODY_PREVIEW_BYTES)],
+                    );
+                    truncate_utf8_preview(
+                        &scrub_explicit_secrets(&preview, &secrets),
+                        MAX_HISTORY_BODY_PREVIEW_BYTES,
+                    )
+                })
+                .unwrap_or_default();
+            let resolved_request = ResolvedHttpRequestSnapshot {
+                method: req_method_upper.clone(),
+                url: scrub_explicit_secrets(&rendered_url, &secrets),
+                headers: scrub_headers_with_secrets(&rendered_headers, &secrets),
+                body_size_bytes: req_body_size,
+                body_preview: req_body_preview,
             };
 
             let runner_req = RunnerHttpRequest {
@@ -1618,16 +2053,41 @@ impl DesktopHostRuntime {
                 follow_redirects: req.follow_redirects,
                 max_redirects: req.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
                 max_response_bytes: req.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+                insecure_tls: req.insecure_tls,
+                auto_decompress: req.auto_decompress,
             };
 
             let client = RunnerHttpClient::new(
                 Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
                 OutboundCaller::RunnerStep,
             )
-            .with_local_mock_port(local_port);
+            .with_local_mock_port(local_port)
+            .with_allow_insecure_tls(true);
 
-            let resp = client.execute(runner_req).await.map_err(DesktopHostError::from)?;
+            let resp = if let Some(rx) = cancel_waiter {
+                tokio::select! {
+                    res = client.execute(runner_req) => res.map_err(DesktopHostError::from)?,
+                    _ = rx => {
+                        return Err(DesktopHostError::new(
+                            "debug.cancelled",
+                            "请求已取消",
+                            "Request cancelled",
+                        ));
+                    }
+                }
+            } else {
+                client.execute(runner_req).await.map_err(DesktopHostError::from)?
+            };
+
             let body_size_bytes = resp.body.len();
+            let content_type = resp.headers.get("content-type").cloned();
+            let is_binary_response = std::str::from_utf8(&resp.body).is_err()
+                || is_binary_content_type(content_type.as_deref());
+            let body_base64 = if is_binary_response || !resp.body.is_empty() && resp.body.len() <= 8 * 1024 * 1024 {
+                Some(BASE64.encode(&resp.body))
+            } else {
+                None
+            };
             let body_json = resp.json();
             let body_text = resp.body_text();
 
@@ -1648,21 +2108,133 @@ impl DesktopHostRuntime {
             scrub_assertion_outcomes(&mut assertions, &secrets);
             let assertions_passed = assertions.iter().all(|a| a.passed);
 
-            Ok(DebugHttpResult {
+            let mut extracted_vars = Vec::new();
+            let mut to_apply: Vec<(String, String, String, bool)> = Vec::new();
+            for rule in req.extract_rules.iter().filter(|r| r.enabled) {
+                let var_name = rule.variable_name.trim().to_string();
+                let source = rule.source.trim().to_string();
+                if var_name.is_empty() || source.is_empty() {
+                    continue;
+                }
+                match extract_value_from_response(&source, &body_json, &resp.headers, &resp.set_cookies) {
+                    Ok(val) => {
+                        to_apply.push((var_name, source, val, rule.save_as_secret));
+                    }
+                    Err((zh, en)) => {
+                        extracted_vars.push(ExtractedVarOutcome {
+                            variable_name: var_name,
+                            source,
+                            value_preview: String::new(),
+                            save_as_secret: rule.save_as_secret,
+                            applied: false,
+                            message_zh: zh,
+                            message_en: en,
+                        });
+                    }
+                }
+            }
+            if !to_apply.is_empty() {
+                let apply_items: Vec<ExtractedVarApplyItem> = to_apply
+                    .iter()
+                    .map(|(variable_name, _, value, save_as_secret)| ExtractedVarApplyItem {
+                        variable_name: variable_name.clone(),
+                        value: value.clone(),
+                        save_as_secret: *save_as_secret,
+                    })
+                    .collect();
+                let applied_outcomes = self
+                    .apply_extracted_vars(req_ws_id.as_deref(), req_env_slug.as_deref(), apply_items)
+                    .await?;
+                for ((_, source, _, _), mut outcome) in to_apply.into_iter().zip(applied_outcomes) {
+                    outcome.source = source;
+                    extracted_vars.push(outcome);
+                }
+            }
+
+            let out = DebugHttpResult {
                 status: resp.status,
                 final_url: scrub_explicit_secrets(&resp.final_url, &secrets),
                 headers: resp.headers,
+                set_cookies: resp.set_cookies,
+                raw_headers: resp.raw_headers,
+                content_type,
+                decompressed_from: resp.decompressed_from,
+                redirect_count: resp.redirect_count,
                 body_text,
+                body_base64,
                 body_json,
                 body_size_bytes,
                 timings: resp.timings,
                 assertions,
                 assertions_passed,
-            })
+                resolved_request,
+                extracted_vars,
+            };
+
+            if req_record_history {
+                let history_record = DebugHistoryRecord {
+                    id: format!("hist-{}", Uuid::new_v4()),
+                    workspace_id: req_ws_id.clone(),
+                    protocol: "http".to_string(),
+                    method: out.resolved_request.method.clone(),
+                    url: out.resolved_request.url.clone(),
+                    status_code: Some(i64::from(out.status)),
+                    latency_ms: Some(out.timings.total_ms),
+                    response_size_bytes: Some(i64::try_from(out.body_size_bytes).unwrap_or(i64::MAX)),
+                    request_snapshot_json: serde_json::to_string(&out.resolved_request)
+                        .unwrap_or_else(|_| "{}".to_string()),
+                    response_snapshot_json: serde_json::to_string(&json!({
+                        "status": out.status,
+                        "final_url": out.final_url,
+                        "headers": scrub_headers_with_secrets(&out.headers, &secrets),
+                        "content_type": out.content_type,
+                        "decompressed_from": out.decompressed_from,
+                        "redirect_count": out.redirect_count,
+                        "body_size_bytes": out.body_size_bytes,
+                        "body_preview": truncate_utf8_preview(
+                            &scrub_explicit_secrets(&out.body_text, &secrets),
+                            MAX_HISTORY_BODY_PREVIEW_BYTES
+                        ),
+                        "timings": out.timings,
+                    }))
+                    .unwrap_or_else(|_| "{}".to_string()),
+                    error_json: None,
+                    created_at_utc: now_utc_rfc3339(),
+                };
+                let _ = self.inner.db.insert_debug_history(&history_record).await;
+            }
+
+            Ok(out)
         }
         .await;
 
-        result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+        match result {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                let scrubbed_err = scrub_host_error_secrets(err, &secrets);
+                if req_record_history && scrubbed_err.code != "debug.cancelled" {
+                    let history_record = DebugHistoryRecord {
+                        id: format!("hist-{}", Uuid::new_v4()),
+                        workspace_id: req_ws_id,
+                        protocol: "http".to_string(),
+                        method: req_method_upper,
+                        url: scrub_explicit_secrets(&req_url_raw_for_history, &secrets),
+                        status_code: None,
+                        latency_ms: None,
+                        response_size_bytes: None,
+                        request_snapshot_json: serde_json::to_string(&json!({
+                            "url": scrub_explicit_secrets(&req_url_raw_for_history, &secrets),
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string()),
+                        response_snapshot_json: "{}".to_string(),
+                        error_json: serde_json::to_string(&scrubbed_err).ok(),
+                        created_at_utc: now_utc_rfc3339(),
+                    };
+                    let _ = self.inner.db.insert_debug_history(&history_record).await;
+                }
+                Err(scrubbed_err)
+            }
+        }
     }
 
     /// Executes a GraphQL query or mutation in-process via [`GraphQlClient`].
@@ -3602,6 +4174,481 @@ fn is_sensitive_header_name(name: &str) -> bool {
     SENSITIVE_HEADER_SUBSTRINGS
         .iter()
         .any(|needle| lower.contains(needle))
+}
+
+struct DebugCancelGuard {
+    runtime: DesktopHostRuntime,
+    request_id: String,
+}
+
+impl Drop for DebugCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.runtime.inner.active_debug_cancels.lock() {
+            map.remove(&self.request_id);
+        }
+    }
+}
+
+fn truncate_utf8_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn scrub_headers_with_secrets(
+    headers: &BTreeMap<String, String>,
+    secrets: &[String],
+) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let safe_val = if is_sensitive_header_name(k) {
+                "[REDACTED]".to_string()
+            } else {
+                scrub_explicit_secrets(v, secrets)
+            };
+            (k.clone(), safe_val)
+        })
+        .collect()
+}
+
+fn has_header_ci(headers: &BTreeMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+fn default_content_type_for_body_mode(mode: RequestBodyMode) -> Option<String> {
+    match mode {
+        RequestBodyMode::Json => Some("application/json".to_string()),
+        RequestBodyMode::Text => Some("text/plain; charset=utf-8".to_string()),
+        RequestBodyMode::Xml => Some("application/xml".to_string()),
+        RequestBodyMode::Html => Some("text/html; charset=utf-8".to_string()),
+        RequestBodyMode::Javascript => Some("application/javascript".to_string()),
+        RequestBodyMode::Urlencoded => Some("application/x-www-form-urlencoded".to_string()),
+        RequestBodyMode::Raw => Some("text/plain".to_string()),
+        RequestBodyMode::Binary => Some("application/octet-stream".to_string()),
+        RequestBodyMode::None | RequestBodyMode::Multipart => None,
+    }
+}
+
+fn infer_mime_from_path(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" => "application/json",
+        "txt" | "log" | "md" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "xml" => "application/xml",
+        "csv" => "text/csv; charset=utf-8",
+        "js" | "mjs" => "application/javascript",
+        "css" => "text/css",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+fn is_binary_content_type(ct: Option<&str>) -> bool {
+    let Some(raw) = ct else { return false };
+    let mime = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime.starts_with("image/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/")
+        || mime == "application/pdf"
+        || mime == "application/octet-stream"
+        || mime == "application/zip"
+        || mime == "application/gzip"
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for &byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn substitute_url_path_params(url: &str, path_params: &BTreeMap<String, String>) -> String {
+    if path_params.is_empty() {
+        return url.to_string();
+    }
+    let (before_hash, hash_suffix) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    };
+    let (before_query, query_suffix) = match before_hash.find('?') {
+        Some(i) => (&before_hash[..i], &before_hash[i..]),
+        None => (before_hash, ""),
+    };
+
+    // Preserve scheme + authority so `:port` or `${vars.base_url}` host prefixes are untouched.
+    let path_start = if let Some(scheme_idx) = before_query.find("://") {
+        let after_scheme = scheme_idx + 3;
+        match before_query[after_scheme..].find('/') {
+            Some(rel) => after_scheme + rel,
+            None => before_query.len(),
+        }
+    } else if before_query.starts_with('/') {
+        0
+    } else if before_query.starts_with("${") {
+        match before_query.find('}') {
+            Some(close_idx) => match before_query[close_idx + 1..].find('/') {
+                Some(rel) => close_idx + 1 + rel,
+                None => before_query.len(),
+            },
+            None => before_query.len(),
+        }
+    } else {
+        0
+    };
+
+    let prefix = &before_query[..path_start];
+    let path_part = &before_query[path_start..];
+    let replaced_segments: Vec<String> = path_part
+        .split('/')
+        .map(|seg| {
+            if let Some(name) = seg.strip_prefix(':') {
+                if let Some(val) = path_params.get(name) {
+                    return encode_path_segment(val);
+                }
+            } else if seg.starts_with('{') && seg.ends_with('}') && !seg.starts_with("${") {
+                let inner = &seg[1..seg.len() - 1];
+                if let Some(val) = path_params.get(inner) {
+                    return encode_path_segment(val);
+                }
+            }
+            seg.to_string()
+        })
+        .collect();
+
+    format!("{prefix}{}{query_suffix}{hash_suffix}", replaced_segments.join("/"))
+}
+
+fn apply_request_auth(
+    auth: &RequestAuthSpec,
+    engine: &mut TemplateEngine,
+    tpl_ctx: &Value,
+    rendered_url: &mut String,
+    rendered_headers: &mut BTreeMap<String, String>,
+    secrets: &mut Vec<String>,
+) -> Result<(), DesktopHostError> {
+    match auth.kind {
+        RequestAuthKind::None => {}
+        RequestAuthKind::Bearer => {
+            if !has_header_ci(rendered_headers, "authorization") && !auth.token.trim().is_empty() {
+                let token = render_template_text_if_needed(engine, auth.token.trim(), tpl_ctx)?;
+                if !token.is_empty() {
+                    secrets.push(token.clone());
+                    rendered_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+                }
+            }
+        }
+        RequestAuthKind::Basic => {
+            if !has_header_ci(rendered_headers, "authorization")
+                && (!auth.username.is_empty() || !auth.password.is_empty())
+            {
+                let user = render_template_text_if_needed(engine, &auth.username, tpl_ctx)?;
+                let pass = render_template_text_if_needed(engine, &auth.password, tpl_ctx)?;
+                if !pass.is_empty() {
+                    secrets.push(pass.clone());
+                }
+                let encoded = BASE64.encode(format!("{user}:{pass}").as_bytes());
+                secrets.push(encoded.clone());
+                rendered_headers.insert("Authorization".to_string(), format!("Basic {encoded}"));
+            }
+        }
+        RequestAuthKind::ApiKey => {
+            let key_name = auth.api_key_name.trim();
+            if !key_name.is_empty() && !auth.api_key_value.is_empty() {
+                let key_val =
+                    render_template_text_if_needed(engine, &auth.api_key_value, tpl_ctx)?;
+                if !key_val.is_empty() {
+                    secrets.push(key_val.clone());
+                    match auth.api_key_in {
+                        ApiKeyLocation::Header => {
+                            if !has_header_ci(rendered_headers, key_name) {
+                                rendered_headers.insert(key_name.to_string(), key_val);
+                            }
+                        }
+                        ApiKeyLocation::Query => {
+                            if let Ok(mut parsed) = Url::parse(rendered_url) {
+                                parsed.query_pairs_mut().append_pair(key_name, &key_val);
+                                *rendered_url = parsed.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_checked_file_bytes(
+    raw_path: &str,
+    field_label: &str,
+    running_total: &mut u64,
+) -> Result<(String, Vec<u8>), DesktopHostError> {
+    let path = Path::new(raw_path);
+    let meta = tokio::fs::metadata(path).await.map_err(|err| {
+        DesktopHostError::new(
+            "debug.file_not_readable",
+            format!("无法读取上传文件 `{field_label}` ({raw_path})：{err}"),
+            format!(
+                "Upload file `{}` ({}) is not readable: {err}",
+                sanitize_ascii(field_label),
+                sanitize_ascii(raw_path)
+            ),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(DesktopHostError::new(
+            "debug.file_not_readable",
+            format!("上传路径 `{field_label}` ({raw_path}) 不是普通文件"),
+            format!(
+                "Upload path `{}` ({}) is not a regular file",
+                sanitize_ascii(field_label),
+                sanitize_ascii(raw_path)
+            ),
+        ));
+    }
+    let next_total = running_total.saturating_add(meta.len());
+    if next_total > MAX_DEBUG_UPLOAD_BYTES {
+        return Err(DesktopHostError::new(
+            "debug.upload_too_large",
+            format!("上传文件总大小超出 50 MiB 上限（字段 `{field_label}`）"),
+            format!(
+                "Total upload size exceeds 50 MiB limit (field `{}`)",
+                sanitize_ascii(field_label)
+            ),
+        ));
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|err| {
+        DesktopHostError::new(
+            "debug.file_not_readable",
+            format!("读取上传文件 `{field_label}` ({raw_path}) 失败：{err}"),
+            format!(
+                "Failed to read upload file `{}` ({}): {err}",
+                sanitize_ascii(field_label),
+                sanitize_ascii(raw_path)
+            ),
+        )
+    })?;
+    *running_total = next_total;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    Ok((filename, bytes))
+}
+
+async fn read_binary_upload_file(raw_path: &str) -> Result<(String, Vec<u8>), DesktopHostError> {
+    let mut total = 0u64;
+    let (_filename, bytes) = read_checked_file_bytes(raw_path, "binary", &mut total).await?;
+    Ok((infer_mime_from_path(Path::new(raw_path)), bytes))
+}
+
+async fn build_multipart_body(
+    fields: &[MultipartFieldSpec],
+    engine: &mut TemplateEngine,
+    tpl_ctx: &Value,
+) -> Result<(String, Vec<u8>), DesktopHostError> {
+    let mut total_bytes = 0u64;
+    let mut parts = Vec::new();
+    for field in fields.iter().filter(|f| f.enabled) {
+        let key = field.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let explicit_ct = (!field.content_type.trim().is_empty())
+            .then(|| field.content_type.trim().to_string());
+        match field.field_type {
+            MultipartFieldKind::Text => {
+                let val = render_template_text_if_needed(engine, &field.value, tpl_ctx)?;
+                total_bytes = total_bytes.saturating_add(val.len() as u64);
+                if total_bytes > MAX_DEBUG_UPLOAD_BYTES {
+                    return Err(DesktopHostError::new(
+                        "debug.upload_too_large",
+                        "Multipart 请求体总大小超出 50 MiB 上限",
+                        "Total multipart payload size exceeds 50 MiB limit",
+                    ));
+                }
+                parts.push(MultipartField {
+                    name: key.to_string(),
+                    value: MultipartFieldValue::Text { value: val },
+                    content_type: explicit_ct,
+                });
+            }
+            MultipartFieldKind::File => {
+                let raw_path = field.file_path.trim();
+                if raw_path.is_empty() {
+                    return Err(DesktopHostError::new(
+                        "debug.file_not_readable",
+                        format!("Multipart 文件字段 `{key}` 未选择本地文件"),
+                        format!(
+                            "Multipart file field `{}` has no selected local file",
+                            sanitize_ascii(key)
+                        ),
+                    ));
+                }
+                let (filename, bytes) =
+                    read_checked_file_bytes(raw_path, key, &mut total_bytes).await?;
+                let mime = explicit_ct
+                    .clone()
+                    .unwrap_or_else(|| infer_mime_from_path(Path::new(raw_path)));
+                parts.push(MultipartField {
+                    name: key.to_string(),
+                    value: MultipartFieldValue::File {
+                        filename,
+                        content_type: Some(mime),
+                        bytes,
+                    },
+                    content_type: explicit_ct,
+                });
+            }
+        }
+    }
+    let boundary = generate_multipart_boundary();
+    Ok(encode_multipart_form_data(&parts, &boundary))
+}
+
+fn apply_auto_default_headers(
+    headers: &mut BTreeMap<String, String>,
+    disabled_auto_headers: &[String],
+    auto_decompress: bool,
+    inferred_content_type: Option<&str>,
+) {
+    let is_disabled = |name: &str| {
+        disabled_auto_headers
+            .iter()
+            .any(|d| d.trim().eq_ignore_ascii_case(name))
+    };
+
+    let mut defaults: Vec<(&str, String)> = vec![
+        ("SimMock-Request-Id", Uuid::new_v4().to_string()),
+        ("User-Agent", DEFAULT_DESKTOP_USER_AGENT.to_string()),
+        ("Connection", "keep-alive".to_string()),
+        ("Accept", "*/*".to_string()),
+        ("Cache-Control", "no-cache".to_string()),
+    ];
+    if auto_decompress {
+        defaults.push(("Accept-Encoding", "gzip, deflate, br".to_string()));
+    }
+    if let Some(ct) = inferred_content_type {
+        defaults.push(("Content-Type", ct.to_string()));
+    }
+
+    for (name, val) in defaults {
+        if !is_disabled(name) && !has_header_ci(headers, name) {
+            headers.insert(name.to_string(), val);
+        }
+    }
+}
+
+fn extract_value_from_response(
+    source: &str,
+    body_json: &Option<Value>,
+    headers: &BTreeMap<String, String>,
+    set_cookies: &[String],
+) -> Result<String, (String, String)> {
+    if let Some(path) = source.strip_prefix("body:") {
+        let Some(root) = body_json.as_ref() else {
+            return Err((
+                "响应体不是有效 JSON，无法按 JSONPath 提取".to_string(),
+                "Response body is not valid JSON for JSONPath extraction".to_string(),
+            ));
+        };
+        let mut current = root;
+        let trimmed = path.trim().strip_prefix("$.").unwrap_or(path.trim().strip_prefix('$').unwrap_or(path.trim()));
+        for segment in trimmed.split('.').filter(|s| !s.is_empty()) {
+            let (key, index) = if let (Some(lb), Some(rb)) = (segment.find('['), segment.find(']')) {
+                let k = &segment[..lb];
+                let idx = segment[lb + 1..rb].parse::<usize>().ok();
+                (k, idx)
+            } else {
+                (segment, None)
+            };
+            if !key.is_empty() {
+                current = current.get(key).ok_or_else(|| {
+                    (
+                        format!("响应 JSON 中不存在路径 `{source}`"),
+                        format!("JSONPath `{}` not found in response body", sanitize_ascii(source)),
+                    )
+                })?;
+            }
+            if let Some(i) = index {
+                current = current.get(i).ok_or_else(|| {
+                    (
+                        format!("响应 JSON 数组索引越界 `{source}`"),
+                        format!("Array index out of bounds for `{}`", sanitize_ascii(source)),
+                    )
+                })?;
+            }
+        }
+        return Ok(match current {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        });
+    }
+
+    if let Some(name) = source.strip_prefix("header:") {
+        let needle = name.trim().to_ascii_lowercase();
+        return headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == needle)
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| {
+                (
+                    format!("响应头中不存在 `{name}`"),
+                    format!("Response header `{}` not found", sanitize_ascii(name)),
+                )
+            });
+    }
+
+    if let Some(name) = source.strip_prefix("cookie:") {
+        let needle = name.trim();
+        for raw in set_cookies {
+            if let Some(first_pair) = raw.split(';').next() {
+                if let Some((ck, cv)) = first_pair.split_once('=') {
+                    if ck.trim() == needle {
+                        return Ok(cv.trim().to_string());
+                    }
+                }
+            }
+        }
+        return Err((
+            format!("响应 Cookie 中不存在 `{needle}`"),
+            format!("Response cookie `{}` not found", sanitize_ascii(needle)),
+        ));
+    }
+
+    Err((
+        format!("不支持的提取源 `{source}`（请使用 body:$.path、header:name 或 cookie:name）"),
+        format!(
+            "Unsupported extract source `{}` (use body:$.path, header:name, or cookie:name)",
+            sanitize_ascii(source)
+        ),
+    ))
 }
 
 fn scrub_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -6466,14 +7513,19 @@ service Greeter {
             method: "GET".to_string(),
             url: format!("http://127.0.0.1:{port}/ping"),
             params: Vec::new(),
+            path_params: Vec::new(),
             headers: vec![RequestKvItem {
                 key: "Authorization".to_string(),
                 value: "Bearer ${vars.TOKEN}".to_string(),
                 enabled: true,
                 description: String::new(),
             }],
+            disabled_auto_headers: Vec::new(),
             body_mode: RequestBodyMode::None,
             body_text: String::new(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            auth: RequestAuthSpec::default(),
             graphql_query: String::new(),
             graphql_variables: String::new(),
             graphql_operation_name: String::new(),
@@ -6485,6 +7537,8 @@ service Greeter {
             ws_send_text: String::new(),
             ws_frame_type: WsFrameType::Text,
             assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            settings: crate::workspace_store::RequestSettingsSpec::default(),
             description: "Caller request".to_string(),
         };
 
@@ -6549,6 +7603,246 @@ service Greeter {
             .await
             .expect("snapshot after rejected save");
         assert_eq!(reloaded.requests, vec![req_item]);
+
+        runtime.shutdown_all().await;
+    }
+
+    #[test]
+    fn substitute_url_path_params_preserves_ports_and_templates() {
+        let mut params = BTreeMap::new();
+        params.insert("id".to_string(), "a/b c".to_string());
+        params.insert("ver".to_string(), "beta".to_string());
+
+        let url = "https://api.example.com:8443/users/:id/items/{ver}?tab=1#top";
+        assert_eq!(
+            substitute_url_path_params(url, &params),
+            "https://api.example.com:8443/users/a%2Fb%20c/items/beta?tab=1#top"
+        );
+        let tpl_url = "${vars.base_url}/users/:id";
+        assert_eq!(
+            substitute_url_path_params(tpl_url, &params),
+            "${vars.base_url}/users/a%2Fb%20c"
+        );
+    }
+
+    #[test]
+    fn apply_auto_default_headers_respects_disabled_and_case_insensitive_override() {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/custom+json".to_string());
+        apply_auto_default_headers(
+            &mut headers,
+            &["cache-control".to_string(), "SIMMOCK-REQUEST-ID".to_string()],
+            true,
+            Some("application/json"),
+        );
+
+        assert_eq!(headers.get("content-type").map(String::as_str), Some("application/custom+json"));
+        assert!(!headers.contains_key("Content-Type"));
+        assert!(!headers.contains_key("Cache-Control"));
+        assert!(!headers.contains_key("SimMock-Request-Id"));
+        assert_eq!(headers.get("User-Agent").map(String::as_str), Some("SimMock/1.0.0"));
+        assert_eq!(headers.get("Accept-Encoding").map(String::as_str), Some("gzip, deflate, br"));
+        assert_eq!(headers.get("Accept").map(String::as_str), Some("*/*"));
+    }
+
+    #[tokio::test]
+    async fn execute_http_supports_multipart_binary_auth_cancel_extract_and_scrubbed_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = RuntimeDb::open(&temp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+        let vault = KeyringVault::with_data_dir(temp.path().to_path_buf());
+        let runtime = DesktopHostRuntime::new(db, vault).expect("create runtime");
+
+        let upload_file = temp.path().join("sample.txt");
+        std::fs::write(&upload_file, "hello-upload").expect("write upload file");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut collected = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len = 0usize;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        collected.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = collected.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let hdr_str = String::from_utf8_lossy(&collected[..pos]);
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if collected.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&collected).to_string();
+                    if raw.contains("GET /slow ") {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    let body = serde_json::json!({
+                        "token": "tok_extracted_123",
+                        "echo_has_multipart": raw.to_ascii_lowercase().contains("multipart/form-data"),
+                        "echo_has_file": raw.contains("hello-upload"),
+                        "echo_has_auth": raw.to_ascii_lowercase().contains("authorization: bearer"),
+                        "echo_has_ua": raw.to_ascii_lowercase().contains("user-agent: simmock/1.0.0"),
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Req: req-xyz\r\nSet-Cookie: sid=s123; Path=/\r\nSet-Cookie: lang=zh; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Multipart + Auth + auto headers + cookies + history scrubbing
+        let mp_res = runtime
+            .execute_http(DebugHttpRequest {
+                method: "POST".to_string(),
+                url: format!("http://{addr}/upload"),
+                body_mode: Some(RequestBodyMode::Multipart),
+                multipart_fields: vec![
+                    MultipartFieldSpec {
+                        key: "note".to_string(),
+                        field_type: MultipartFieldKind::Text,
+                        value: "demo".to_string(),
+                        ..Default::default()
+                    },
+                    MultipartFieldSpec {
+                        key: "file".to_string(),
+                        field_type: MultipartFieldKind::File,
+                        file_path: upload_file.to_string_lossy().to_string(),
+                        ..Default::default()
+                    },
+                ],
+                auth: Some(RequestAuthSpec {
+                    kind: RequestAuthKind::Bearer,
+                    token: "super-secret-token-xyz".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("multipart execute succeeds");
+
+        let json_body = mp_res.body_json.expect("json body");
+        assert_eq!(json_body["echo_has_multipart"], true);
+        assert_eq!(json_body["echo_has_file"], true);
+        assert_eq!(json_body["echo_has_auth"], true);
+        assert_eq!(json_body["echo_has_ua"], true);
+        assert_eq!(mp_res.set_cookies.len(), 2);
+        assert_eq!(
+            mp_res.resolved_request.headers.get("Authorization").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        let history = runtime
+            .query_debug_history(DebugHistoryQuery::default())
+            .await
+            .expect("query history");
+        assert_eq!(history.len(), 1);
+        assert!(!history[0].request_snapshot_json.contains("super-secret-token-xyz"));
+
+        // 2. Binary upload
+        let bin_res = runtime
+            .execute_http(DebugHttpRequest {
+                method: "PUT".to_string(),
+                url: format!("http://{addr}/binary"),
+                body_mode: Some(RequestBodyMode::Binary),
+                binary_file_path: Some(upload_file.to_string_lossy().to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("binary execute succeeds");
+        assert_eq!(bin_res.body_json.unwrap()["echo_has_file"], true);
+
+        // 3. Missing file error
+        let missing_err = runtime
+            .execute_http(DebugHttpRequest {
+                method: "PUT".to_string(),
+                url: format!("http://{addr}/binary"),
+                body_mode: Some(RequestBodyMode::Binary),
+                binary_file_path: Some(temp.path().join("nope.bin").to_string_lossy().to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("missing binary file must fail");
+        assert_eq!(missing_err.code, "debug.file_not_readable");
+
+        // 4. Cancel in-flight request
+        let rt_bg = runtime.clone();
+        let req_id = "cancel-me-1".to_string();
+        let slow_handle = tokio::spawn(async move {
+            rt_bg
+                .execute_http(DebugHttpRequest {
+                    request_id: Some("cancel-me-1".to_string()),
+                    method: "GET".to_string(),
+                    url: format!("http://{addr}/slow"),
+                    timeout_ms: Some(10_000),
+                    ..Default::default()
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(runtime.cancel_debug_request(&req_id));
+        assert!(!runtime.cancel_debug_request(&req_id));
+        let cancel_err = slow_handle.await.expect("join").expect_err("must cancel");
+        assert_eq!(cancel_err.code, "debug.cancelled");
+
+        // 5. Extract value helpers
+        assert_eq!(
+            extract_value_from_response(
+                "body:$.token",
+                &Some(serde_json::json!({"token": "abc"})),
+                &BTreeMap::new(),
+                &[],
+            )
+            .unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            extract_value_from_response(
+                "header:X-Req",
+                &None,
+                &BTreeMap::from([("x-req".to_string(), "req-xyz".to_string())]),
+                &[],
+            )
+            .unwrap(),
+            "req-xyz"
+        );
+        assert_eq!(
+            extract_value_from_response(
+                "cookie:sid",
+                &None,
+                &BTreeMap::new(),
+                &["sid=s123; Path=/".to_string()],
+            )
+            .unwrap(),
+            "s123"
+        );
 
         runtime.shutdown_all().await;
     }

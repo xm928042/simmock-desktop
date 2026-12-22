@@ -7,6 +7,7 @@ import type {
   MatchType,
   ProtocolKind,
   SseEventSpec,
+  RequestBodyMode,
   WsFrameSpec,
   WsFrameType,
   WsRulesSpec,
@@ -94,7 +95,7 @@ export interface MockToDebugHydration {
   url: string
   params: KvRow[]
   headers: KvRow[]
-  bodyMode: 'none' | 'json' | 'raw' | 'form'
+  bodyMode: RequestBodyMode
   bodyText: string
   graphqlQuery: string
   graphqlVariables: string
@@ -539,7 +540,7 @@ export function buildDebugRequestFromMockRoute(
     }
   }
 
-  let bodyMode: 'none' | 'json' | 'raw' | 'form' = 'none'
+  let bodyMode: RequestBodyMode = 'none'
   let bodyText = ''
   if (targetStub && Object.keys(targetStub.match_body ?? {}).length > 0) {
     const sampleObj: Record<string, JsonValue> = {}

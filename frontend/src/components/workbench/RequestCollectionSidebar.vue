@@ -6,27 +6,45 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Folder,
   FolderOpen,
   FolderPlus,
+  List,
   Pencil,
   Plus,
+  RefreshCw,
+  Save,
   Search,
   Trash2,
   X,
   Zap,
 } from 'lucide-vue-next'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
+import { useDebugStore } from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
-import type { ProtocolKind, SavedRequestSpec } from '../../types/host.ts'
-import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
+import type { DebugHistoryRecord, ProtocolKind, SavedRequestSpec } from '../../types/host.ts'
+import {
+  createKvRow,
+  parseQueryParamsFromUrl,
+  protocolDisplayBadge,
+} from '../../utils/apiDraft.ts'
+import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { normalizeBodyMode } from '../../utils/httpDebugHelpers.ts'
 
 type ProtocolFilter = 'all' | ProtocolKind
+type SidebarView = 'collections' | 'history'
+
+interface HistoryDayGroup {
+  key: 'today' | 'yesterday' | 'earlier'
+  label: string
+  items: DebugHistoryRecord[]
+}
 
 interface RequestDirectoryGroup {
   dirPath: string
@@ -40,6 +58,16 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
+const debug = useDebugStore()
+
+const sidebarView = ref<SidebarView>('collections')
+const historyRecords = ref<DebugHistoryRecord[]>([])
+const historyLoading = ref(false)
+const historySearch = ref('')
+const historyMethodFilter = ref<string>('ALL')
+const HISTORY_METHODS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
+let historySeq = 0
+let historyDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
 const searchQuery = ref('')
 const debouncedQuery = ref('')
@@ -387,8 +415,220 @@ onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
 })
 
+const AUTO_HEADER_SKIP = new Set(['host', 'content-length', 'simmock-request-id'])
+
+function isMaskedSecretPlaceholder(val: string): boolean {
+  const trimmed = val.trim()
+  return (
+    trimmed === '[REDACTED]' ||
+    trimmed === '***' ||
+    trimmed === '••••••' ||
+    trimmed.includes('[REDACTED]')
+  )
+}
+
+function parseHistorySnapshot(rec: DebugHistoryRecord): {
+  headers: Array<[string, string]>
+  bodyPreview: string
+  contentType: string
+} {
+  try {
+    const parsed = JSON.parse(rec.request_snapshot_json) as Record<string, unknown>
+    const rawHeaders =
+      parsed && typeof parsed.headers === 'object' && parsed.headers && !Array.isArray(parsed.headers)
+        ? (parsed.headers as Record<string, unknown>)
+        : {}
+    let contentType = ''
+    const headers: Array<[string, string]> = []
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      const val = typeof v === 'string' ? v : String(v ?? '')
+      const lower = k.toLowerCase()
+      if (lower === 'content-type') contentType = val.toLowerCase()
+      if (AUTO_HEADER_SKIP.has(lower)) continue
+      if (isMaskedSecretPlaceholder(val)) continue
+      if (val.trim().length === 0) continue
+      headers.push([k, val])
+    }
+    const bodyPreview = typeof parsed.body_preview === 'string' ? parsed.body_preview : ''
+    return { headers, bodyPreview, contentType }
+  } catch {
+    return { headers: [], bodyPreview: '', contentType: '' }
+  }
+}
+
+function inferBodyModeFromContentType(ct: string): 'json' | 'xml' | 'html' | 'text' | 'raw' {
+  if (ct.includes('json')) return 'json'
+  if (ct.includes('xml')) return 'xml'
+  if (ct.includes('html')) return 'html'
+  if (ct.includes('text/plain')) return 'text'
+  return 'raw'
+}
+
+async function loadHistory(): Promise<void> {
+  const seq = ++historySeq
+  historyLoading.value = true
+  try {
+    const rows = await hostClient.debugHistoryList({
+      workspace_id: workspace.activeWorkspaceId,
+      search: historySearch.value.trim() || null,
+      method: historyMethodFilter.value === 'ALL' ? null : historyMethodFilter.value,
+      limit: 200,
+    })
+    if (seq !== historySeq) return
+    historyRecords.value = rows
+  } catch {
+    if (seq === historySeq) historyRecords.value = []
+  } finally {
+    if (seq === historySeq) historyLoading.value = false
+  }
+}
+
+watch(sidebarView, (view) => {
+  if (view === 'history') {
+    void loadHistory()
+  }
+})
+
+watch(
+  () => [workspace.activeWorkspaceId, debug.outboundConsole.length],
+  () => {
+    if (sidebarView.value === 'history') {
+      void loadHistory()
+    }
+  },
+)
+
+watch([historySearch, historyMethodFilter], () => {
+  if (sidebarView.value !== 'history') return
+  if (historyDebounceTimer) clearTimeout(historyDebounceTimer)
+  historyDebounceTimer = setTimeout(() => {
+    void loadHistory()
+  }, 150)
+})
+
+const historyGroups = computed<HistoryDayGroup[]>(() => {
+  const now = new Date()
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
+  const yesterdayKey = `${yesterday.getFullYear()}-${yesterday.getMonth()}-${yesterday.getDate()}`
+
+  const buckets: Record<'today' | 'yesterday' | 'earlier', DebugHistoryRecord[]> = {
+    today: [],
+    yesterday: [],
+    earlier: [],
+  }
+  for (const rec of historyRecords.value) {
+    const d = new Date(rec.created_at_utc)
+    if (Number.isNaN(d.getTime())) {
+      buckets.earlier.push(rec)
+      continue
+    }
+    const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+    if (key === todayKey) buckets.today.push(rec)
+    else if (key === yesterdayKey) buckets.yesterday.push(rec)
+    else buckets.earlier.push(rec)
+  }
+
+  const out: HistoryDayGroup[] = []
+  if (buckets.today.length > 0) {
+    out.push({ key: 'today', label: t('workbench.historyToday'), items: buckets.today })
+  }
+  if (buckets.yesterday.length > 0) {
+    out.push({ key: 'yesterday', label: t('workbench.historyYesterday'), items: buckets.yesterday })
+  }
+  if (buckets.earlier.length > 0) {
+    out.push({ key: 'earlier', label: t('workbench.historyEarlier'), items: buckets.earlier })
+  }
+  return out
+})
+
+function historyStatusTone(code: number | null | undefined): string {
+  if (!code) return 'danger'
+  if (code >= 200 && code < 300) return 'success'
+  if (code >= 300 && code < 400) return 'accent'
+  if (code >= 400 && code < 500) return 'warning'
+  return 'danger'
+}
+
+function handleReplayHistory(rec: DebugHistoryRecord): void {
+  const snap = parseHistorySnapshot(rec)
+  const shortUrl = rec.url.replace(/^https?:\/\//i, '').slice(0, 36)
+  const tab = tabs.openQuickRequestTab('http', {
+    method: rec.method || 'GET',
+    title: shortUrl || rec.method,
+    workspaceId: workspace.activeWorkspaceId,
+  })
+  const state = debug.ensureTabState(tab.id, { protocol: 'http', method: rec.method || 'GET' })
+  state.protocol = 'http'
+  state.method = (rec.method || 'GET').toUpperCase()
+  state.url = rec.url
+  state.params = parseQueryParamsFromUrl(rec.url)
+  state.headers = snap.headers.map(([k, v]) => createKvRow(k, v, true))
+  if (snap.bodyPreview && !isMaskedSecretPlaceholder(snap.bodyPreview)) {
+    state.bodyMode = normalizeBodyMode(inferBodyModeFromContentType(snap.contentType))
+    state.bodyText = snap.bodyPreview
+  } else {
+    state.bodyMode = 'none'
+    state.bodyText = ''
+  }
+  tabs.markTabDirty(tab.id, true)
+  workbench.setActiveModule('api_caller')
+}
+
+function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
+  if (!workspace.activeWorkspaceId) return
+  const snap = parseHistorySnapshot(rec)
+  const draft = requests.createDefaultSavedRequest('http', '')
+  draft.name = rec.url.replace(/^https?:\/\//i, '').slice(0, 48) || `${rec.method} Request`
+  draft.method = (rec.method || 'GET').toUpperCase()
+  draft.url = rec.url
+  draft.params = parseQueryParamsFromUrl(rec.url).map((r) => ({
+    key: r.key,
+    value: r.value,
+    enabled: r.enabled,
+    description: r.description ?? '',
+  }))
+  draft.headers = snap.headers.map(([k, v]) => ({
+    key: k,
+    value: v,
+    enabled: true,
+    description: '',
+  }))
+  if (snap.bodyPreview && !isMaskedSecretPlaceholder(snap.bodyPreview)) {
+    draft.body_mode = normalizeBodyMode(inferBodyModeFromContentType(snap.contentType))
+    draft.body_text = snap.bodyPreview
+  }
+  const inserted = requests.upsertRequest(draft)
+  if (inserted) {
+    workbench.setActiveModule('api_caller')
+    const opened = tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+    tabs.markTabDirty(opened.id, true)
+  }
+}
+
+async function handleDeleteHistory(id: string): Promise<void> {
+  try {
+    const ok = await hostClient.debugHistoryDelete(id)
+    if (ok) {
+      historyRecords.value = historyRecords.value.filter((r) => r.id !== id)
+    }
+  } catch {
+    // Keep UI state intact if delete fails.
+  }
+}
+
+async function handleClearHistory(): Promise<void> {
+  try {
+    await hostClient.debugHistoryClear(workspace.activeWorkspaceId)
+    historyRecords.value = []
+  } catch {
+    // Keep UI state intact if clear fails.
+  }
+}
+
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
+  if (historyDebounceTimer) clearTimeout(historyDebounceTimer)
   document.removeEventListener('mousedown', handleDocumentClick)
   document.removeEventListener('mousemove', onResizeMove)
   document.removeEventListener('mouseup', onResizeEnd)
@@ -419,10 +659,37 @@ onBeforeUnmount(() => {
     <div class="sidebar-header">
       <div class="sidebar-title-row">
         <span class="sidebar-title truncate">{{ t('workbench.moduleApiCaller') }}</span>
-        <span v-if="requests.isDirty" class="sidebar-dirty-pill">
+        <span v-if="requests.isDirty && sidebarView === 'collections'" class="sidebar-dirty-pill">
           {{ t('editor.dirty') }}
         </span>
       </div>
+
+      <div class="sidebar-view-switch" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          class="view-switch-btn"
+          :class="{ 'is-active': sidebarView === 'collections' }"
+          :aria-selected="sidebarView === 'collections'"
+          @click="sidebarView = 'collections'"
+        >
+          <List :size="12" />
+          <span>{{ t('workbench.sidebarCollections') }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-switch-btn"
+          :class="{ 'is-active': sidebarView === 'history' }"
+          :aria-selected="sidebarView === 'history'"
+          @click="sidebarView = 'history'"
+        >
+          <Clock :size="12" />
+          <span>{{ t('workbench.sidebarHistory') }}</span>
+        </button>
+      </div>
+
+      <template v-if="sidebarView === 'collections'">
 
       <div class="search-box">
         <Search :size="13" class="search-icon" />
@@ -521,10 +788,124 @@ onBeforeUnmount(() => {
           {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
         </button>
       </div>
+      </template>
+
+      <template v-else>
+        <div class="search-box">
+          <Search :size="13" class="search-icon" />
+          <input
+            v-model="historySearch"
+            type="text"
+            class="search-input"
+            :placeholder="t('workbench.historySearchPlaceholder')"
+          />
+          <button
+            v-if="historySearch"
+            type="button"
+            class="search-clear"
+            @click="historySearch = ''"
+          >
+            <X :size="12" />
+          </button>
+        </div>
+
+        <div class="header-actions">
+          <select v-model="historyMethodFilter" class="sm-select history-method-select sm-mono">
+            <option v-for="m in HISTORY_METHODS" :key="m" :value="m">
+              {{ m === 'ALL' ? t('workbench.historyAllMethods') : m }}
+            </option>
+          </select>
+
+          <div class="history-toolbar-btns">
+            <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+              :title="t('workbench.refreshList')"
+              :aria-label="t('workbench.refreshList')"
+              @click="loadHistory"
+            >
+              <RefreshCw :size="13" />
+            </button>
+            <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--sm"
+              :disabled="historyRecords.length === 0"
+              :title="t('workbench.historyClear')"
+              @click="handleClearHistory"
+            >
+              <Trash2 :size="12" />
+              <span>{{ t('workbench.historyClear') }}</span>
+            </button>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <!-- History View -->
+    <div v-if="sidebarView === 'history'" class="sidebar-tree sm-scroll">
+      <div v-if="!historyLoading && historyGroups.length === 0" class="sm-empty-state">
+        <Clock :size="24" class="empty-icon" />
+        <p class="empty-text">{{ t('workbench.historyEmpty') }}</p>
+      </div>
+      <div v-else class="tree-groups">
+        <div v-for="group in historyGroups" :key="group.key" class="tree-group">
+          <div class="history-day-label">{{ group.label }}</div>
+          <div
+            v-for="rec in group.items"
+            :key="rec.id"
+            v-memo="[rec.id, rec.status_code, rec.latency_ms]"
+            class="api-row history-row"
+            :title="`${rec.method} ${rec.url}`"
+            @click="handleReplayHistory(rec)"
+          >
+            <span
+              class="sm-proto-badge sm-proto-badge--sm"
+              :class="`sm-proto-badge--${protocolDisplayBadge('http', rec.method).tone}`"
+            >
+              {{ rec.method }}
+            </span>
+
+            <div class="api-row-meta">
+              <div class="api-row-name sm-mono truncate">{{ rec.url }}</div>
+              <div class="history-row-meta">
+                <span
+                  class="history-status-pill sm-mono"
+                  :class="`history-status-pill--${historyStatusTone(rec.status_code)}`"
+                >
+                  {{ rec.status_code ?? 'ERR' }}
+                </span>
+                <span v-if="rec.latency_ms !== null && rec.latency_ms !== undefined" class="api-row-path sm-mono">
+                  {{ formatDurationMs(rec.latency_ms) }}
+                </span>
+              </div>
+            </div>
+
+            <div class="row-actions" @click.stop>
+              <button
+                v-if="workspace.activeWorkspaceId"
+                type="button"
+                class="row-action-btn"
+                :title="t('workbench.historySaveToCollection')"
+                @click="handleSaveHistoryToCollection(rec)"
+              >
+                <Save :size="12" />
+              </button>
+              <button
+                type="button"
+                class="row-action-btn row-action-btn--danger"
+                :title="t('workbench.historyDelete')"
+                @click="handleDeleteHistory(rec.id)"
+              >
+                <Trash2 :size="12" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Directory Tree / Empty States -->
-    <div ref="sidebarTreeRef" class="sidebar-tree sm-scroll">
+    <div v-else ref="sidebarTreeRef" class="sidebar-tree sm-scroll">
       <!-- No workspace open -->
       <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
         <FolderOpen :size="26" class="empty-icon" />
@@ -1110,5 +1491,90 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sidebar-view-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+}
+
+.view-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.view-switch-btn.is-active {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  font-weight: 600;
+}
+
+.history-method-select {
+  height: 25px;
+  padding: 0 6px;
+  font-size: 11px;
+  min-width: 78px;
+}
+
+.history-toolbar-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.history-day-label {
+  padding: 6px 6px 2px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--sm-wb-text-muted);
+  text-transform: uppercase;
+}
+
+.history-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.history-status-pill {
+  padding: 0 5px;
+  border-radius: var(--sm-wb-radius-xs);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.history-status-pill--success {
+  background: var(--sm-wb-success-soft);
+  color: var(--sm-wb-success);
+}
+
+.history-status-pill--accent {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+}
+
+.history-status-pill--warning {
+  background: var(--sm-wb-warning-soft);
+  color: var(--sm-wb-warning);
+}
+
+.history-status-pill--danger {
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
 }
 </style>

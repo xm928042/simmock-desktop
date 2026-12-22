@@ -12,6 +12,7 @@ const props = withDefaults(
     readOnly?: boolean
     theme?: 'dark' | 'light'
     minHeight?: number
+    wordWrap?: 'on' | 'off'
   }>(),
   {
     language: 'json',
@@ -19,6 +20,7 @@ const props = withDefaults(
     readOnly: false,
     theme: undefined,
     minHeight: 240,
+    wordWrap: 'on',
   },
 )
 
@@ -69,6 +71,9 @@ function isEditorReadOnly(): boolean {
 }
 
 function effectiveLanguage(): string {
+  if (isEditorReadOnly() && props.language === 'json') {
+    return 'json'
+  }
   return props.language === 'json' ? LANG_ID : props.language
 }
 
@@ -187,7 +192,9 @@ onMounted(async () => {
       lineHeight: 20,
       tabSize: 2,
       scrollBeyondLastLine: false,
-      wordWrap: 'on',
+      folding: true,
+      renderLineHighlight: isEditorReadOnly() ? 'none' : 'line',
+      wordWrap: props.wordWrap,
     })
 
     editor.onDidChangeModelContent(() => {
@@ -226,6 +233,13 @@ watch(
   () => isEditorReadOnly(),
   (ro) => {
     editor?.updateOptions({ readOnly: ro })
+  },
+)
+
+watch(
+  () => props.wordWrap,
+  (wrap) => {
+    editor?.updateOptions({ wordWrap: wrap })
   },
 )
 

@@ -3,7 +3,10 @@
 ## 1. 核心工作流（双工作台 + 6 步闭环）
 
 1. **打开或新建 Git 友好工作区（Workspace）**：首次打开会自动初始化包含示例接口的本地工作区；也可点击顶栏工作区选择器新建或打开已有 Git 仓库目录。打开仅包含 `apis/` 的存量工作区时，原有路由全部归属「Mock 服务」，可在「API 调用」空状态按需新建或一键复制生成初始请求集合。
-2. **在「API 调用」进行日常联调**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录管理、环境变量替换、HTTP 断言、`Params / Headers / Body / 断言` 四栏编辑、一键 **「填入本地 Mock 地址」** 以及复制 cURL；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
+2. **在「API 调用」进行日常联调**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录与本地历史记录（`集合 | 历史` 切换，持久化至应用私有 SQLite WAL，支持重放与存为集合）、环境变量替换、HTTP 断言、一键 **「填入本地 Mock 地址」**、在途请求 **「取消」** 以及升级版复制 cURL；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
+   - **完整请求编辑器**：`Params`（自动识别 URL 路径变量 `:id`/`{id}` + 查询参数批量编辑）、`Headers`（自动生成默认请求头 `SimMock-Request-Id`、`Host`、`User-Agent`、`Connection`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Length`、`Content-Type` 与 Auth 预览，支持显隐切换、单行开关与自定义同名覆盖划线提示）、`Auth`（Bearer / Basic / API Key 与明文密钥风险提示）、`Body`（统一 10 模式下拉切换：`none / json / text / xml / html / javascript / raw / multipart / urlencoded / binary`，含文件选择上传）、`Assertions`、`Extract`（零 JS 沙箱声明式响应提取至本地环境或 OS 钥匙串）以及 `Settings`（超时、重定向、最大响应体积、自动解压、本机自签名 TLS 跳过校验）。
+   - **响应检视器**：支持只读 Monaco 代码折叠/行号/`⌘F` 搜索与自动换行切换（大于 2 MiB 自动截断提示并引导下载）、`Preview`（图片 Blob 预览、严格 `sandbox=""` 隔离 HTML 预览与二进制下载卡片）、二进制安全 **「下载保存」**、`Cookies` 解析表以及 `gzip`/`br` 解压与重定向次数徽标。
+   - **底部调试控制台（Console）**：与 **Mock 实时流量**共享底部可拖拽抽屉，按双页签实时查看脱敏后的出站请求头、响应头、耗时、重定向/解压状态及错误明细。
 3. **响应一键「转存到 Mock 服务」**：在 `API 调用` 获得任意协议响应后，点击响应区顶部 **「转存到 Mock 服务」**：
    - 可选择 **「原样响应（Raw）」** 或对 JSON 响应执行 **「智能模板化（Templatize）」** 逆向生成动态 Faker/模板；
    - 自动按协议/方法/路径匹配已有 Mock 路由，支持 **「追加为新分身」** 或 **「新建 Mock 路由」**，写入 `apis/` 并热更新运行中的本地 Mock 服务；保存后可点击 **「前往 Mock 服务查看」** 直达对应分身。

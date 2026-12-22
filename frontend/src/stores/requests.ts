@@ -9,6 +9,7 @@ import type {
   WorkspaceSnapshot,
 } from '../types/host.ts'
 import { cloneValue, defaultMethodForProtocol } from '../utils/apiDraft.ts'
+import { createDefaultAuthSpec, createDefaultSettingsSpec } from '../utils/httpDebugHelpers.ts'
 import { parseHostError } from '../utils/hostError.ts'
 import { useWorkspaceStore } from './workspace.ts'
 
@@ -177,12 +178,17 @@ export const useRequestsStore = defineStore('requests', () => {
               ? 'http://127.0.0.1:9000/graphql'
               : 'http://127.0.0.1:9000/api/new-request',
       params: [],
+      path_params: [],
       headers:
         protocol === 'graphql'
           ? [{ key: 'Content-Type', value: 'application/json', enabled: true, description: '' }]
           : [],
+      disabled_auto_headers: [],
       body_mode: protocol === 'http' ? 'none' : 'json',
       body_text: '',
+      multipart_fields: [],
+      binary_file_path: '',
+      auth: createDefaultAuthSpec(),
       graphql_query: 'query {\n  \n}',
       graphql_variables: '{}',
       graphql_operation_name: '',
@@ -194,6 +200,8 @@ export const useRequestsStore = defineStore('requests', () => {
       ws_send_text: '',
       ws_frame_type: 'text',
       assertions: [],
+      extract_rules: [],
+      settings: createDefaultSettingsSpec(),
       description: '',
     }
     return base

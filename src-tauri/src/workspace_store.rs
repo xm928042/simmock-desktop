@@ -82,8 +82,140 @@ pub enum RequestBodyMode {
     #[default]
     None,
     Json,
+    Text,
+    Xml,
+    Html,
+    Javascript,
     Raw,
-    Form,
+    Multipart,
+    #[serde(alias = "form")]
+    Urlencoded,
+    Binary,
+}
+
+/// Kind of a single `multipart/form-data` row persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultipartFieldKind {
+    #[default]
+    Text,
+    File,
+}
+
+/// Single `multipart/form-data` field persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartFieldSpec {
+    pub key: String,
+    #[serde(default)]
+    pub field_type: MultipartFieldKind,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub content_type: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl Default for MultipartFieldSpec {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            field_type: MultipartFieldKind::Text,
+            value: String::new(),
+            file_path: String::new(),
+            content_type: String::new(),
+            enabled: true,
+            description: String::new(),
+        }
+    }
+}
+
+/// Request authentication scheme persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAuthKind {
+    #[default]
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+}
+
+/// Placement location for API Key authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyLocation {
+    #[default]
+    Header,
+    Query,
+}
+
+/// Declarative request authentication configuration persisted in [`SavedRequestSpec`].
+///
+/// Always store `${vars.*}` or `${secrets.*}` references instead of raw credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RequestAuthSpec {
+    #[serde(default)]
+    pub kind: RequestAuthKind,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub api_key_name: String,
+    #[serde(default)]
+    pub api_key_value: String,
+    #[serde(default)]
+    pub api_key_in: ApiKeyLocation,
+}
+
+/// Declarative single-request response extraction rule persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestExtractRuleSpec {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub variable_name: String,
+    /// Source expression (`body:$.path`, `header:name`, or `cookie:name`).
+    pub source: String,
+    #[serde(default)]
+    pub save_as_secret: bool,
+}
+
+/// Per-request transport settings persisted in [`SavedRequestSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestSettingsSpec {
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default = "default_true")]
+    pub follow_redirects: bool,
+    #[serde(default)]
+    pub max_redirects: Option<usize>,
+    #[serde(default)]
+    pub max_response_bytes: Option<usize>,
+    #[serde(default)]
+    pub insecure_tls: bool,
+    #[serde(default = "default_true")]
+    pub auto_decompress: bool,
+}
+
+impl Default for RequestSettingsSpec {
+    fn default() -> Self {
+        Self {
+            timeout_ms: None,
+            follow_redirects: true,
+            max_redirects: None,
+            max_response_bytes: None,
+            insecure_tls: false,
+            auto_decompress: true,
+        }
+    }
 }
 
 /// Key-value row persisted in [`SavedRequestSpec`] (`params`, `headers`, `grpc_metadata`).
@@ -113,11 +245,21 @@ pub struct SavedRequestSpec {
     #[serde(default)]
     pub params: Vec<RequestKvItem>,
     #[serde(default)]
+    pub path_params: Vec<RequestKvItem>,
+    #[serde(default)]
     pub headers: Vec<RequestKvItem>,
+    #[serde(default)]
+    pub disabled_auto_headers: Vec<String>,
     #[serde(default)]
     pub body_mode: RequestBodyMode,
     #[serde(default)]
     pub body_text: String,
+    #[serde(default)]
+    pub multipart_fields: Vec<MultipartFieldSpec>,
+    #[serde(default)]
+    pub binary_file_path: String,
+    #[serde(default)]
+    pub auth: RequestAuthSpec,
     #[serde(default)]
     pub graphql_query: String,
     #[serde(default)]
@@ -140,6 +282,10 @@ pub struct SavedRequestSpec {
     pub ws_frame_type: WsFrameType,
     #[serde(default)]
     pub assertions: Vec<AssertionSpec>,
+    #[serde(default)]
+    pub extract_rules: Vec<RequestExtractRuleSpec>,
+    #[serde(default)]
+    pub settings: RequestSettingsSpec,
     #[serde(default)]
     pub description: String,
 }
@@ -3893,14 +4039,19 @@ mod tests {
                 enabled: true,
                 description: "Page index".to_string(),
             }],
+            path_params: Vec::new(),
             headers: vec![RequestKvItem {
                 key: "Authorization".to_string(),
                 value: "Bearer ${vars.API_TOKEN}".to_string(),
                 enabled: true,
                 description: String::new(),
             }],
+            disabled_auto_headers: Vec::new(),
             body_mode: RequestBodyMode::Json,
             body_text: r#"{"ok":true}"#.to_string(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            auth: RequestAuthSpec::default(),
             graphql_query: "query { orders { id } }".to_string(),
             graphql_variables: r#"{"limit":10}"#.to_string(),
             graphql_operation_name: "Orders".to_string(),
@@ -3921,6 +4072,8 @@ mod tests {
                 operator: MatchOperator::EqualTo,
                 expected: Some(json!(200)),
             }],
+            extract_rules: Vec::new(),
+            settings: RequestSettingsSpec::default(),
             description: "Sample request".to_string(),
         }
     }
@@ -4113,5 +4266,32 @@ mod tests {
                 .expect_err("must reject symlink directory inside requests/");
             assert_eq!(err.code, "desktop.invalid_workspace_path");
         }
+    }
+
+    #[test]
+    fn legacy_form_body_mode_and_omitted_fields_deserialize_cleanly() {
+        let legacy_json = r#"{
+            "id": "req-legacy",
+            "name": "Legacy Form Request",
+            "protocol": "http",
+            "method": "POST",
+            "url": "https://example.com/submit",
+            "body_mode": "form",
+            "body_text": "a=1&b=2"
+        }"#;
+        let parsed: SavedRequestSpec =
+            serde_json::from_str(legacy_json).expect("legacy JSON must deserialize cleanly");
+        assert_eq!(parsed.body_mode, RequestBodyMode::Urlencoded);
+        assert_eq!(parsed.body_text, "a=1&b=2");
+        assert!(parsed.path_params.is_empty());
+        assert!(parsed.disabled_auto_headers.is_empty());
+        assert!(parsed.multipart_fields.is_empty());
+        assert!(parsed.binary_file_path.is_empty());
+        assert_eq!(parsed.auth.kind, RequestAuthKind::None);
+        assert!(parsed.extract_rules.is_empty());
+        assert_eq!(parsed.settings, RequestSettingsSpec::default());
+        assert!(parsed.settings.follow_redirects);
+        assert!(parsed.settings.auto_decompress);
+        assert!(!parsed.settings.insecure_tls);
     }
 }

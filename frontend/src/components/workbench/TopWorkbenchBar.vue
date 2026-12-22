@@ -315,9 +315,9 @@ function handleOpenEnvManager(): void {
 </script>
 
 <template>
-  <header class="top-workbench-bar" data-tauri-drag-region>
+  <header class="top-workbench-bar" data-tauri-drag-region="deep">
     <!-- Left: Workspace selector + New / Open -->
-    <div class="bar-section bar-section--left" data-tauri-drag-region>
+    <div class="bar-section bar-section--left">
       <div ref="wsDropdownRef" class="dropdown-anchor">
         <button
           type="button"
@@ -333,7 +333,7 @@ function handleOpenEnvManager(): void {
           <ChevronDown :size="14" class="ws-chevron" />
         </button>
 
-        <div v-if="wsMenuOpen" class="popover-menu popover-menu--ws sm-scroll" role="menu">
+        <div v-if="wsMenuOpen" class="popover-menu popover-menu--ws sm-scroll" role="menu" data-tauri-drag-region="false">
           <div v-if="workspace.workspaces.length === 0" class="popover-empty">
             {{ t('workbench.noRegisteredWorkspaces') }}
           </div>
@@ -430,7 +430,7 @@ function handleOpenEnvManager(): void {
           :{{ displayMockPort }}
         </button>
 
-        <div v-if="portPopoverOpen" class="popover-menu popover-menu--port">
+        <div v-if="portPopoverOpen" class="popover-menu popover-menu--port" data-tauri-drag-region="false">
           <div class="popover-section-label">{{ t('mock.portOverrideTitle') }}</div>
           <p class="popover-hint">{{ t('mock.portOverrideHint') }}</p>
           <div class="port-edit-row">
@@ -465,7 +465,7 @@ function handleOpenEnvManager(): void {
     </div>
 
     <!-- Center: Global Command / API Search Trigger -->
-    <div class="bar-section bar-section--center" data-tauri-drag-region>
+    <div class="bar-section bar-section--center">
       <button
         type="button"
         class="command-trigger"
@@ -479,7 +479,7 @@ function handleOpenEnvManager(): void {
     </div>
 
     <!-- Right: Dual-Track Env Switcher + Import/Export + Split Toggle -->
-    <div class="bar-section bar-section--right" data-tauri-drag-region>
+    <div class="bar-section bar-section--right">
       <div ref="envDropdownRef" class="dropdown-anchor">
         <button
           type="button"
@@ -501,7 +501,7 @@ function handleOpenEnvManager(): void {
           <ChevronDown :size="13" class="ws-chevron" />
         </button>
 
-        <div v-if="envMenuOpen" class="popover-menu popover-menu--env sm-scroll" role="menu">
+        <div v-if="envMenuOpen" class="popover-menu popover-menu--env sm-scroll" role="menu" data-tauri-drag-region="false">
           <div
             class="popover-item"
             :class="{ 'is-selected': workspace.activeEnvSlug === null }"
@@ -616,7 +616,7 @@ function handleOpenEnvManager(): void {
       </button>
     </div>
 
-    <div v-if="actionError" class="bar-error-toast" role="alert">
+    <div v-if="actionError" class="bar-error-toast" role="alert" data-tauri-drag-region="false">
       <span class="truncate">{{ actionError }}</span>
       <button type="button" class="item-close-btn" @click="actionError = ''">
         <X :size="12" />
@@ -641,6 +641,7 @@ function handleOpenEnvManager(): void {
 }
 
 .bar-section {
+  height: 100%;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -648,22 +649,44 @@ function handleOpenEnvManager(): void {
 }
 
 .bar-section--left {
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.bar-section--left > .dropdown-anchor:first-child {
+  min-width: 0;
+  max-width: 210px;
+}
+
+.bar-section--left > .sm-btn--icon {
+  flex-shrink: 0;
 }
 
 .bar-section--center {
-  flex: 0 1 320px;
+  flex: 0 1 260px;
+  min-width: 120px;
   justify-content: center;
 }
 
 .bar-section--right {
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  min-width: 0;
   justify-content: flex-end;
+}
+
+.bar-section--right > .dropdown-anchor {
+  min-width: 0;
+  max-width: 210px;
+}
+
+.bar-section--right > .sm-btn {
+  flex-shrink: 0;
 }
 
 .bar-divider {
   width: 1px;
   height: 18px;
+  flex-shrink: 0;
   background: var(--sm-wb-border);
   margin: 0 2px;
 }
@@ -674,7 +697,8 @@ function handleOpenEnvManager(): void {
 
 .ws-trigger {
   height: 30px;
-  max-width: 210px;
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -707,6 +731,7 @@ function handleOpenEnvManager(): void {
 .mock-control {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   border-radius: var(--sm-wb-radius-sm);
   border: 1px solid var(--sm-wb-border);
   background: var(--sm-wb-input-bg);
@@ -762,7 +787,8 @@ function handleOpenEnvManager(): void {
 
 .command-trigger {
   width: 100%;
-  max-width: 320px;
+  max-width: 260px;
+  min-width: 0;
   height: 30px;
   display: flex;
   align-items: center;
@@ -793,7 +819,8 @@ function handleOpenEnvManager(): void {
 
 .env-trigger {
   height: 30px;
-  max-width: 210px;
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -858,6 +885,7 @@ function handleOpenEnvManager(): void {
   height: 28px;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
   padding: 0 9px;
   border-radius: var(--sm-wb-radius-pill);
@@ -1046,8 +1074,19 @@ function handleOpenEnvManager(): void {
   white-space: nowrap;
 }
 
+@media (max-width: 1080px) {
+  .bar-section--center {
+    flex: 0 1 190px;
+    min-width: 108px;
+  }
+}
+
 @media (max-width: 980px) {
   .btn-label {
+    display: none;
+  }
+
+  .command-trigger .sm-kbd {
     display: none;
   }
 }

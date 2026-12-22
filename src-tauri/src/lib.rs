@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, WebviewWindow, WindowEvent};
+use tauri_plugin_window_state::{StateFlags, WindowExt};
 use tokio::sync::{broadcast, watch, OnceCell};
 use tokio::task::JoinHandle;
 
@@ -32,6 +33,200 @@ pub const EVENT_MOCK_TRAFFIC: &str = "mock:traffic";
 pub const EVENT_WORKSPACE_CHANGED: &str = "workspace:changed";
 
 const EVENT_FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 860.0;
+const MIN_WINDOW_WIDTH: f64 = 1024.0;
+const MIN_WINDOW_HEIGHT: f64 = 680.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanitizedWindowBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub size_changed: bool,
+    pub position_changed: bool,
+}
+
+/// Persisted window state flags excluding `VISIBLE` (which breaks tray-hidden exit)
+/// and `DECORATIONS` (which can clobber macOS `TitleBarStyle::Overlay`).
+#[must_use]
+pub fn window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN
+}
+
+/// Computes sanitized logical window bounds relative to the active monitor work area.
+///
+/// Handles:
+/// - Abnormally small / non-finite restored sizes (e.g., cross-DPI Retina mismatch from
+///   `tauri-plugin-window-state` storing physical pixels without `scale_factor`), resetting
+///   to default dimensions clamped to `work_area` and centering.
+/// - Oversized restored sizes exceeding `work_area`.
+/// - Off-screen or partially clipped positions, clamping back into `work_area`.
+#[must_use]
+pub fn compute_sanitized_window_bounds(
+    current_inner_w: f64,
+    current_inner_h: f64,
+    current_outer_x: f64,
+    current_outer_y: f64,
+    current_outer_w: f64,
+    current_outer_h: f64,
+    work_area: LogicalRect,
+) -> Option<SanitizedWindowBounds> {
+    if !work_area.width.is_finite()
+        || !work_area.height.is_finite()
+        || work_area.width <= 0.0
+        || work_area.height <= 0.0
+    {
+        return None;
+    }
+
+    let frame_extra_w = if current_outer_w.is_finite() && current_inner_w.is_finite() {
+        (current_outer_w - current_inner_w).max(0.0)
+    } else {
+        0.0
+    };
+    let frame_extra_h = if current_outer_h.is_finite() && current_inner_h.is_finite() {
+        (current_outer_h - current_inner_h).max(0.0)
+    } else {
+        0.0
+    };
+
+    let max_inner_w = (work_area.width - frame_extra_w).max(1.0);
+    let max_inner_h = (work_area.height - frame_extra_h).max(1.0);
+    let eff_min_w = MIN_WINDOW_WIDTH.min(max_inner_w);
+    let eff_min_h = MIN_WINDOW_HEIGHT.min(max_inner_h);
+
+    if !current_inner_w.is_finite()
+        || !current_inner_h.is_finite()
+        || current_inner_w + 1.0 < eff_min_w
+        || current_inner_h + 1.0 < eff_min_h
+    {
+        let target_w = DEFAULT_WINDOW_WIDTH.min(max_inner_w);
+        let target_h = DEFAULT_WINDOW_HEIGHT.min(max_inner_h);
+        let target_outer_w = target_w + frame_extra_w;
+        let target_outer_h = target_h + frame_extra_h;
+        let target_x = work_area.x + ((work_area.width - target_outer_w) / 2.0).max(0.0);
+        let target_y = work_area.y + ((work_area.height - target_outer_h) / 2.0).max(0.0);
+        return Some(SanitizedWindowBounds {
+            x: target_x,
+            y: target_y,
+            width: target_w,
+            height: target_h,
+            size_changed: true,
+            position_changed: true,
+        });
+    }
+
+    let target_w = current_inner_w.min(max_inner_w);
+    let target_h = current_inner_h.min(max_inner_h);
+    let size_changed =
+        (target_w - current_inner_w).abs() > 1.0 || (target_h - current_inner_h).abs() > 1.0;
+
+    let target_outer_w = target_w + frame_extra_w;
+    let target_outer_h = target_h + frame_extra_h;
+    let min_x = work_area.x;
+    let max_x = (work_area.x + work_area.width - target_outer_w).max(min_x);
+    let min_y = work_area.y;
+    let max_y = (work_area.y + work_area.height - target_outer_h).max(min_y);
+
+    let (clamped_x, clamped_y) = if !current_outer_x.is_finite() || !current_outer_y.is_finite() {
+        (
+            work_area.x + ((work_area.width - target_outer_w) / 2.0).max(0.0),
+            work_area.y + ((work_area.height - target_outer_h) / 2.0).max(0.0),
+        )
+    } else {
+        (
+            current_outer_x.clamp(min_x, max_x),
+            current_outer_y.clamp(min_y, max_y),
+        )
+    };
+
+    let position_changed = !current_outer_x.is_finite()
+        || !current_outer_y.is_finite()
+        || (clamped_x - current_outer_x).abs() > 1.0
+        || (clamped_y - current_outer_y).abs() > 1.0;
+
+    if !size_changed && !position_changed {
+        return None;
+    }
+
+    Some(SanitizedWindowBounds {
+        x: clamped_x,
+        y: clamped_y,
+        width: target_w,
+        height: target_h,
+        size_changed,
+        position_changed,
+    })
+}
+
+fn restore_and_sanitize_main_window(window: &WebviewWindow) {
+    let _ = window.restore_state(window_state_flags());
+
+    if window.is_fullscreen().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        let _ = window.show();
+        return;
+    }
+
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
+        let _ = window.show();
+        return;
+    };
+
+    let mon_scale = monitor.scale_factor().max(1.0);
+    let win_scale = window.scale_factor().unwrap_or(mon_scale).max(1.0);
+
+    let (Ok(inner_size), Ok(outer_size), Ok(outer_pos)) = (
+        window.inner_size(),
+        window.outer_size(),
+        window.outer_position(),
+    ) else {
+        let _ = window.show();
+        return;
+    };
+
+    let work = monitor.work_area();
+    let work_area = LogicalRect {
+        x: f64::from(work.position.x) / mon_scale,
+        y: f64::from(work.position.y) / mon_scale,
+        width: f64::from(work.size.width) / mon_scale,
+        height: f64::from(work.size.height) / mon_scale,
+    };
+
+    if let Some(bounds) = compute_sanitized_window_bounds(
+        f64::from(inner_size.width) / win_scale,
+        f64::from(inner_size.height) / win_scale,
+        f64::from(outer_pos.x) / win_scale,
+        f64::from(outer_pos.y) / win_scale,
+        f64::from(outer_size.width) / win_scale,
+        f64::from(outer_size.height) / win_scale,
+        work_area,
+    ) {
+        if bounds.size_changed {
+            let _ = window.set_size(LogicalSize::new(bounds.width, bounds.height));
+        }
+        if bounds.position_changed {
+            let _ = window.set_position(LogicalPosition::new(bounds.x, bounds.y));
+        }
+    }
+
+    let _ = window.show();
+}
 
 /// Idempotent host shutdown coordinator ensuring background event forwarders, active load worker
 /// subprocesses, mock server listeners, and the SQLite WAL pool are cleanly torn down exactly once.
@@ -276,7 +471,12 @@ pub fn run() {
                 let _ = win.set_focus();
             }
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(window_state_flags())
+                .skip_initial_state("main")
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
@@ -299,6 +499,9 @@ pub fn run() {
             let tray = handle.state::<TrayState>().inner().clone();
             let guard = handle.state::<HostShutdownGuard>().inner().clone();
             let _ = tray.build_tray(&handle);
+            if let Some(win) = handle.get_webview_window("main") {
+                restore_and_sanitize_main_window(&win);
+            }
 
             let data_dir = handle.path().app_data_dir().map_err(|err| {
                 Box::new(DesktopHostError::io(
@@ -354,6 +557,12 @@ pub fn run() {
             commands::example_version_rollback,
             // Multi-Protocol Debug & Helpers
             commands::debug_execute_http,
+            commands::debug_cancel_request,
+            commands::debug_history_list,
+            commands::debug_history_delete,
+            commands::debug_history_clear,
+            commands::debug_save_response_file,
+            commands::debug_apply_extracted_vars,
             commands::debug_execute_graphql,
             commands::debug_execute_sse,
             commands::debug_execute_ws,
@@ -478,5 +687,89 @@ mod tests {
         assert!(guard.is_shutdown_completed());
         assert!(forwarder_exited.load(Ordering::SeqCst));
         assert_eq!(cleanup_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn window_state_flags_excludes_visible_and_decorations() {
+        let flags = window_state_flags();
+        assert!(flags.contains(StateFlags::SIZE));
+        assert!(flags.contains(StateFlags::POSITION));
+        assert!(flags.contains(StateFlags::MAXIMIZED));
+        assert!(flags.contains(StateFlags::FULLSCREEN));
+        assert!(!flags.contains(StateFlags::VISIBLE));
+        assert!(!flags.contains(StateFlags::DECORATIONS));
+    }
+
+    #[test]
+    fn sanitize_window_bounds_resets_and_centers_retina_shrunk_window() {
+        let work_area = LogicalRect {
+            x: 0.0,
+            y: 25.0,
+            width: 1470.0,
+            height: 900.0,
+        };
+        let sanitized =
+            compute_sanitized_window_bounds(575.5, 401.5, 1003.0, 35.5, 575.5, 401.5, work_area)
+                .expect("shrunk Retina window should be reset and centered");
+
+        assert!(sanitized.size_changed);
+        assert!(sanitized.position_changed);
+        assert_eq!(sanitized.width, 1360.0);
+        assert_eq!(sanitized.height, 860.0);
+        assert_eq!(sanitized.x, 55.0);
+        assert_eq!(sanitized.y, 45.0);
+    }
+
+    #[test]
+    fn sanitize_window_bounds_preserves_valid_in_bounds_window() {
+        let work_area = LogicalRect {
+            x: 0.0,
+            y: 25.0,
+            width: 1470.0,
+            height: 900.0,
+        };
+        let result =
+            compute_sanitized_window_bounds(1280.0, 800.0, 80.0, 60.0, 1280.0, 800.0, work_area);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn sanitize_window_bounds_clamps_partially_offscreen_window_without_resizing() {
+        let work_area = LogicalRect {
+            x: 0.0,
+            y: 25.0,
+            width: 1470.0,
+            height: 900.0,
+        };
+        let sanitized =
+            compute_sanitized_window_bounds(1200.0, 760.0, 1100.0, 260.0, 1200.0, 760.0, work_area)
+                .expect("partially off-screen window should be clamped into work area");
+
+        assert!(!sanitized.size_changed);
+        assert!(sanitized.position_changed);
+        assert_eq!(sanitized.width, 1200.0);
+        assert_eq!(sanitized.height, 760.0);
+        assert_eq!(sanitized.x, 270.0);
+        assert_eq!(sanitized.y, 165.0);
+    }
+
+    #[test]
+    fn sanitize_window_bounds_clamps_oversized_window_to_small_monitor_work_area() {
+        let work_area = LogicalRect {
+            x: 0.0,
+            y: 24.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let sanitized =
+            compute_sanitized_window_bounds(1600.0, 1000.0, -50.0, 0.0, 1600.0, 1028.0, work_area)
+                .expect("oversized window should shrink to fit monitor work area");
+
+        assert!(sanitized.size_changed);
+        assert!(sanitized.position_changed);
+        assert_eq!(sanitized.width, 1280.0);
+        assert_eq!(sanitized.height, 692.0);
+        assert_eq!(sanitized.x, 0.0);
+        assert_eq!(sanitized.y, 24.0);
     }
 }

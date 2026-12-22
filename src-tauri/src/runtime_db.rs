@@ -29,6 +29,11 @@ pub const DEFAULT_LOG_RETENTION_DAYS: i64 = 14;
 /// Default rolling snapshot cap per `(workspace_id, api_key, example_name)`.
 pub const DEFAULT_MAX_EXAMPLE_VERSIONS: usize = 50;
 
+/// Maximum client-side debug history entries retained per workspace (and global quick bucket).
+pub const MAX_DEBUG_HISTORY_PER_BUCKET: i64 = 500;
+
+const DEFAULT_DEBUG_HISTORY_LIMIT: usize = 100;
+
 const DEFAULT_LOG_QUERY_LIMIT: usize = 100;
 const MAX_QUERY_LIMIT: usize = 10_000;
 const MAX_SEARCH_LIMIT: usize = 1_000;
@@ -162,6 +167,41 @@ pub struct RequestLogFilter {
     /// Row offset for pagination (defaults to 0 when omitted).
     #[serde(default)]
     pub offset: Option<usize>,
+}
+
+/// Secret-scrubbed client-side outbound debug history record stored in `debug_history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DebugHistoryRecord {
+    pub id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub protocol: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub status_code: Option<i64>,
+    #[serde(default)]
+    pub latency_ms: Option<f64>,
+    #[serde(default)]
+    pub response_size_bytes: Option<i64>,
+    pub request_snapshot_json: String,
+    pub response_snapshot_json: String,
+    #[serde(default)]
+    pub error_json: Option<String>,
+    pub created_at_utc: String,
+}
+
+/// Filter parameters for querying client-side debug history from SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DebugHistoryQuery {
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 /// Summary metadata for a saved stub example snapshot in `example_versions`.
@@ -335,7 +375,7 @@ impl RuntimeDb {
     }
 
     async fn init_tables(&self) -> Result<(), DesktopHostError> {
-        const DDL_STATEMENTS: [&str; 9] = [
+        const DDL_STATEMENTS: [&str; 11] = [
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id TEXT PRIMARY KEY NOT NULL,
                 root_path TEXT NOT NULL UNIQUE,
@@ -414,6 +454,22 @@ impl RuntimeDb {
             )",
             "CREATE INDEX IF NOT EXISTS idx_load_reports_workspace_started
                 ON load_reports (workspace_id, started_at DESC)",
+            "CREATE TABLE IF NOT EXISTS debug_history (
+                id TEXT PRIMARY KEY NOT NULL,
+                workspace_id TEXT NULL,
+                protocol TEXT NOT NULL,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status_code INTEGER NULL,
+                latency_ms REAL NULL,
+                response_size_bytes INTEGER NULL,
+                request_snapshot_json TEXT NOT NULL,
+                response_snapshot_json TEXT NOT NULL,
+                error_json TEXT NULL,
+                created_at_utc TEXT NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_debug_history_ws_time
+                ON debug_history (workspace_id, created_at_utc DESC, id DESC)",
         ];
 
         for ddl in DDL_STATEMENTS {
@@ -2506,6 +2562,243 @@ fn column_error(err: sqlx::Error) -> DesktopHostError {
     )
 }
 
+impl RuntimeDb {
+    /// Inserts a secret-scrubbed outbound debug history record and prunes oldest rows beyond
+    /// [`MAX_DEBUG_HISTORY_PER_BUCKET`] for that workspace bucket (`NULL` for quick requests).
+    pub async fn insert_debug_history(
+        &self,
+        record: &DebugHistoryRecord,
+    ) -> Result<(), DesktopHostError> {
+        let mut tx = self
+            .begin_write_tx(
+                "开启写入调试历史事务失败",
+                "Failed to begin debug history write transaction",
+            )
+            .await?;
+
+        sqlx::query(
+            "INSERT OR REPLACE INTO debug_history (
+                id, workspace_id, protocol, method, url, status_code, latency_ms,
+                response_size_bytes, request_snapshot_json, response_snapshot_json,
+                error_json, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&record.id)
+        .bind(&record.workspace_id)
+        .bind(&record.protocol)
+        .bind(&record.method)
+        .bind(&record.url)
+        .bind(record.status_code)
+        .bind(record.latency_ms)
+        .bind(record.response_size_bytes)
+        .bind(&record.request_snapshot_json)
+        .bind(&record.response_snapshot_json)
+        .bind(&record.error_json)
+        .bind(&record.created_at_utc)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            db_error(
+                "写入调试历史失败",
+                "Failed to insert debug history record",
+                err,
+            )
+        })?;
+
+        if let Some(ws_id) = record.workspace_id.as_deref() {
+            sqlx::query(
+                "DELETE FROM debug_history
+                 WHERE workspace_id = ?
+                   AND id NOT IN (
+                       SELECT id FROM debug_history
+                       WHERE workspace_id = ?
+                       ORDER BY created_at_utc DESC, id DESC
+                       LIMIT ?
+                   )",
+            )
+            .bind(ws_id)
+            .bind(ws_id)
+            .bind(MAX_DEBUG_HISTORY_PER_BUCKET)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "裁剪工作区调试历史失败",
+                    "Failed to prune workspace debug history",
+                    err,
+                )
+            })?;
+        } else {
+            sqlx::query(
+                "DELETE FROM debug_history
+                 WHERE workspace_id IS NULL
+                   AND id NOT IN (
+                       SELECT id FROM debug_history
+                       WHERE workspace_id IS NULL
+                       ORDER BY created_at_utc DESC, id DESC
+                       LIMIT ?
+                   )",
+            )
+            .bind(MAX_DEBUG_HISTORY_PER_BUCKET)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "裁剪快速调试历史失败",
+                    "Failed to prune quick debug history",
+                    err,
+                )
+            })?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交调试历史事务失败",
+                "Failed to commit debug history transaction",
+                err,
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Queries outbound debug history ordered newest-first with optional filters.
+    pub async fn query_debug_history(
+        &self,
+        query: &DebugHistoryQuery,
+    ) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+        let limit = i64::try_from(
+            query
+                .limit
+                .unwrap_or(DEFAULT_DEBUG_HISTORY_LIMIT)
+                .clamp(1, MAX_DEBUG_HISTORY_PER_BUCKET as usize),
+        )
+        .unwrap_or(MAX_DEBUG_HISTORY_PER_BUCKET);
+
+        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT id, workspace_id, protocol, method, url, status_code, latency_ms,
+                    response_size_bytes, request_snapshot_json, response_snapshot_json,
+                    error_json, created_at_utc
+             FROM debug_history WHERE 1=1",
+        );
+
+        if let Some(ws_id) = query.workspace_id.as_deref() {
+            let trimmed = ws_id.trim();
+            if trimmed.is_empty() {
+                qb.push(" AND workspace_id IS NULL");
+            } else {
+                qb.push(" AND workspace_id = ").push_bind(trimmed);
+            }
+        }
+
+        if let Some(method) = query
+            .method
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            qb.push(" AND UPPER(method) = ")
+                .push_bind(method.to_ascii_uppercase());
+        }
+
+        if let Some(search) = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let escaped = escape_like_literal(&search.to_ascii_lowercase());
+            let pattern = format!("%{escaped}%");
+            qb.push(" AND (LOWER(url) LIKE ")
+                .push_bind(pattern.clone())
+                .push(" ESCAPE '\\' OR LOWER(method) LIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '\\')");
+        }
+
+        qb.push(" ORDER BY created_at_utc DESC, id DESC LIMIT ")
+            .push_bind(limit);
+
+        let rows = qb.build().fetch_all(&self.pool).await.map_err(|err| {
+            db_error(
+                "查询调试历史失败",
+                "Failed to query debug history",
+                err,
+            )
+        })?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(DebugHistoryRecord {
+                id: row.try_get("id").map_err(column_error)?,
+                workspace_id: row.try_get("workspace_id").map_err(column_error)?,
+                protocol: row.try_get("protocol").map_err(column_error)?,
+                method: row.try_get("method").map_err(column_error)?,
+                url: row.try_get("url").map_err(column_error)?,
+                status_code: row.try_get("status_code").map_err(column_error)?,
+                latency_ms: row.try_get("latency_ms").map_err(column_error)?,
+                response_size_bytes: row.try_get("response_size_bytes").map_err(column_error)?,
+                request_snapshot_json: row
+                    .try_get("request_snapshot_json")
+                    .map_err(column_error)?,
+                response_snapshot_json: row
+                    .try_get("response_snapshot_json")
+                    .map_err(column_error)?,
+                error_json: row.try_get("error_json").map_err(column_error)?,
+                created_at_utc: row.try_get("created_at_utc").map_err(column_error)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deletes a single debug history record by ID, returning `true` if a row was removed.
+    pub async fn delete_debug_history(&self, id: &str) -> Result<bool, DesktopHostError> {
+        let res = sqlx::query("DELETE FROM debug_history WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "删除调试历史失败",
+                    "Failed to delete debug history record",
+                    err,
+                )
+            })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Clears debug history for the specified workspace (`None` clears all rows).
+    pub async fn clear_debug_history(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<u64, DesktopHostError> {
+        let res = if let Some(ws_id) = workspace_id {
+            let trimmed = ws_id.trim();
+            if trimmed.is_empty() {
+                sqlx::query("DELETE FROM debug_history WHERE workspace_id IS NULL")
+                    .execute(&self.pool)
+                    .await
+            } else {
+                sqlx::query("DELETE FROM debug_history WHERE workspace_id = ?")
+                    .bind(trimmed)
+                    .execute(&self.pool)
+                    .await
+            }
+        } else {
+            sqlx::query("DELETE FROM debug_history")
+                .execute(&self.pool)
+                .await
+        }
+        .map_err(|err| {
+            db_error(
+                "清空调试历史失败",
+                "Failed to clear debug history",
+                err,
+            )
+        })?;
+        Ok(res.rows_affected())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3089,9 +3382,14 @@ mod tests {
             method: "POST".to_string(),
             url: "https://billing.example.com/invoices".to_string(),
             params: Vec::new(),
+            path_params: Vec::new(),
             headers: Vec::new(),
+            disabled_auto_headers: Vec::new(),
             body_mode: RequestBodyMode::Json,
             body_text: "{}".to_string(),
+            multipart_fields: Vec::new(),
+            binary_file_path: String::new(),
+            auth: crate::workspace_store::RequestAuthSpec::default(),
             graphql_query: String::new(),
             graphql_variables: String::new(),
             graphql_operation_name: String::new(),
@@ -3103,6 +3401,8 @@ mod tests {
             ws_send_text: String::new(),
             ws_frame_type: WsFrameType::Text,
             assertions: Vec::new(),
+            extract_rules: Vec::new(),
+            settings: crate::workspace_store::RequestSettingsSpec::default(),
             description: "Fetch invoices".to_string(),
         };
         let req_gql = SavedRequestSpec {
@@ -3766,5 +4066,124 @@ mod tests {
             .await
             .expect_err("load report with inline URI credentials must be rejected");
         assert_eq!(leak_uri_err.code, "protocol.secret_plaintext_forbidden");
+    }
+
+    #[tokio::test]
+    async fn debug_history_crud_filtering_and_500_cap_pruning() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        let make_rec = |id: &str, ws: Option<&str>, method: &str, url: &str, ts: &str| {
+            DebugHistoryRecord {
+                id: id.to_string(),
+                workspace_id: ws.map(str::to_string),
+                protocol: "http".to_string(),
+                method: method.to_string(),
+                url: url.to_string(),
+                status_code: Some(200),
+                latency_ms: Some(12.5),
+                response_size_bytes: Some(128),
+                request_snapshot_json: "{}".to_string(),
+                response_snapshot_json: "{}".to_string(),
+                error_json: None,
+                created_at_utc: ts.to_string(),
+            }
+        };
+
+        db.insert_debug_history(&make_rec(
+            "h-1",
+            Some("ws-a"),
+            "GET",
+            "https://api.example.com/users?q=50%",
+            "2026-12-22T01:00:00Z",
+        ))
+        .await
+        .expect("insert h-1");
+        db.insert_debug_history(&make_rec(
+            "h-2",
+            Some("ws-a"),
+            "POST",
+            "https://api.example.com/orders",
+            "2026-12-22T02:00:00Z",
+        ))
+        .await
+        .expect("insert h-2");
+        db.insert_debug_history(&make_rec(
+            "h-q",
+            None,
+            "DELETE",
+            "https://quick.example.com/item",
+            "2026-12-22T03:00:00Z",
+        ))
+        .await
+        .expect("insert h-q");
+
+        let ws_rows = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-a".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("query ws-a");
+        assert_eq!(ws_rows.len(), 2);
+        assert_eq!(ws_rows[0].id, "h-2");
+
+        let search_rows = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-a".to_string()),
+                search: Some("50%".to_string()),
+                method: Some("get".to_string()),
+                limit: Some(10),
+            })
+            .await
+            .expect("query filtered");
+        assert_eq!(search_rows.len(), 1);
+        assert_eq!(search_rows[0].id, "h-1");
+
+        assert!(db.delete_debug_history("h-1").await.expect("delete h-1"));
+        assert!(!db.delete_debug_history("h-1").await.expect("delete missing"));
+
+        let cleared_ws = db
+            .clear_debug_history(Some("ws-a"))
+            .await
+            .expect("clear ws-a");
+        assert_eq!(cleared_ws, 1);
+
+        let quick_rows = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some(String::new()),
+                ..Default::default()
+            })
+            .await
+            .expect("query quick bucket");
+        assert_eq!(quick_rows.len(), 1);
+        assert_eq!(quick_rows[0].id, "h-q");
+
+        // Verify 500-row cap pruning per bucket.
+        for i in 0..505usize {
+            let ts = format!("2026-12-22T04:{:02}:{:02}Z", i / 60, i % 60);
+            db.insert_debug_history(&make_rec(
+                &format!("cap-{i:04}"),
+                Some("ws-cap"),
+                "GET",
+                "https://cap.example.com",
+                &ts,
+            ))
+            .await
+            .expect("insert cap row");
+        }
+        let capped = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-cap".to_string()),
+                limit: Some(500),
+                ..Default::default()
+            })
+            .await
+            .expect("query capped");
+        assert_eq!(capped.len(), 500);
+        assert_eq!(capped[0].id, "cap-0504");
+        assert_eq!(capped[499].id, "cap-0005");
     }
 }

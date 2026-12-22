@@ -152,5 +152,20 @@ test('macOS Overlay topbar reserves --sm-topbar-left-inset and enables Tauri dra
     'utf8',
   )
   assert.match(topbarVue, /var\(--sm-topbar-left-inset/)
-  assert.match(topbarVue, /data-tauri-drag-region/)
+  assert.match(
+    topbarVue,
+    /<header[^>]*class="top-workbench-bar"[^>]*data-tauri-drag-region="deep"/,
+  )
+  assert.equal(
+    /class="bar-section[^"]*"[^>]*data-tauri-drag-region/.test(topbarVue),
+    false,
+    '.bar-section must not carry bare data-tauri-drag-region that shadows deep dragging',
+  )
+  for (const match of topbarVue.matchAll(/<div[^>]*class="[^"]*(?:popover-menu|bar-error-toast)[^"]*"[^>]*>/g)) {
+    assert.match(
+      match[0],
+      /data-tauri-drag-region="false"/,
+      `Floating overlay inside topbar must disable dragging: ${match[0]}`,
+    )
+  }
 })

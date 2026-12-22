@@ -24,6 +24,8 @@ import {
   type DebugGraphQlResult,
   type DebugGrpcCommandRequest,
   type DebugGrpcResult,
+  type DebugHistoryQuery,
+  type DebugHistoryRecord,
   type DebugHttpRequest,
   type DebugHttpResult,
   type DebugSseRequest,
@@ -32,6 +34,8 @@ import {
   type ExampleVersionRecord,
   type ExampleVersionSummary,
   type ExportFormatInput,
+  type ExtractedVarApplyItem,
+  type ExtractedVarOutcome,
   type FileFilterArg,
   type ImportOptions,
   type LoadReportComparison,
@@ -101,8 +105,14 @@ export const HOST_IPC_COMMANDS = {
   exampleVersionsList: 'example_versions_list',
   exampleVersionSnapshot: 'example_version_snapshot',
   exampleVersionRollback: 'example_version_rollback',
-  // Multi-Protocol Debug & Helpers (9)
+  // Multi-Protocol Debug & Helpers (15)
   debugExecuteHttp: 'debug_execute_http',
+  debugCancelRequest: 'debug_cancel_request',
+  debugHistoryList: 'debug_history_list',
+  debugHistoryDelete: 'debug_history_delete',
+  debugHistoryClear: 'debug_history_clear',
+  debugSaveResponseFile: 'debug_save_response_file',
+  debugApplyExtractedVars: 'debug_apply_extracted_vars',
   debugExecuteGraphQl: 'debug_execute_graphql',
   debugExecuteSse: 'debug_execute_sse',
   debugExecuteWs: 'debug_execute_ws',
@@ -1800,6 +1810,31 @@ export function createBrowserDemoTransport(): HostTransport {
         return cloneDeep(entry.snapshot)
       }
 
+      case HOST_IPC_COMMANDS.debugCancelRequest: {
+        return false
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryList: {
+        return []
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryDelete: {
+        return false
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryClear: {
+        return 0
+      }
+
+      case HOST_IPC_COMMANDS.debugSaveResponseFile: {
+        const text = typeof args.bodyText === 'string' ? args.bodyText : ''
+        return text.length
+      }
+
+      case HOST_IPC_COMMANDS.debugApplyExtractedVars: {
+        return []
+      }
+
       case HOST_IPC_COMMANDS.debugExecuteHttp: {
         const req = args.req as DebugHttpRequest
         const bodyObj: JsonValue = {
@@ -2756,6 +2791,48 @@ export class HostClient {
 
   debugExecuteHttp(req: DebugHttpRequest): Promise<DebugHttpResult> {
     return this.invoke<DebugHttpResult>(HOST_IPC_COMMANDS.debugExecuteHttp, { req })
+  }
+
+  debugCancelRequest(requestId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.debugCancelRequest, { requestId })
+  }
+
+  debugHistoryList(query?: DebugHistoryQuery): Promise<DebugHistoryRecord[]> {
+    return this.invoke<DebugHistoryRecord[]>(HOST_IPC_COMMANDS.debugHistoryList, { query })
+  }
+
+  debugHistoryDelete(id: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.debugHistoryDelete, { id })
+  }
+
+  debugHistoryClear(workspaceId?: string | null): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.debugHistoryClear, {
+      workspaceId: workspaceId ?? null,
+    })
+  }
+
+  debugSaveResponseFile(
+    path: string,
+    bodyBase64?: string | null,
+    bodyText?: string | null,
+  ): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.debugSaveResponseFile, {
+      path,
+      bodyBase64: bodyBase64 ?? null,
+      bodyText: bodyText ?? null,
+    })
+  }
+
+  debugApplyExtractedVars(
+    workspaceId: string | null,
+    envSlug: string | null,
+    items: ExtractedVarApplyItem[],
+  ): Promise<ExtractedVarOutcome[]> {
+    return this.invoke<ExtractedVarOutcome[]>(HOST_IPC_COMMANDS.debugApplyExtractedVars, {
+      workspaceId,
+      envSlug,
+      items,
+    })
   }
 
   debugExecuteGraphQl(req: DebugGraphQlRequest): Promise<DebugGraphQlResult> {

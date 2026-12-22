@@ -10,14 +10,19 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  Download,
+  FileDown,
   GitCompare,
   Loader2,
   Server,
   Sparkles,
   Trash2,
+  WrapText,
   X,
   XCircle,
 } from 'lucide-vue-next'
+import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
+import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
   useDebugStore,
   type DebugResponseTab,
@@ -35,6 +40,7 @@ import type {
 import { createDefaultExampleStub, inferCompactSchema } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { formatXmlSimple, parseSetCookieHeaders } from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 
 const props = withDefaults(
@@ -64,8 +70,14 @@ const { t } = useI18n()
 const debug = useDebugStore()
 const workbench = useWorkbenchStore()
 
-const bodyViewMode = ref<'pretty' | 'raw'>('pretty')
+const MAX_MONACO_CHARS = 2 * 1024 * 1024
+
+const bodyViewMode = ref<'pretty' | 'raw' | 'preview'>('pretty')
+const wordWrap = ref<'on' | 'off'>('on')
 const copiedNotice = ref(false)
+const savedFileNotice = ref<string | null>(null)
+const saveFileError = ref('')
+const previewBlobUrl = ref<string | null>(null)
 const streamFilter = ref('')
 
 // Schema Diff State
@@ -81,6 +93,14 @@ const templatizeRunning = ref(false)
 
 let templatizeSeq = 0
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
+let savedFileTimer: ReturnType<typeof setTimeout> | null = null
+
+function revokePreviewUrl(): void {
+  if (previewBlobUrl.value) {
+    URL.revokeObjectURL(previewBlobUrl.value)
+    previewBlobUrl.value = null
+  }
+}
 
 watch(
   () => props.tabId,
@@ -251,11 +271,109 @@ const rawBodyText = computed<string>(() => {
   return ''
 })
 
+const responseHeadersEntries = computed<Array<[string, string]>>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult) {
+    return Object.entries(props.state.httpResult.headers)
+  }
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
+    return Object.entries(props.state.graphqlResult.headers)
+  }
+  if (props.state.protocol === 'sse' && props.state.sseResult) {
+    return Object.entries(props.state.sseResult.headers)
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsResult) {
+    return Object.entries(props.state.wsResult.response_headers)
+  }
+  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
+    return Object.entries(props.state.grpcResult.response_headers)
+  }
+  return []
+})
+
+const responseContentType = computed<string>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult?.content_type) {
+    return props.state.httpResult.content_type.toLowerCase()
+  }
+  const match = responseHeadersEntries.value.find(([k]) => k.toLowerCase() === 'content-type')
+  return (match?.[1] ?? '').toLowerCase()
+})
+
+const isLargeBody = computed<boolean>(() => rawBodyText.value.length > MAX_MONACO_CHARS)
+
 const prettyBodyText = computed<string>(() => {
   const raw = rawBodyText.value
   if (!raw.trim()) return ''
+  const ct = responseContentType.value
+  if ((ct.includes('xml') || ct.includes('html') || ct.includes('svg')) && !raw.trim().startsWith('{') && !raw.trim().startsWith('[')) {
+    return formatXmlSimple(raw)
+  }
   return prettyJsonLossless(raw)
 })
+
+const responseMonacoLanguage = computed<string>(() => {
+  const ct = responseContentType.value
+  if (ct.includes('json')) return 'json'
+  if (ct.includes('xml') || ct.includes('svg')) return 'xml'
+  if (ct.includes('html')) return 'html'
+  if (ct.includes('javascript') || ct.includes('ecmascript')) return 'javascript'
+  if (ct.includes('css')) return 'css'
+  const trimmed = prettyBodyText.value.trim()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      JSON.parse(trimmed)
+      return 'json'
+    } catch {
+      return 'plaintext'
+    }
+  }
+  return 'plaintext'
+})
+
+const previewKind = computed<'image' | 'html' | 'binary'>(() => {
+  const ct = responseContentType.value
+  if (
+    ct.startsWith('image/') &&
+    props.state.protocol === 'http' &&
+    Boolean(props.state.httpResult?.body_base64)
+  ) {
+    return 'image'
+  }
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return 'html'
+  }
+  return 'binary'
+})
+
+const parsedCookies = computed(() =>
+  parseSetCookieHeaders(
+    props.state.protocol === 'http' ? (props.state.httpResult?.set_cookies ?? []) : [],
+  ),
+)
+
+watch(
+  [
+    () => (props.state.protocol === 'http' ? props.state.httpResult?.body_base64 : null),
+    responseContentType,
+    previewKind,
+  ],
+  ([b64, ct, kind]) => {
+    revokePreviewUrl()
+    if (kind !== 'image' || !b64) return
+    try {
+      const mime = ct.split(';')[0]?.trim() || 'application/octet-stream'
+      const binaryStr = atob(b64)
+      const bytes = new Uint8Array(binaryStr.length)
+      for (let i = 0; i < binaryStr.length; i += 1) {
+        bytes[i] = binaryStr.charCodeAt(i)
+      }
+      const blob = new Blob([bytes], { type: mime })
+      previewBlobUrl.value = URL.createObjectURL(blob)
+    } catch {
+      previewBlobUrl.value = null
+    }
+  },
+  { immediate: true },
+)
 
 const displayedBody = computed<string>(() =>
   bodyViewMode.value === 'pretty' ? prettyBodyText.value : rawBodyText.value,
@@ -295,25 +413,6 @@ const canTemplatize = computed<boolean>(() => {
     return props.state.grpcResult.response_messages.length > 0
   }
   return false
-})
-
-const responseHeadersEntries = computed<Array<[string, string]>>(() => {
-  if (props.state.protocol === 'http' && props.state.httpResult) {
-    return Object.entries(props.state.httpResult.headers)
-  }
-  if (props.state.protocol === 'graphql' && props.state.graphqlResult) {
-    return Object.entries(props.state.graphqlResult.headers)
-  }
-  if (props.state.protocol === 'sse' && props.state.sseResult) {
-    return Object.entries(props.state.sseResult.headers)
-  }
-  if (props.state.protocol === 'websocket' && props.state.wsResult) {
-    return Object.entries(props.state.wsResult.response_headers)
-  }
-  if (props.state.protocol === 'grpc' && props.state.grpcResult) {
-    return Object.entries(props.state.grpcResult.response_headers)
-  }
-  return []
 })
 
 const grpcTrailersEntries = computed<Array<[string, string]>>(() => {
@@ -385,6 +484,92 @@ const formattedGraphqlSchema = computed<string>(() => {
 
 function setActiveTab(tab: DebugResponseTab): void {
   props.state.activeResponseTab = tab
+}
+
+function inferDownloadFilename(): string {
+  const ct = responseContentType.value.split(';')[0]?.trim() ?? ''
+  const extMap: Record<string, string> = {
+    'application/json': 'json',
+    'text/html': 'html',
+    'text/xml': 'xml',
+    'application/xml': 'xml',
+    'text/plain': 'txt',
+    'text/csv': 'csv',
+    'application/pdf': 'pdf',
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/svg+xml': 'svg',
+    'application/octet-stream': 'bin',
+  }
+  const ext = extMap[ct] ?? 'txt'
+  let stem = 'response'
+  try {
+    const rawUrl = props.state.url.trim()
+    if (rawUrl) {
+      const seg = rawUrl.split('?')[0]?.split('#')[0]?.split('/').filter(Boolean).pop()
+      if (seg && /^[A-Za-z0-9._-]+$/.test(seg)) {
+        stem = seg.includes('.') ? seg.slice(0, seg.lastIndexOf('.')) : seg
+      }
+    }
+  } catch {
+    stem = 'response'
+  }
+  return `${stem}.${ext}`
+}
+
+async function handleSaveResponseToFile(): Promise<void> {
+  saveFileError.value = ''
+  const defaultName = inferDownloadFilename()
+  const base64 =
+    props.state.protocol === 'http' ? (props.state.httpResult?.body_base64 ?? null) : null
+  const text = rawBodyText.value
+  if (!base64 && !text) return
+
+  if (!isTauriRuntime()) {
+    try {
+      const mime = responseContentType.value.split(';')[0]?.trim() || 'application/octet-stream'
+      let blob: Blob
+      if (base64) {
+        const bin = atob(base64)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+        blob = new Blob([bytes], { type: mime })
+      } else {
+        blob = new Blob([text], { type: mime })
+      }
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = defaultName
+      anchor.click()
+      URL.revokeObjectURL(url)
+      savedFileNotice.value = t('api.responseDownloaded', { bytes: blob.size })
+      if (savedFileTimer) clearTimeout(savedFileTimer)
+      savedFileTimer = setTimeout(() => {
+        savedFileNotice.value = null
+        savedFileTimer = null
+      }, 2500)
+    } catch (err: unknown) {
+      saveFileError.value = formatHostError(err, workbench.locale)
+    }
+    return
+  }
+
+  try {
+    const picked = await hostClient.saveFile(defaultName)
+    if (!picked) return
+    const written = await hostClient.debugSaveResponseFile(picked, base64, base64 ? null : text)
+    savedFileNotice.value = t('api.responseDownloaded', { bytes: written })
+    if (savedFileTimer) clearTimeout(savedFileTimer)
+    savedFileTimer = setTimeout(() => {
+      savedFileNotice.value = null
+      savedFileTimer = null
+    }, 2500)
+  } catch (err: unknown) {
+    saveFileError.value = formatHostError(err, workbench.locale)
+  }
 }
 
 async function handleCopyResponse(): Promise<void> {
@@ -469,6 +654,8 @@ async function handleRunTemplatize(): Promise<void> {
 
 onBeforeUnmount(() => {
   if (copiedTimer) clearTimeout(copiedTimer)
+  if (savedFileTimer) clearTimeout(savedFileTimer)
+  revokePreviewUrl()
 })
 
 function handleConfirmAppendStub(): void {
@@ -545,6 +732,20 @@ function handleConfirmAppendStub(): void {
 
         <span v-if="payloadBytes !== null" class="metric-item sm-mono">
           {{ formatBytes(payloadBytes) }}
+        </span>
+
+        <span
+          v-if="!collapsed && state.protocol === 'http' && state.httpResult?.decompressed_from"
+          class="sm-pill-badge sm-pill-badge--neutral sm-mono"
+        >
+          {{ state.httpResult.decompressed_from }}
+        </span>
+
+        <span
+          v-if="!collapsed && state.protocol === 'http' && (state.httpResult?.redirect_count ?? 0) > 0"
+          class="sm-pill-badge sm-pill-badge--neutral sm-mono"
+        >
+          {{ t('api.responseRedirects', { n: state.httpResult?.redirect_count ?? 0 }) }}
         </span>
 
         <span
@@ -665,7 +866,7 @@ function handleConfirmAppendStub(): void {
         :class="{ 'is-active': state.activeResponseTab === 'body' }"
         @click="setActiveTab('body')"
       >
-        <span>{{ bodyViewMode === 'pretty' ? t('api.responsePretty') : t('api.responseRaw') }}</span>
+        <span>{{ t('api.responseBody') }}</span>
       </button>
 
       <button
@@ -677,6 +878,19 @@ function handleConfirmAppendStub(): void {
         <span>{{ t('api.responseHeaders') }}</span>
         <span v-if="responseHeadersEntries.length > 0" class="sm-subtab-count">
           {{ responseHeadersEntries.length }}
+        </span>
+      </button>
+
+      <button
+        v-if="state.protocol === 'http'"
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'cookies' }"
+        @click="setActiveTab('cookies')"
+      >
+        <span>{{ t('api.responseCookies') }}</span>
+        <span v-if="parsedCookies.length > 0" class="sm-subtab-count">
+          {{ parsedCookies.length }}
         </span>
       </button>
 
@@ -758,7 +972,7 @@ function handleConfirmAppendStub(): void {
         </template>
       </div>
 
-      <!-- Pretty / Raw Body -->
+      <!-- Pretty / Raw / Preview Body -->
       <div v-else-if="state.activeResponseTab === 'body'" class="body-tab-content">
         <div class="body-tab-toolbar">
           <div class="mode-pills">
@@ -778,21 +992,152 @@ function handleConfirmAppendStub(): void {
             >
               {{ t('api.responseRaw') }}
             </button>
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ 'is-active': bodyViewMode === 'preview' }"
+              @click="bodyViewMode = 'preview'"
+            >
+              {{ t('api.responsePreview') }}
+            </button>
           </div>
 
-          <button
-            type="button"
-            class="sm-btn sm-btn--ghost sm-btn--sm"
-            :disabled="!displayedBody"
-            @click="handleCopyResponse"
-          >
-            <Check v-if="copiedNotice" :size="12" />
-            <Copy v-else :size="12" />
-            <span>{{ copiedNotice ? t('api.copied') : t('api.responseCopy') }}</span>
-          </button>
+          <div class="body-toolbar-actions">
+            <span v-if="savedFileNotice" class="saved-file-notice">{{ savedFileNotice }}</span>
+            <span v-else-if="saveFileError" class="save-file-error">{{ saveFileError }}</span>
+
+            <span v-if="bodyViewMode === 'pretty' && !isLargeBody" class="find-hint sm-mono">
+              {{ t('api.responseSearchHint') }}
+            </span>
+
+            <button
+              v-if="bodyViewMode !== 'preview'"
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--sm"
+              :class="{ 'is-toggled': wordWrap === 'on' }"
+              :title="t('api.responseWrap')"
+              @click="wordWrap = wordWrap === 'on' ? 'off' : 'on'"
+            >
+              <WrapText :size="12" />
+              <span>{{ t('api.responseWrap') }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--sm"
+              :disabled="!rawBodyText && !(state.protocol === 'http' && state.httpResult?.body_base64)"
+              :title="t('api.responseDownload')"
+              @click="handleSaveResponseToFile"
+            >
+              <Download :size="12" />
+              <span>{{ t('api.responseDownload') }}</span>
+            </button>
+
+            <button
+              type="button"
+              class="sm-btn sm-btn--ghost sm-btn--sm"
+              :disabled="!displayedBody"
+              @click="handleCopyResponse"
+            >
+              <Check v-if="copiedNotice" :size="12" />
+              <Copy v-else :size="12" />
+              <span>{{ copiedNotice ? t('api.copied') : t('api.responseCopy') }}</span>
+            </button>
+          </div>
         </div>
 
-        <pre class="sm-code-pre sm-scroll response-pre">{{ displayedBody }}</pre>
+        <template v-if="bodyViewMode === 'preview'">
+          <div v-if="previewKind === 'image' && previewBlobUrl" class="preview-image-wrap sm-scroll">
+            <img :src="previewBlobUrl" class="preview-image" :alt="t('api.responsePreview')" />
+          </div>
+          <iframe
+            v-else-if="previewKind === 'html'"
+            class="preview-html-frame"
+            sandbox=""
+            :srcdoc="rawBodyText"
+            referrerpolicy="no-referrer"
+            :title="t('api.responsePreview')"
+          />
+          <div v-else class="sm-empty-state preview-binary-card">
+            <FileDown :size="26" class="empty-icon" />
+            <div class="empty-title">{{ t('api.responsePreviewBinaryTitle') }}</div>
+            <div class="empty-desc">
+              {{ t('api.responsePreviewBinaryDesc', { mime: responseContentType || 'application/octet-stream', size: payloadBytes !== null ? formatBytes(payloadBytes) : '-' }) }}
+            </div>
+            <button
+              type="button"
+              class="sm-btn sm-btn--primary sm-btn--sm"
+              @click="handleSaveResponseToFile"
+            >
+              <Download :size="12" />
+              <span>{{ t('api.responseDownload') }}</span>
+            </button>
+          </div>
+        </template>
+
+        <template v-else-if="isLargeBody">
+          <div class="sm-alert sm-alert--warning large-body-banner" role="status">
+            <span>{{ t('api.responseLargeBodyHint') }}</span>
+            <button type="button" class="sm-btn sm-btn--sm" @click="handleSaveResponseToFile">
+              <Download :size="12" />
+              <span>{{ t('api.responseDownload') }}</span>
+            </button>
+          </div>
+          <pre
+            class="sm-code-pre sm-scroll response-pre"
+            :class="{ 'response-pre--nowrap': wordWrap === 'off' }"
+          >{{ displayedBody.slice(0, 200_000) }}</pre>
+        </template>
+
+        <MonacoTemplateEditor
+          v-else-if="bodyViewMode === 'pretty'"
+          :model-value="prettyBodyText"
+          :language="responseMonacoLanguage"
+          :readonly="true"
+          :theme="theme"
+          :word-wrap="wordWrap"
+          :min-height="200"
+          class="response-monaco"
+        />
+
+        <pre
+          v-else
+          class="sm-code-pre sm-scroll response-pre"
+          :class="{ 'response-pre--nowrap': wordWrap === 'off' }"
+        >{{ rawBodyText }}</pre>
+      </div>
+
+      <!-- Response Cookies -->
+      <div v-else-if="state.activeResponseTab === 'cookies'" class="headers-tab">
+        <div v-if="parsedCookies.length === 0" class="empty-muted">
+          {{ t('api.responseCookiesEmpty') }}
+        </div>
+        <table v-else class="sm-table">
+          <thead>
+            <tr>
+              <th>{{ t('api.cookieName') }}</th>
+              <th>{{ t('api.cookieValue') }}</th>
+              <th>{{ t('api.cookieDomain') }}</th>
+              <th>{{ t('api.cookiePath') }}</th>
+              <th>{{ t('api.cookieExpires') }}</th>
+              <th>{{ t('api.cookieHttpOnly') }}</th>
+              <th>{{ t('api.cookieSecure') }}</th>
+              <th>{{ t('api.cookieSameSite') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(cookie, idx) in parsedCookies" :key="`${cookie.name}-${idx}`">
+              <td class="sm-mono header-key">{{ cookie.name }}</td>
+              <td class="sm-mono header-val">{{ cookie.value }}</td>
+              <td class="sm-mono">{{ cookie.domain || '-' }}</td>
+              <td class="sm-mono">{{ cookie.path || '-' }}</td>
+              <td class="sm-mono">{{ cookie.expires || '-' }}</td>
+              <td>{{ cookie.httpOnly ? 'Yes' : 'No' }}</td>
+              <td>{{ cookie.secure ? 'Yes' : 'No' }}</td>
+              <td class="sm-mono">{{ cookie.sameSite || '-' }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
       <!-- Response Headers (& gRPC Trailers) -->
@@ -1350,6 +1695,91 @@ function handleConfirmAppendStub(): void {
 .response-pre {
   flex: 1 1 auto;
   min-height: 140px;
+}
+
+.response-pre--nowrap {
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.response-monaco {
+  flex: 1 1 auto;
+  min-height: 200px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  overflow: hidden;
+}
+
+.body-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.is-toggled {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+}
+
+.find-hint {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  margin-right: 4px;
+}
+
+.saved-file-notice {
+  font-size: 11px;
+  color: var(--sm-wb-success);
+  margin-right: 4px;
+}
+
+.save-file-error {
+  font-size: 11px;
+  color: var(--sm-wb-danger);
+  margin-right: 4px;
+}
+
+.large-body-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preview-image-wrap {
+  flex: 1 1 auto;
+  min-height: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  background: var(--sm-wb-panel-alt);
+  overflow: auto;
+}
+
+.preview-image {
+  max-width: 100%;
+  max-height: 460px;
+  object-fit: contain;
+}
+
+.preview-html-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 240px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  background: var(--sm-wb-panel);
+}
+
+.preview-binary-card {
+  flex: 1 1 auto;
+  min-height: 180px;
+  border: 1px dashed var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
 }
 
 .headers-tab {

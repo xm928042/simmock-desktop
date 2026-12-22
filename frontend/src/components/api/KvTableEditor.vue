@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { KeyRound, Plus, Trash2 } from 'lucide-vue-next'
+import { KeyRound, List, Plus, Rows3, Trash2 } from 'lucide-vue-next'
 import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
+import { parseBulkKvText, serializeBulkKvText } from '../../utils/httpDebugHelpers.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -12,6 +14,9 @@ const props = withDefaults(
     showSecretHint?: boolean
     readonly?: boolean
     emptyText?: string
+    allowBulkEdit?: boolean
+    keySuggestions?: string[]
+    valueSuggestions?: string[]
   }>(),
   {
     keyPlaceholder: '',
@@ -20,6 +25,9 @@ const props = withDefaults(
     showSecretHint: false,
     readonly: false,
     emptyText: '',
+    allowBulkEdit: false,
+    keySuggestions: () => [],
+    valueSuggestions: () => [],
   },
 )
 
@@ -28,6 +36,27 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const bulkMode = ref(false)
+const bulkDraft = ref('')
+const instanceId = `kv-${Math.random().toString(36).slice(2, 8)}`
+const keyListId = computed(() => (props.keySuggestions.length > 0 ? `${instanceId}-keys` : undefined))
+const valListId = computed(() => (props.valueSuggestions.length > 0 ? `${instanceId}-vals` : undefined))
+
+function toggleBulkMode(): void {
+  if (props.readonly) return
+  if (!bulkMode.value) {
+    bulkDraft.value = serializeBulkKvText(props.modelValue)
+    bulkMode.value = true
+  } else {
+    emit('update:modelValue', parseBulkKvText(bulkDraft.value))
+    bulkMode.value = false
+  }
+}
+
+function handleBulkInput(val: string): void {
+  bulkDraft.value = val
+  emit('update:modelValue', parseBulkKvText(val))
+}
 
 function cloneRows(rows: KvRow[]): KvRow[] {
   return rows.map((row) => ({ ...row }))
@@ -75,7 +104,18 @@ function handleClearAll(): void {
       <span>{{ t('api.secretVarHint') }}</span>
     </div>
 
-    <div class="kv-table-wrap sm-scroll">
+    <div v-if="bulkMode" class="kv-bulk-wrap">
+      <textarea
+        class="sm-input sm-mono kv-bulk-textarea sm-scroll"
+        :value="bulkDraft"
+        :placeholder="t('api.bulkEditPlaceholder')"
+        :aria-label="t('api.bulkEdit')"
+        rows="8"
+        @input="handleBulkInput(($event.target as HTMLTextAreaElement).value)"
+      />
+    </div>
+
+    <div v-else class="kv-table-wrap sm-scroll">
       <table class="sm-table kv-table">
         <thead>
           <tr>
@@ -111,8 +151,10 @@ function handleClearAll(): void {
                 type="text"
                 class="sm-input sm-mono kv-cell-input"
                 :value="row.key"
+                :list="keyListId"
                 :readonly="readonly"
                 :placeholder="keyPlaceholder || t('api.keyPlaceholder')"
+                :aria-label="t('api.keyPlaceholder')"
                 @input="handleUpdateField(idx, 'key', ($event.target as HTMLInputElement).value)"
               />
             </td>
@@ -121,8 +163,10 @@ function handleClearAll(): void {
                 type="text"
                 class="sm-input sm-mono kv-cell-input"
                 :value="row.value"
+                :list="valListId"
                 :readonly="readonly"
                 :placeholder="valuePlaceholder || t('api.valuePlaceholder')"
+                :aria-label="t('api.valuePlaceholder')"
                 @input="handleUpdateField(idx, 'value', ($event.target as HTMLInputElement).value)"
               />
             </td>
@@ -152,11 +196,30 @@ function handleClearAll(): void {
       </table>
     </div>
 
+    <datalist v-if="keyListId" :id="keyListId">
+      <option v-for="item in keySuggestions" :key="item" :value="item" />
+    </datalist>
+    <datalist v-if="valListId" :id="valListId">
+      <option v-for="item in valueSuggestions" :key="item" :value="item" />
+    </datalist>
+
     <div v-if="!readonly" class="kv-footer">
-      <button type="button" class="sm-btn sm-btn--sm" @click="handleAddRow">
-        <Plus :size="13" />
-        <span>{{ t('api.addRow') }}</span>
-      </button>
+      <div class="kv-footer-left">
+        <button v-if="!bulkMode" type="button" class="sm-btn sm-btn--sm" @click="handleAddRow">
+          <Plus :size="13" />
+          <span>{{ t('api.addRow') }}</span>
+        </button>
+        <button
+          v-if="allowBulkEdit"
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--sm"
+          @click="toggleBulkMode"
+        >
+          <List v-if="bulkMode" :size="13" />
+          <Rows3 v-else :size="13" />
+          <span>{{ bulkMode ? t('api.kvEdit') : t('api.bulkEdit') }}</span>
+        </button>
+      </div>
       <button
         v-if="modelValue.length > 0"
         type="button"
@@ -255,5 +318,25 @@ function handleClearAll(): void {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.kv-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.kv-bulk-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.kv-bulk-textarea {
+  width: 100%;
+  min-height: 150px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
 }
 </style>

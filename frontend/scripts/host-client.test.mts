@@ -116,11 +116,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 57 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 63 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 57)
+  assert.equal(commands.length, 63)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -129,7 +129,7 @@ test('all 57 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 57 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 63 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -199,8 +199,16 @@ test('HostClient maps all 57 IPC commands, camelCase Tauri arguments, Channels, 
   await client.exampleVersionSnapshot('ws-1', 'GET:/orders', sampleStub, 'before edit')
   await client.exampleVersionRollback('ws-1', 42)
 
-  // Debug & Helpers (9)
+  // Debug & Helpers (15)
   await client.debugExecuteHttp({ method: 'GET', url: 'http://127.0.0.1:9000/orders' })
+  await client.debugCancelRequest('req-cancel-1')
+  await client.debugHistoryList({ workspace_id: 'ws-1', limit: 20 })
+  await client.debugHistoryDelete('hist-1')
+  await client.debugHistoryClear('ws-1')
+  await client.debugSaveResponseFile('/tmp/resp.bin', 'AQID', null)
+  await client.debugApplyExtractedVars('ws-1', 'local-mock', [
+    { variable_name: 'token', value: 'abc', save_as_secret: false },
+  ])
   await client.debugExecuteGraphQl({ url: 'http://127.0.0.1:9000/graphql', query: '{ ping }' })
   const sseEvents: SseReceivedEvent[] = []
   await client.debugExecuteSse({ url: 'http://127.0.0.1:9000/sse' }, (ev) => sseEvents.push(ev))
@@ -258,7 +266,7 @@ test('HostClient maps all 57 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 57)
+  assert.equal(recorded.length, 63)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)

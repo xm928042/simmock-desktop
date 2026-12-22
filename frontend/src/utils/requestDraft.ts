@@ -119,9 +119,14 @@ export function buildSavedRequestFromDebugState(
         ? state.params
         : parseQueryParamsFromUrl(effectiveUrl),
   )
+  next.path_params = kvRowsToRequestKvItems(state.pathParams)
   next.headers = kvRowsToRequestKvItems(state.headers)
+  next.disabled_auto_headers = [...state.disabledAutoHeaders]
   next.body_mode = state.bodyMode
   next.body_text = state.bodyText
+  next.multipart_fields = cloneValue(state.multipartFields)
+  next.binary_file_path = state.binaryFilePath
+  next.auth = cloneValue(state.auth)
   next.graphql_query = state.graphqlQuery
   next.graphql_variables = state.graphqlVariables
   next.graphql_operation_name = state.graphqlOperationName
@@ -133,5 +138,7 @@ export function buildSavedRequestFromDebugState(
   next.ws_send_text = state.wsSendText
   next.ws_frame_type = state.wsFrameType
   next.assertions = cloneValue(assertions)
+  next.extract_rules = cloneValue(state.extractRules)
+  next.settings = cloneValue(state.settings)
   return next
 }

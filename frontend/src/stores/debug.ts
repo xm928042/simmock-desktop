@@ -11,8 +11,13 @@ import type {
   ExampleStub,
   GrpcCallType,
   JsonValue,
+  MultipartFieldSpec,
   ProtoInspectResult,
   ProtocolKind,
+  RequestAuthSpec,
+  RequestBodyMode,
+  RequestExtractRuleSpec,
+  RequestSettingsSpec,
   SavedRequestSpec,
   SchemaDiffResult,
   SseReceivedEvent,
@@ -37,14 +42,38 @@ import {
   buildDebugRequestFromTrafficItem,
   type MockToDebugHydration,
 } from '../utils/mockBridge.ts'
+import {
+  createDefaultAuthSpec,
+  createDefaultSettingsSpec,
+  normalizeBodyMode,
+} from '../utils/httpDebugHelpers.ts'
 
 export const MAX_STREAM_ITEMS = 500
+export const MAX_CONSOLE_ITEMS = 200
 
-export type DebugBodyMode = 'none' | 'json' | 'raw' | 'form'
+export interface OutboundConsoleEntry {
+  id: string
+  tabId: string
+  timestamp: string
+  method: string
+  url: string
+  status: number | null
+  latencyMs: number | null
+  sizeBytes: number | null
+  requestHeaders: Record<string, string>
+  responseHeaders: Record<string, string>
+  bodyPreview: string
+  decompressedFrom: string | null
+  redirectCount: number
+  errorMessage: string | null
+}
+
+export type DebugBodyMode = RequestBodyMode
 
 export type DebugResponseTab =
   | 'body'
   | 'headers'
+  | 'cookies'
   | 'assertions'
   | 'stream'
   | 'timing'
@@ -57,9 +86,16 @@ export interface TabDebugState {
   method: string
   protocol: ProtocolKind
   params: KvRow[]
+  pathParams: KvRow[]
   headers: KvRow[]
+  disabledAutoHeaders: string[]
   bodyMode: DebugBodyMode
   bodyText: string
+  multipartFields: MultipartFieldSpec[]
+  binaryFilePath: string
+  auth: RequestAuthSpec
+  extractRules: RequestExtractRuleSpec[]
+  settings: RequestSettingsSpec
   graphqlQuery: string
   graphqlVariables: string
   graphqlOperationName: string
@@ -72,6 +108,7 @@ export interface TabDebugState {
   wsFrameType: WsFrameType
   // Execution result state
   running: boolean
+  activeRequestId: string | null
   lastError: DesktopHostError | null
   httpResult: DebugHttpResult | null
   graphqlResult: DebugGraphQlResult | null
@@ -112,9 +149,16 @@ function createDefaultTabDebugState(seed?: Partial<TabDebugState>): TabDebugStat
     method: defaultMethodForProtocol(protocol),
     protocol,
     params: [],
+    pathParams: [],
     headers: [],
+    disabledAutoHeaders: [],
     bodyMode: protocol === 'http' ? 'none' : 'json',
     bodyText: '',
+    multipartFields: [],
+    binaryFilePath: '',
+    auth: createDefaultAuthSpec(),
+    extractRules: [],
+    settings: createDefaultSettingsSpec(),
     graphqlQuery: 'query {\n  \n}',
     graphqlVariables: '{}',
     graphqlOperationName: '',
@@ -126,6 +170,7 @@ function createDefaultTabDebugState(seed?: Partial<TabDebugState>): TabDebugStat
     wsSendText: '',
     wsFrameType: 'text',
     running: false,
+    activeRequestId: null,
     lastError: null,
     httpResult: null,
     graphqlResult: null,
@@ -251,6 +296,18 @@ export const useDebugStore = defineStore('debug', () => {
   const requestSeqMap = new Map<string, number>()
 
   const tabStates = ref<Record<string, TabDebugState>>({})
+  const outboundConsole = ref<OutboundConsoleEntry[]>([])
+
+  function pushConsoleEntry(entry: OutboundConsoleEntry): void {
+    outboundConsole.value.unshift(entry)
+    if (outboundConsole.value.length > MAX_CONSOLE_ITEMS) {
+      outboundConsole.value.splice(MAX_CONSOLE_ITEMS)
+    }
+  }
+
+  function clearOutboundConsole(): void {
+    outboundConsole.value = []
+  }
 
   function bumpRequestSeq(tabId: string): number {
     const next = (requestSeqMap.get(tabId) ?? 0) + 1
@@ -338,9 +395,18 @@ export const useDebugStore = defineStore('debug', () => {
       method: (req.method || defaultMethodForProtocol(req.protocol)).toUpperCase(),
       protocol: req.protocol,
       params,
+      pathParams: (req.path_params ?? []).map((item) =>
+        createKvRow(item.key, item.value, item.enabled, item.description || undefined),
+      ),
       headers,
-      bodyMode: req.body_mode,
+      disabledAutoHeaders: [...(req.disabled_auto_headers ?? [])],
+      bodyMode: normalizeBodyMode(req.body_mode),
       bodyText: req.body_text,
+      multipartFields: cloneValue(req.multipart_fields ?? []),
+      binaryFilePath: req.binary_file_path ?? '',
+      auth: req.auth ? cloneValue(req.auth) : createDefaultAuthSpec(),
+      extractRules: cloneValue(req.extract_rules ?? []),
+      settings: req.settings ? cloneValue(req.settings) : createDefaultSettingsSpec(),
       graphqlQuery: req.graphql_query || 'query {\n  \n}',
       graphqlVariables: req.graphql_variables || '{}',
       graphqlOperationName: req.graphql_operation_name,
@@ -435,21 +501,62 @@ export const useDebugStore = defineStore('debug', () => {
 
       switch (state.protocol) {
         case 'http': {
+          const requestId = `dbg-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${reqId}`}`
+          state.activeRequestId = requestId
           const effectiveUrl =
             state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
-          const body = state.bodyMode === 'none' ? null : state.bodyText
+          const pathParamsRecord = rowsToRecord(state.pathParams)
+          const isTextBody =
+            state.bodyMode !== 'none' &&
+            state.bodyMode !== 'multipart' &&
+            state.bodyMode !== 'binary'
+          const body = isTextBody ? state.bodyText : null
           const result = await client.debugExecuteHttp({
+            request_id: requestId,
             workspace_id: workspaceId,
             env_slug: envSlug,
             method: state.method.toUpperCase() || 'GET',
             url: effectiveUrl,
             headers,
+            body_mode: state.bodyMode,
             body,
+            multipart_fields: state.bodyMode === 'multipart' ? cloneValue(state.multipartFields) : [],
+            binary_file_path:
+              state.bodyMode === 'binary' && state.binaryFilePath.trim()
+                ? state.binaryFilePath.trim()
+                : null,
+            auth: state.auth.kind !== 'none' ? cloneValue(state.auth) : null,
+            path_params: pathParamsRecord,
+            disabled_auto_headers: [...state.disabledAutoHeaders],
+            timeout_ms: state.settings.timeout_ms,
+            follow_redirects: state.settings.follow_redirects,
+            max_redirects: state.settings.max_redirects,
+            max_response_bytes: state.settings.max_response_bytes,
+            insecure_tls: state.settings.insecure_tls,
+            auto_decompress: state.settings.auto_decompress,
             assertions: assertions ?? [],
+            extract_rules: cloneValue(state.extractRules),
+            record_history: true,
           })
           if (!isCurrentRequest(tabId, state, reqId)) return
           state.httpResult = result
           state.activeResponseTab = 'body'
+          pushConsoleEntry({
+            id: requestId,
+            tabId,
+            timestamp: new Date().toISOString(),
+            method: result.resolved_request?.method ?? (state.method.toUpperCase() || 'GET'),
+            url: result.resolved_request?.url ?? result.final_url,
+            status: result.status,
+            latencyMs: result.timings.total_ms,
+            sizeBytes: result.body_size_bytes,
+            requestHeaders: result.resolved_request?.headers ?? {},
+            responseHeaders: result.headers,
+            bodyPreview: result.body_text.slice(0, 4096),
+            decompressedFrom: result.decompressed_from ?? null,
+            redirectCount: result.redirect_count ?? 0,
+            errorMessage: null,
+          })
           break
         }
 
@@ -566,11 +673,31 @@ export const useDebugStore = defineStore('debug', () => {
       }
     } catch (err: unknown) {
       if (isCurrentRequest(tabId, state, reqId)) {
-        state.lastError = parseHostError(err)
+        const parsed = parseHostError(err)
+        state.lastError = parsed
+        if (parsed.code !== 'debug.cancelled' && state.protocol === 'http') {
+          pushConsoleEntry({
+            id: state.activeRequestId ?? `err-${Date.now()}`,
+            tabId,
+            timestamp: new Date().toISOString(),
+            method: state.method.toUpperCase() || 'GET',
+            url: state.url,
+            status: null,
+            latencyMs: null,
+            sizeBytes: null,
+            requestHeaders: {},
+            responseHeaders: {},
+            bodyPreview: '',
+            decompressedFrom: null,
+            redirectCount: 0,
+            errorMessage: parsed.message_zh || parsed.message_en,
+          })
+        }
       }
     } finally {
       if (isCurrentRequest(tabId, state, reqId)) {
         state.running = false
+        state.activeRequestId = null
       }
     }
   }
@@ -705,11 +832,22 @@ export const useDebugStore = defineStore('debug', () => {
     }
   }
 
+  async function cancelActiveRequest(tabId: string): Promise<boolean> {
+    const state = tabStates.value[tabId]
+    if (!state?.activeRequestId) return false
+    try {
+      return await client.debugCancelRequest(state.activeRequestId)
+    } catch {
+      return false
+    }
+  }
+
   function cloneTabState(fromTabId: string, toTabId: string): TabDebugState | null {
     const source = tabStates.value[fromTabId]
     if (!source) return null
     const cloned = cloneValue(source)
     cloned.running = false
+    cloned.activeRequestId = null
     bumpRequestSeq(toTabId)
     tabStates.value[toTabId] = cloned
     return cloned
@@ -732,6 +870,8 @@ export const useDebugStore = defineStore('debug', () => {
 
   return {
     tabStates,
+    outboundConsole,
+    clearOutboundConsole,
     setClient,
     ensureTabState,
     getTabState,
@@ -743,6 +883,7 @@ export const useDebugStore = defineStore('debug', () => {
     syncUrlFromParams,
     syncParamsFromUrl,
     executeActiveProtocol,
+    cancelActiveRequest,
     introspectGraphQl,
     runSchemaDiff,
     runTemplatize,

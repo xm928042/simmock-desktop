@@ -7,8 +7,11 @@ import {
   ChevronDown,
   ChevronUp,
   Folder,
+  Terminal,
 } from 'lucide-vue-next'
 import LiveTrafficDrawer from '../traffic/LiveTrafficDrawer.vue'
+import OutboundConsoleDrawer from '../traffic/OutboundConsoleDrawer.vue'
+import { useDebugStore } from '../../stores/debug.ts'
 import { useLoadStore } from '../../stores/load.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -18,8 +21,21 @@ const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const load = useLoadStore()
+const debug = useDebugStore()
 
+const activeDrawerTab = ref<'traffic' | 'console'>('traffic')
 const isResizing = ref(false)
+
+function openDrawerOnTab(tab: 'traffic' | 'console'): void {
+  if (workbench.trafficDrawerOpen && activeDrawerTab.value === tab) {
+    workbench.toggleTrafficDrawer()
+  } else {
+    activeDrawerTab.value = tab
+    if (!workbench.trafficDrawerOpen) {
+      workbench.toggleTrafficDrawer()
+    }
+  }
+}
 let startY = 0
 let startHeight = 0
 
@@ -79,7 +95,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="status-shell">
-    <!-- Built-in Collapsible Live Traffic Drawer -->
+    <!-- Built-in Collapsible Live Traffic / Outbound Console Drawer -->
     <section
       v-if="workbench.trafficDrawerOpen"
       class="traffic-drawer"
@@ -91,7 +107,36 @@ onBeforeUnmount(() => {
         :class="{ 'is-dragging': isResizing }"
         @mousedown.prevent="onDrawerResizeStart"
       />
-      <LiveTrafficDrawer />
+      <div class="drawer-tabs-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          class="drawer-tab-btn"
+          :class="{ 'is-active': activeDrawerTab === 'traffic' }"
+          :aria-selected="activeDrawerTab === 'traffic'"
+          @click="activeDrawerTab = 'traffic'"
+        >
+          <Activity :size="12" />
+          <span>{{ t('statusBar.drawerTabTraffic') }}</span>
+          <span class="drawer-tab-count sm-mono">{{ workbench.liveTraffic.length }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="drawer-tab-btn"
+          :class="{ 'is-active': activeDrawerTab === 'console' }"
+          :aria-selected="activeDrawerTab === 'console'"
+          @click="activeDrawerTab = 'console'"
+        >
+          <Terminal :size="12" />
+          <span>{{ t('statusBar.drawerTabConsole') }}</span>
+          <span class="drawer-tab-count sm-mono">{{ debug.outboundConsole.length }}</span>
+        </button>
+      </div>
+      <div class="drawer-body-wrap">
+        <LiveTrafficDrawer v-if="activeDrawerTab === 'traffic'" />
+        <OutboundConsoleDrawer v-else />
+      </div>
     </section>
 
     <!-- Bottom 26px Status Bar -->
@@ -164,10 +209,22 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="status-btn status-traffic-btn"
-          :class="{ 'is-open': workbench.trafficDrawerOpen }"
-          :aria-expanded="workbench.trafficDrawerOpen"
+          :class="{ 'is-open': workbench.trafficDrawerOpen && activeDrawerTab === 'console' }"
+          :aria-expanded="workbench.trafficDrawerOpen && activeDrawerTab === 'console'"
+          :title="t('statusBar.drawerTabConsole')"
+          @click="openDrawerOnTab('console')"
+        >
+          <Terminal :size="12" />
+          <span>{{ t('statusBar.statusConsole', { n: debug.outboundConsole.length }) }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="status-btn status-traffic-btn"
+          :class="{ 'is-open': workbench.trafficDrawerOpen && activeDrawerTab === 'traffic' }"
+          :aria-expanded="workbench.trafficDrawerOpen && activeDrawerTab === 'traffic'"
           :title="`${t('nav.traffic')} (${trafficShortcut})`"
-          @click="workbench.toggleTrafficDrawer()"
+          @click="openDrawerOnTab('traffic')"
         >
           <Activity :size="12" />
           <span>{{ t('workbench.statusLiveTraffic', { n: workbench.liveTraffic.length }) }}</span>
@@ -210,6 +267,55 @@ onBeforeUnmount(() => {
   top: 0;
   left: 0;
   right: 0;
+}
+
+.drawer-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  flex-shrink: 0;
+}
+
+.drawer-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
+  color: var(--sm-wb-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.drawer-tab-btn:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.drawer-tab-btn.is-active {
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  font-weight: 600;
+}
+
+.drawer-tab-count {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+}
+
+.drawer-body-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .status-bar {

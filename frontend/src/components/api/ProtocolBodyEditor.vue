@@ -5,15 +5,20 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
+  Copy,
+  FileUp,
+  FolderOpen,
   Info,
   Plus,
   RefreshCw,
   Send,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
+import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
   useDebugStore,
   type DebugBodyMode,
@@ -22,12 +27,21 @@ import {
 import type {
   GrpcCallType,
   JsonValue,
+  MultipartFieldKind,
+  MultipartFieldSpec,
   ProtoMethodSummary,
   WsFrameSpec,
   WsFrameType,
 } from '../../types/host.ts'
 import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
 import { formatCodeText } from '../../utils/codeFormat.ts'
+import {
+  bodyModeMonacoLanguage,
+  COMMON_CONTENT_TYPES,
+  formatXmlSimple,
+  HTTP_BODY_MODE_OPTIONS,
+  inferMimeFromFilePath,
+} from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 
 const props = defineProps<{
@@ -51,19 +65,142 @@ const formatNotice = ref('')
 const wsSavedFrames = ref<WsFrameSpec[]>([])
 let formatNoticeTimer: ReturnType<typeof setTimeout> | null = null
 
-const HTTP_BODY_MODES: Array<{ mode: DebugBodyMode; labelKey: string }> = [
-  { mode: 'none', labelKey: 'api.bodyNone' },
-  { mode: 'json', labelKey: 'api.bodyJson' },
-  { mode: 'raw', labelKey: 'api.bodyRaw' },
-  { mode: 'form', labelKey: 'api.bodyForm' },
-]
-
 const GRPC_CALL_TYPES: Array<{ value: GrpcCallType; labelKey: string }> = [
   { value: 'unary', labelKey: 'api.grpcCallUnary' },
   { value: 'server_streaming', labelKey: 'api.grpcCallServerStream' },
   { value: 'client_streaming', labelKey: 'api.grpcCallClientStream' },
   { value: 'bidi_streaming', labelKey: 'api.grpcCallBidiStream' },
 ]
+
+const isTextBodyMode = computed(() =>
+  ['json', 'text', 'xml', 'html', 'javascript', 'raw'].includes(props.state.bodyMode),
+)
+
+const canBeautifyBody = computed(() =>
+  ['json', 'xml', 'html'].includes(props.state.bodyMode),
+)
+
+const activeBodyLanguage = computed(() => bodyModeMonacoLanguage(props.state.bodyMode))
+
+const binaryFileName = computed(() => {
+  const full = props.state.binaryFilePath.trim()
+  if (!full) return ''
+  const parts = full.split(/[\\/]/)
+  return parts[parts.length - 1] || full
+})
+
+const binaryMimeType = computed(() =>
+  props.state.binaryFilePath.trim() ? inferMimeFromFilePath(props.state.binaryFilePath) : 'application/octet-stream',
+)
+
+function showBodyNotice(msg: string): void {
+  formatNotice.value = msg
+  if (formatNoticeTimer) clearTimeout(formatNoticeTimer)
+  formatNoticeTimer = setTimeout(() => {
+    formatNotice.value = ''
+    formatNoticeTimer = null
+  }, 2000)
+}
+
+function handleAddMultipartRow(): void {
+  props.state.multipartFields.push({
+    key: '',
+    field_type: 'text',
+    value: '',
+    file_path: '',
+    content_type: '',
+    enabled: true,
+    description: '',
+  })
+  emit('dirty')
+}
+
+function handleRemoveMultipartRow(index: number): void {
+  props.state.multipartFields.splice(index, 1)
+  emit('dirty')
+}
+
+function handleUpdateMultipartField(
+  index: number,
+  patch: Partial<MultipartFieldSpec>,
+): void {
+  const row = props.state.multipartFields[index]
+  if (!row) return
+  Object.assign(row, patch)
+  emit('dirty')
+}
+
+async function handlePickMultipartFile(index: number): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    const picked = await hostClient.pickFile()
+    if (!picked) return
+    const current = props.state.multipartFields[index]
+    handleUpdateMultipartField(index, {
+      file_path: picked,
+      field_type: 'file',
+      content_type: current?.content_type || inferMimeFromFilePath(picked),
+    })
+  } catch {
+    // User cancelled or picker unavailable.
+  }
+}
+
+async function handlePickBinaryFile(): Promise<void> {
+  if (!isTauriRuntime()) return
+  try {
+    const picked = await hostClient.pickFile()
+    if (!picked) return
+    props.state.binaryFilePath = picked
+    emit('dirty')
+  } catch {
+    // User cancelled or picker unavailable.
+  }
+}
+
+function handleClearBinaryFile(): void {
+  props.state.binaryFilePath = ''
+  emit('dirty')
+}
+
+async function handleCopyBodyText(): Promise<void> {
+  if (!props.state.bodyText) return
+  try {
+    await navigator.clipboard.writeText(props.state.bodyText)
+    showBodyNotice(t('api.copied'))
+  } catch {
+    // Clipboard unavailable.
+  }
+}
+
+function handleClearBody(): void {
+  if (props.state.bodyMode === 'multipart') {
+    props.state.multipartFields = []
+  } else if (props.state.bodyMode === 'binary') {
+    props.state.binaryFilePath = ''
+  } else {
+    props.state.bodyText = ''
+    formRows.value = []
+  }
+  emit('dirty')
+}
+
+function handleFormatBody(): void {
+  if (props.state.bodyMode === 'json') {
+    handleFormatJson('http')
+    return
+  }
+  if (props.state.bodyMode === 'xml' || props.state.bodyMode === 'html') {
+    props.state.bodyText = formatXmlSimple(props.state.bodyText)
+    showBodyNotice(t('codeFormat.done'))
+    emit('dirty')
+  }
+}
+
+function fileBasename(rawPath: string): string {
+  const parts = rawPath.trim().split(/[\\/]/)
+  return parts[parts.length - 1] || rawPath
+}
 
 // Form body rows parsed from URL-encoded bodyText when bodyMode === 'form'
 const formRows = ref<KvRow[]>([])
@@ -95,7 +232,7 @@ function serializeFormRows(rows: KvRow[]): string {
 watch(
   () => [props.tabId, props.state.bodyMode],
   () => {
-    if (props.state.bodyMode === 'form') {
+    if (props.state.bodyMode === 'urlencoded') {
       formRows.value = parseFormBody(props.state.bodyText)
     }
   },
@@ -110,7 +247,7 @@ function handleFormRowsUpdate(rows: KvRow[]): void {
 
 function handleSetBodyMode(mode: DebugBodyMode): void {
   props.state.bodyMode = mode
-  if (mode === 'form') {
+  if (mode === 'urlencoded') {
     formRows.value = parseFormBody(props.state.bodyText)
   }
   emit('dirty')
@@ -288,32 +425,57 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="body-editor">
-    <!-- HTTP / SSE Body Editor -->
+    <!-- HTTP / SSE Body Editor (Reqable-style unified Body Type dropdown) -->
     <template v-if="state.protocol === 'http' || state.protocol === 'sse'">
       <div class="body-toolbar">
-        <div class="mode-pills">
-          <button
-            v-for="item in HTTP_BODY_MODES"
-            :key="item.mode"
-            type="button"
-            class="mode-pill"
-            :class="{ 'is-active': state.bodyMode === item.mode }"
-            @click="handleSetBodyMode(item.mode)"
+        <div class="body-type-control">
+          <label class="body-type-label" for="sm-http-body-mode">
+            {{ t('api.bodyTypeLabel') }}
+          </label>
+          <select
+            id="sm-http-body-mode"
+            class="sm-select body-mode-select"
+            data-testid="body-mode-select"
+            :value="state.bodyMode"
+            @change="handleSetBodyMode(($event.target as HTMLSelectElement).value as DebugBodyMode)"
           >
-            {{ t(item.labelKey) }}
-          </button>
+            <option v-for="item in HTTP_BODY_MODE_OPTIONS" :key="item.mode" :value="item.mode">
+              {{ t(item.labelKey) }}
+            </option>
+          </select>
         </div>
 
         <div class="toolbar-right">
           <span v-if="formatNotice" class="format-notice">{{ formatNotice }}</span>
           <button
-            v-if="state.bodyMode === 'json'"
+            v-if="canBeautifyBody"
             type="button"
             class="sm-btn sm-btn--ghost sm-btn--sm"
-            @click="handleFormatJson('http')"
+            :title="t('api.bodyFormat')"
+            @click="handleFormatBody"
           >
             <Code2 :size="12" />
-            <span>{{ t('api.formatJson') }}</span>
+            <span>{{ t('api.bodyFormat') }}</span>
+          </button>
+          <button
+            v-if="isTextBodyMode && state.bodyText"
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            :title="t('api.bodyCopy')"
+            @click="handleCopyBodyText"
+          >
+            <Copy :size="12" />
+            <span>{{ t('api.bodyCopy') }}</span>
+          </button>
+          <button
+            v-if="state.bodyMode !== 'none'"
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            :title="t('api.bodyClear')"
+            @click="handleClearBody"
+          >
+            <Trash2 :size="12" />
+            <span>{{ t('api.bodyClear') }}</span>
           </button>
         </div>
       </div>
@@ -322,17 +484,184 @@ onBeforeUnmount(() => {
         {{ t('api.bodyNone') }}
       </div>
 
+      <div v-else-if="state.bodyMode === 'multipart'" class="multipart-editor">
+        <div class="multipart-table-wrap sm-scroll">
+          <table class="sm-table multipart-table">
+            <thead>
+              <tr>
+                <th class="mp-col-check" />
+                <th class="mp-col-key">{{ t('api.keyPlaceholder') }}</th>
+                <th class="mp-col-type">{{ t('api.bodyTypeLabel') }}</th>
+                <th class="mp-col-val">{{ t('api.valuePlaceholder') }}</th>
+                <th class="mp-col-ct">Content-Type</th>
+                <th class="mp-col-desc">{{ t('api.descPlaceholder') }}</th>
+                <th class="mp-col-act" />
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="state.multipartFields.length === 0">
+                <td colspan="7" class="mp-empty-cell">{{ t('api.emptyKvRows') }}</td>
+              </tr>
+              <tr
+                v-for="(row, idx) in state.multipartFields"
+                :key="`${tabId}-mp-${idx}`"
+                :class="{ 'is-disabled': !row.enabled }"
+              >
+                <td class="mp-col-check">
+                  <input
+                    type="checkbox"
+                    class="sm-checkbox"
+                    :checked="row.enabled"
+                    :aria-label="row.key || `row-${idx + 1}`"
+                    @change="handleUpdateMultipartField(idx, { enabled: ($event.target as HTMLInputElement).checked })"
+                  />
+                </td>
+                <td class="mp-col-key">
+                  <input
+                    type="text"
+                    class="sm-input sm-mono mp-input"
+                    :value="row.key"
+                    :placeholder="t('api.keyPlaceholder')"
+                    :aria-label="t('api.keyPlaceholder')"
+                    @input="handleUpdateMultipartField(idx, { key: ($event.target as HTMLInputElement).value })"
+                  />
+                </td>
+                <td class="mp-col-type">
+                  <select
+                    class="sm-select mp-select"
+                    :value="row.field_type"
+                    :aria-label="t('api.bodyTypeLabel')"
+                    @change="handleUpdateMultipartField(idx, { field_type: ($event.target as HTMLSelectElement).value as MultipartFieldKind })"
+                  >
+                    <option value="text">{{ t('api.multipartText') }}</option>
+                    <option value="file">{{ t('api.multipartFile') }}</option>
+                  </select>
+                </td>
+                <td class="mp-col-val">
+                  <input
+                    v-if="row.field_type === 'text'"
+                    type="text"
+                    class="sm-input sm-mono mp-input"
+                    :value="row.value"
+                    :placeholder="t('api.valuePlaceholder')"
+                    :aria-label="t('api.valuePlaceholder')"
+                    @input="handleUpdateMultipartField(idx, { value: ($event.target as HTMLInputElement).value })"
+                  />
+                  <div v-else class="mp-file-cell">
+                    <button
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      @click="handlePickMultipartFile(idx)"
+                    >
+                      <FolderOpen :size="12" />
+                      <span>{{ t('api.multipartPickFile') }}</span>
+                    </button>
+                    <span v-if="row.file_path" class="mp-file-name sm-mono truncate" :title="row.file_path">
+                      {{ fileBasename(row.file_path) }}
+                    </span>
+                    <button
+                      v-if="row.file_path"
+                      type="button"
+                      class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                      :aria-label="t('api.binaryClearFile')"
+                      @click="handleUpdateMultipartField(idx, { file_path: '' })"
+                    >
+                      <X :size="12" />
+                    </button>
+                  </div>
+                </td>
+                <td class="mp-col-ct">
+                  <input
+                    type="text"
+                    class="sm-input sm-mono mp-input"
+                    list="sm-mp-ct-list"
+                    :value="row.content_type"
+                    :placeholder="t('api.multipartContentTypePlaceholder')"
+                    aria-label="Content-Type"
+                    @input="handleUpdateMultipartField(idx, { content_type: ($event.target as HTMLInputElement).value })"
+                  />
+                </td>
+                <td class="mp-col-desc">
+                  <input
+                    type="text"
+                    class="sm-input mp-input"
+                    :value="row.description"
+                    :placeholder="t('api.descPlaceholder')"
+                    :aria-label="t('api.descPlaceholder')"
+                    @input="handleUpdateMultipartField(idx, { description: ($event.target as HTMLInputElement).value })"
+                  />
+                </td>
+                <td class="mp-col-act">
+                  <button
+                    type="button"
+                    class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm del-btn"
+                    :aria-label="t('env.delete')"
+                    @click="handleRemoveMultipartRow(idx)"
+                  >
+                    <Trash2 :size="13" />
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <datalist id="sm-mp-ct-list">
+          <option v-for="ct in COMMON_CONTENT_TYPES" :key="ct" :value="ct" />
+        </datalist>
+        <div class="mp-footer">
+          <button type="button" class="sm-btn sm-btn--sm" @click="handleAddMultipartRow">
+            <Plus :size="13" />
+            <span>{{ t('api.addRow') }}</span>
+          </button>
+        </div>
+      </div>
+
       <KvTableEditor
-        v-else-if="state.bodyMode === 'form'"
+        v-else-if="state.bodyMode === 'urlencoded'"
         :model-value="formRows"
+        :show-description="true"
         :show-secret-hint="true"
+        :allow-bulk-edit="true"
         @update:model-value="handleFormRowsUpdate"
       />
+
+      <div v-else-if="state.bodyMode === 'binary'" class="binary-upload-card">
+        <div v-if="!state.binaryFilePath" class="binary-empty">
+          <FileUp :size="24" class="binary-icon" />
+          <p class="binary-hint">{{ t('api.binaryEmptyHint') }}</p>
+          <button type="button" class="sm-btn sm-btn--primary" @click="handlePickBinaryFile">
+            <FolderOpen :size="14" />
+            <span>{{ t('api.binaryPickFile') }}</span>
+          </button>
+        </div>
+        <div v-else class="binary-selected">
+          <FileUp :size="20" class="binary-icon" />
+          <div class="binary-meta">
+            <div class="binary-name sm-mono" :title="state.binaryFilePath">
+              {{ binaryFileName }}
+            </div>
+            <div class="binary-sub sm-mono">
+              <span>{{ binaryMimeType }}</span>
+              <span class="truncate">{{ state.binaryFilePath }}</span>
+            </div>
+          </div>
+          <div class="binary-actions">
+            <button type="button" class="sm-btn sm-btn--sm" @click="handlePickBinaryFile">
+              <FolderOpen :size="12" />
+              <span>{{ t('api.binaryChangeFile') }}</span>
+            </button>
+            <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm del-btn" @click="handleClearBinaryFile">
+              <Trash2 :size="12" />
+              <span>{{ t('api.binaryClearFile') }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
 
       <div v-else class="editor-grow">
         <MonacoTemplateEditor
           :model-value="state.bodyText"
-          :language="state.bodyMode === 'json' ? 'json' : 'plaintext'"
+          :language="activeBodyLanguage"
           :theme="theme"
           :min-height="220"
           @update:model-value="
@@ -898,5 +1227,170 @@ onBeforeUnmount(() => {
 .del-btn:hover:not(:disabled) {
   background: var(--sm-wb-danger-soft);
   color: var(--sm-wb-danger);
+}
+
+.body-type-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.body-type-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sm-wb-text-secondary);
+  white-space: nowrap;
+}
+
+.body-mode-select {
+  min-width: 196px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.multipart-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.multipart-table-wrap {
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-md);
+  background: var(--sm-wb-panel);
+  overflow: auto;
+}
+
+.multipart-table td {
+  padding: 4px 5px;
+}
+
+.multipart-table tr.is-disabled td {
+  opacity: 0.55;
+}
+
+.mp-col-check {
+  width: 30px;
+  text-align: center;
+}
+
+.mp-col-key {
+  width: 19%;
+}
+
+.mp-col-type {
+  width: 78px;
+}
+
+.mp-col-val {
+  width: 30%;
+}
+
+.mp-col-ct {
+  width: 18%;
+}
+
+.mp-col-desc {
+  width: 18%;
+}
+
+.mp-col-act {
+  width: 32px;
+  text-align: center;
+}
+
+.mp-input,
+.mp-select {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 11.5px;
+}
+
+.mp-file-cell {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.mp-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--sm-wb-text-regular);
+}
+
+.mp-empty-cell {
+  text-align: center;
+  padding: 16px 10px;
+  color: var(--sm-wb-text-muted);
+  font-size: 12px;
+}
+
+.mp-footer {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.binary-upload-card {
+  border: 1px dashed var(--sm-wb-border-strong);
+  border-radius: var(--sm-wb-radius-md);
+  background: var(--sm-wb-panel-alt);
+  padding: 20px;
+}
+
+.binary-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.binary-icon {
+  color: var(--sm-wb-accent);
+  flex-shrink: 0;
+}
+
+.binary-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--sm-wb-text-secondary);
+}
+
+.binary-selected {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.binary-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.binary-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--sm-wb-text);
+}
+
+.binary-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+}
+
+.binary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 </style>
