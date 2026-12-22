@@ -48,6 +48,7 @@ import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts'
 import { protocolDisplayBadge } from './utils/apiDraft.ts'
+import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
 import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
 
@@ -68,6 +69,7 @@ const reloadingExternal = ref(false)
 
 let unmounted = false
 let offTabsClosed: (() => void) | null = null
+let offContextMenuGuard: (() => void) | null = null
 const unlistenFns: UnlistenFn[] = []
 
 const commandShortcut = computed(() => formatShortcut('K'))
@@ -308,6 +310,7 @@ onMounted(async () => {
     document.documentElement.dataset.platform = detectClientPlatform()
   }
   window.addEventListener('keydown', handleGlobalKeyDown)
+  offContextMenuGuard = installGlobalContextMenuGuard(window)
   offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
     for (const tabId of closedTabIds) {
       debug.disposeTabState(tabId)
@@ -342,6 +345,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('keydown', handleGlobalKeyDown)
+  offContextMenuGuard?.()
+  offContextMenuGuard = null
   offTabsClosed?.()
   offTabsClosed = null
   workbench.onLocaleChange(null)

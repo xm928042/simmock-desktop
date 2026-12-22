@@ -6,11 +6,12 @@
 2. **在「API 调用」进行日常联调**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录与本地历史记录（`集合 | 历史` 切换，持久化至应用私有 SQLite WAL，支持重放与存为集合）、环境变量替换、HTTP 断言、一键 **「填入本地 Mock 地址」**、在途请求 **「取消」** 以及升级版复制 cURL；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
    - **完整请求编辑器**：`Params`（自动识别 URL 路径变量 `:id`/`{id}` + 查询参数批量编辑）、`Headers`（自动生成默认请求头 `SimMock-Request-Id`、`Host`、`User-Agent`、`Connection`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Length`、`Content-Type` 与 Auth 预览，支持显隐切换、单行开关与自定义同名覆盖划线提示）、`Auth`（Bearer / Basic / API Key 与明文密钥风险提示）、`Body`（统一 10 模式下拉切换：`none / json / text / xml / html / javascript / raw / multipart / urlencoded / binary`，含文件选择上传）、`Assertions`、`Extract`（零 JS 沙箱声明式响应提取至本地环境或 OS 钥匙串）以及 `Settings`（超时、重定向、最大响应体积、自动解压、本机自签名 TLS 跳过校验）。
    - **响应检视器**：支持只读 Monaco 代码折叠/行号/`⌘F` 搜索与自动换行切换（大于 2 MiB 自动截断提示并引导下载）、`Preview`（图片 Blob 预览、严格 `sandbox=""` 隔离 HTML 预览与二进制下载卡片）、二进制安全 **「下载保存」**、`Cookies` 解析表以及 `gzip`/`br` 解压与重定向次数徽标。
+   - **WebSocket / SSE 实时流交互调试**：WebSocket 支持顶栏 **「连接 / 断开连接」** 长连接会话管理、支持通过 `Headers` 配置握手请求头与 `Sec-WebSocket-Protocol` 子协议、编辑区直接 **「发送消息」**（`⌘/Ctrl+Enter`）与常用消息复用；SSE 支持持续流式接收与主动 **「断开连接」**；实时流面板新消息默认**置顶首行**显示（保留最新 500 条），WebSocket 同步标注 `↓ 收到` / `↑ 发送` / `● 系统` 方向与毫秒级时间戳。
    - **底部调试控制台（Console）**：与 **Mock 实时流量**共享底部可拖拽抽屉，按双页签实时查看脱敏后的出站请求头、响应头、耗时、重定向/解压状态及错误明细。
 3. **响应一键「转存到 Mock 服务」**：在 `API 调用` 获得任意协议响应后，点击响应区顶部 **「转存到 Mock 服务」**：
    - 可选择 **「原样响应（Raw）」** 或对 JSON 响应执行 **「智能模板化（Templatize）」** 逆向生成动态 Faker/模板；
    - 自动按协议/方法/路径匹配已有 Mock 路由，支持 **「追加为新分身」** 或 **「新建 Mock 路由」**，写入 `apis/` 并热更新运行中的本地 Mock 服务；保存后可点击 **「前往 Mock 服务查看」** 直达对应分身。
-4. **在「Mock 服务」管理路由、分身与反向调试**：左侧切换至独立的 **Mock 服务**工作台，集中控制本地监听启停、端口切换、`127.0.0.1` 基址复制、全局 `upstream_proxy` 透传与录屏配置；使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式编写多 Stub 匹配规则与前后置步骤，并可点击 **「在 API 调用中调试」** 直接生成预填本地 Mock 地址与示例参数的调试 Tab 发起验证。
+4. **在「Mock 服务」管理路由、分身与反向调试**：左侧切换至独立的 **Mock 服务**工作台，集中控制本地监听启停、端口切换、`127.0.0.1` 基址复制、全局 `upstream_proxy` 透传与录屏配置；使用 `$set` / `$if` / `$then` / `$else` / `$switch` / `$raw` / `repeat()` 指令及 `${faker_zh.*}` / `${request.*}` 原生 `minijinja` 沙箱表达式编写多 Stub 匹配规则与前后置步骤（SSE Mock 原生支持 `Last-Event-ID` 请求头自动续推），并可点击 **「在 API 调用中调试」** 直接生成预填本地 Mock 地址与示例参数的调试 Tab 发起验证。
 5. **集合导入导出（目标可选）**：在导入导出弹窗中，支持 SimMock JSON、Postman、OpenAPI、cURL、HAR、`.proto` 与 `websocat`（WebSocket 命令）等格式导入，可按需选择 **「仅导入为 Mock 路由」**、**「同时导入为 Mock 路由与 API 请求集合」** 或 **「仅导入为 API 请求集合」**（请求集合通过 Mock 契约映射生成初始请求，与已有路由互不误伤）。
 6. **三段式场景、独立压测与双向同步**：
    - 在 **场景** 编排 `Setup` -> `Main` -> `Teardown` 三段步骤，并结合 **数据银行**（MySQL / PostgreSQL / SQLite / Redis）提取环境变量；

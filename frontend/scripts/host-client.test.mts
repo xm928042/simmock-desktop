@@ -29,6 +29,7 @@ import {
 import {
   HOST_IPC_COMMANDS,
   HostClient,
+  createBrowserDemoTransport,
   isTauriRuntime,
   type HostChannelHandle,
   type HostTransport,
@@ -116,11 +117,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 63 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 66 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 63)
+  assert.equal(commands.length, 66)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -129,7 +130,7 @@ test('all 63 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 63 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 66 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -214,6 +215,15 @@ test('HostClient maps all 63 IPC commands, camelCase Tauri arguments, Channels, 
   await client.debugExecuteSse({ url: 'http://127.0.0.1:9000/sse' }, (ev) => sseEvents.push(ev))
   const wsFrames: WsFrameMessage[] = []
   await client.debugExecuteWs({ url: 'ws://127.0.0.1:9000/ws' }, (frame) => wsFrames.push(frame))
+  await client.debugWsConnect(
+    { session_id: 'ws-live-1', url: 'ws://127.0.0.1:9000/ws' },
+    () => {},
+  )
+  await client.debugWsSend({
+    session_id: 'ws-live-1',
+    frame: { frame_type: 'text', payload: 'hello' },
+  })
+  await client.debugWsDisconnect('ws-live-1')
   await client.debugExecuteGrpc(
     { endpoint: 'http://127.0.0.1:9000', service: 'demo.Greeter', method_name: 'SayHello' },
     'ws-1',
@@ -266,7 +276,7 @@ test('HostClient maps all 63 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 63)
+  assert.equal(recorded.length, 66)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -619,6 +629,30 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
     )
     assert.equal(wsFrames.length, wsResult.received_frames.length)
 
+    // Interactive WebSocket connect -> send -> disconnect roundtrip in browser demo transport
+    const liveEvents: unknown[] = []
+    const wsConn = await client.debugWsConnect(
+      { session_id: 'demo-ws-1', url: 'ws://127.0.0.1:9000/ws/chat' },
+      (ev) => liveEvents.push(ev),
+    )
+    assert.equal(wsConn.status_code, 101)
+    assert.equal(liveEvents.length, 1)
+    const sent = await client.debugWsSend({
+      session_id: 'demo-ws-1',
+      frame: { frame_type: 'text', payload: 'hello-live' },
+    })
+    assert.equal(sent.payload, 'hello-live')
+    assert.equal(liveEvents.length, 2)
+    assert.equal(await client.debugWsDisconnect('demo-ws-1'), true)
+    assert.equal(liveEvents.length, 3)
+    await assert.rejects(
+      () =>
+        client.debugWsSend({
+          session_id: 'demo-ws-1',
+          frame: { frame_type: 'text', payload: 'after-close' },
+        }),
+    )
+
     const loadEvents: LoadStreamEvent[] = []
     const receipt = await client.loadStart(
       { workspace_id: demoId, plan_id: 'order-baseline' },
@@ -742,4 +776,18 @@ test('dev-desktop.sh and dev-web.sh contain zero legacy Python sidecar paths or 
     assert.ok(!devDesktop.includes(token), `dev-desktop.sh must not reference "${token}"`)
     assert.ok(!devWeb.includes(token), `dev-web.sh must not reference "${token}"`)
   }
+})
+
+test('demo debugWsConnect negotiates subprotocol from Sec-WebSocket-Protocol header', async () => {
+  const client = new HostClient(createBrowserDemoTransport())
+  const res = await client.debugWsConnect(
+    {
+      session_id: 'ws-subproto-header-test',
+      url: 'ws://127.0.0.1:9000/ws/chat',
+      headers: { 'Sec-WebSocket-Protocol': 'graphql-ws, json' },
+    },
+    () => {},
+  )
+  assert.equal(res.negotiated_subprotocol, 'graphql-ws')
+  await client.debugWsDisconnect('ws-subproto-header-test')
 })

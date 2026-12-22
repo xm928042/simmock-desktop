@@ -132,8 +132,11 @@ const hasAnyResponse = computed<boolean>(() =>
       props.state.graphqlResult ||
       props.state.sseResult ||
       props.state.sseEvents.length > 0 ||
+      props.state.sseStreamEntries.length > 0 ||
       props.state.wsResult ||
+      props.state.wsHandshakeInfo ||
       props.state.wsFrames.length > 0 ||
+      props.state.wsStreamEntries.length > 0 ||
       props.state.grpcResult ||
       props.state.graphqlSchema,
   ),
@@ -159,11 +162,19 @@ const statusSummary = computed<{
     const code = props.state.sseResult.status
     return { label: `SSE ${code}`, tone: statusToneForHttp(code) }
   }
-  if (props.state.protocol === 'websocket' && props.state.wsResult) {
-    const code = props.state.wsResult.status_code
-    return {
-      label: `WS ${code}`,
-      tone: code === 101 || (code >= 200 && code < 300) ? 'success' : statusToneForHttp(code),
+  if (props.state.protocol === 'websocket') {
+    if (props.state.wsStatus === 'connected' && props.state.wsHandshakeInfo) {
+      return {
+        label: `WS ${props.state.wsHandshakeInfo.status_code} · ${t('api.wsConnected')}`,
+        tone: 'success',
+      }
+    }
+    if (props.state.wsResult) {
+      const code = props.state.wsResult.status_code
+      return {
+        label: `WS ${code}`,
+        tone: code === 101 || (code >= 200 && code < 300) ? 'success' : statusToneForHttp(code),
+      }
     }
   }
   if (props.state.protocol === 'grpc' && props.state.grpcResult) {
@@ -280,6 +291,9 @@ const responseHeadersEntries = computed<Array<[string, string]>>(() => {
   }
   if (props.state.protocol === 'sse' && props.state.sseResult) {
     return Object.entries(props.state.sseResult.headers)
+  }
+  if (props.state.protocol === 'websocket' && props.state.wsHandshakeInfo) {
+    return Object.entries(props.state.wsHandshakeInfo.response_headers)
   }
   if (props.state.protocol === 'websocket' && props.state.wsResult) {
     return Object.entries(props.state.wsResult.response_headers)
@@ -432,45 +446,113 @@ const passedAssertionsCount = computed<number>(
   () => assertionOutcomes.value.filter((a) => a.passed).length,
 )
 
+function formatStreamTime(ts: number | null): string {
+  if (!ts) return '-'
+  const d = new Date(ts)
+  const p = (n: number, len = 2) => String(n).padStart(len, '0')
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`
+}
+
 const streamItems = computed<
-  Array<{ seq: number; kind: string; meta: string; payload: string }>
+  Array<{
+    seq: number
+    ts: number | null
+    dir: 'in' | 'out' | 'system'
+    kind: string
+    meta: string
+    payload: string
+  }>
 >(() => {
   const q = streamFilter.value.trim().toLowerCase()
   if (props.state.protocol === 'sse') {
-    return props.state.sseEvents
-      .map((ev, i) => ({
-        seq: i + 1,
-        kind: ev.event || 'message',
-        meta: ev.id ? `id=${ev.id}` : '',
-        payload: ev.data,
-      }))
-      .filter(
-        (item) =>
-          !q ||
-          item.kind.toLowerCase().includes(q) ||
-          item.payload.toLowerCase().includes(q),
-      )
-  }
-  return props.state.wsFrames
-    .map((f, i) => ({
-      seq: i + 1,
-      kind: f.frame_type,
-      meta: '',
-      payload: f.payload,
-    }))
-    .filter(
+    const rows =
+      props.state.sseStreamEntries.length > 0
+        ? props.state.sseStreamEntries.map((ev) => ({
+            seq: ev.seq,
+            ts: ev.ts,
+            dir: 'in' as const,
+            kind: ev.event || 'message',
+            meta: ev.id ? `id=${ev.id}` : '',
+            payload: ev.data,
+          }))
+        : props.state.sseEvents
+            .map((ev, i) => ({
+              seq: i + 1,
+              ts: null,
+              dir: 'in' as const,
+              kind: ev.event || 'message',
+              meta: ev.id ? `id=${ev.id}` : '',
+              payload: ev.data,
+            }))
+            .reverse()
+    return rows.filter(
       (item) =>
         !q ||
         item.kind.toLowerCase().includes(q) ||
         item.payload.toLowerCase().includes(q),
     )
+  }
+  const rows =
+    props.state.wsStreamEntries.length > 0
+      ? props.state.wsStreamEntries.map((entry) => {
+          let payload = entry.payload
+          if (entry.dir === 'system') {
+            if (entry.systemKind === 'connected') payload = t('api.wsConnected')
+            else if (entry.systemKind === 'disconnected') payload = t('api.wsDisconnected')
+            else if (entry.systemKind === 'abnormal_close') {
+              payload = t('api.wsAbnormalClose', { code: entry.closeCode ?? '-' })
+            }
+          }
+          return {
+            seq: entry.seq,
+            ts: entry.ts,
+            dir: entry.dir,
+            kind: entry.frame_type,
+            meta: '',
+            payload,
+          }
+        })
+      : props.state.wsFrames
+          .map((f, i) => ({
+            seq: i + 1,
+            ts: null,
+            dir: 'in' as const,
+            kind: f.frame_type,
+            meta: '',
+            payload: f.payload,
+          }))
+          .reverse()
+  return rows.filter(
+    (item) =>
+      !q ||
+      item.kind.toLowerCase().includes(q) ||
+      item.payload.toLowerCase().includes(q),
+  )
 })
 
 const streamTotalCount = computed<number>(() =>
   props.state.protocol === 'sse'
-    ? props.state.sseEvents.length
-    : props.state.wsFrames.length,
+    ? Math.max(props.state.sseStreamEntries.length, props.state.sseEvents.length)
+    : Math.max(props.state.wsStreamEntries.length, props.state.wsFrames.length),
 )
+
+const isStreamTruncated = computed<boolean>(() =>
+  props.state.protocol === 'sse'
+    ? Boolean(props.state.sseStreamTruncated || props.state.sseResult?.truncated_by_max_events)
+    : props.state.wsStreamTruncated,
+)
+
+function streamDirGlyph(dir: 'in' | 'out' | 'system'): string {
+  if (dir === 'out') return '↑'
+  if (dir === 'in') return '↓'
+  return '●'
+}
+
+function streamDirLabel(dir: 'in' | 'out' | 'system'): string {
+  if (dir === 'out') return t('api.wsDirOut')
+  if (dir === 'in') return t('api.wsDirIn')
+  return t('api.wsDirSystem')
+}
 
 const formattedTemplatizePreview = computed<string>(() => {
   if (props.state.templatizeResult === null) return ''
@@ -591,8 +673,14 @@ async function handleCopyResponse(): Promise<void> {
 function handleClearStream(): void {
   if (props.state.protocol === 'sse') {
     props.state.sseEvents = []
+    props.state.sseStreamEntries = []
+    props.state.sseStreamSeq = 0
+    props.state.sseStreamTruncated = false
   } else if (props.state.protocol === 'websocket') {
     props.state.wsFrames = []
+    props.state.wsStreamEntries = []
+    props.state.wsStreamSeq = 0
+    props.state.wsStreamTruncated = false
   }
 }
 
@@ -1253,7 +1341,31 @@ function handleConfirmAppendStub(): void {
             {{ t('api.streamCount', { n: streamTotalCount }) }}
           </span>
           <span
-            v-if="state.sseResult?.truncated_by_max_events"
+            v-if="state.protocol === 'sse' && state.running"
+            class="sm-pill-badge sm-pill-badge--success"
+          >
+            {{ t('api.sseStreaming') }}
+          </span>
+          <span
+            v-else-if="state.protocol === 'sse' && state.sseResult?.cancelled"
+            class="sm-pill-badge sm-pill-badge--neutral"
+          >
+            {{ t('api.sseDisconnected') }}
+          </span>
+          <span
+            v-if="state.protocol === 'websocket' && state.wsStatus === 'connected'"
+            class="sm-pill-badge sm-pill-badge--success"
+          >
+            {{ t('api.wsConnected') }}
+          </span>
+          <span
+            v-else-if="state.protocol === 'websocket' && state.wsStatus === 'closed'"
+            class="sm-pill-badge sm-pill-badge--neutral"
+          >
+            {{ t('api.wsDisconnected') }}
+          </span>
+          <span
+            v-if="isStreamTruncated"
             class="sm-pill-badge sm-pill-badge--warning"
           >
             {{ t('api.streamTruncated') }}
@@ -1283,15 +1395,23 @@ function handleConfirmAppendStub(): void {
           <thead>
             <tr>
               <th class="col-seq">{{ t('api.streamSeq') }}</th>
+              <th v-if="state.protocol === 'websocket'" class="col-dir">{{ t('api.streamDir') }}</th>
+              <th class="col-time">{{ t('api.streamTime') }}</th>
               <th class="col-type">{{ t('api.streamType') }}</th>
               <th>{{ t('api.streamPayload') }}</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in streamItems" :key="item.seq">
+            <tr v-for="item in streamItems" :key="`${item.dir}-${item.seq}`">
               <td class="sm-mono col-seq">{{ item.seq }}</td>
+              <td v-if="state.protocol === 'websocket'" class="col-dir">
+                <span class="stream-dir-badge" :class="`is-${item.dir}`">
+                  {{ streamDirGlyph(item.dir) }} {{ streamDirLabel(item.dir) }}
+                </span>
+              </td>
+              <td class="sm-mono col-time">{{ formatStreamTime(item.ts) }}</td>
               <td class="col-type">
-                <span class="sm-pill-badge sm-pill-badge--accent">{{ item.kind }}</span>
+                <span v-if="item.dir !== 'system'" class="sm-pill-badge sm-pill-badge--accent">{{ item.kind }}</span>
                 <span v-if="item.meta" class="stream-item-meta sm-mono">{{ item.meta }}</span>
               </td>
               <td class="sm-mono stream-payload-cell">{{ item.payload }}</td>
@@ -1837,8 +1957,38 @@ function handleConfirmAppendStub(): void {
   width: 48px;
 }
 
+.col-dir {
+  width: 72px;
+  white-space: nowrap;
+}
+
+.col-time {
+  width: 96px;
+  color: var(--sm-wb-text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.stream-dir-badge {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.stream-dir-badge.is-in {
+  color: var(--sm-wb-success);
+}
+
+.stream-dir-badge.is-out {
+  color: var(--sm-wb-accent);
+}
+
+.stream-dir-badge.is-system {
+  color: var(--sm-wb-text-muted);
+}
+
 .col-type {
-  width: 140px;
+  width: 112px;
 }
 
 .stream-item-meta {

@@ -23,10 +23,11 @@ use tauri_plugin_opener::OpenerExt;
 use crate::error::DesktopHostError;
 use crate::host_runtime::{
     CsvAssetPreview, DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult,
-    DebugSseRequest, DebugWsRequest, DesktopHostRuntime, ExportFormatKind, ExtractedVarApplyItem,
-    ExtractedVarOutcome, MockServerStatus, ProtoMethodSummary, ProtoServiceSummary,
-    ScenarioExecutionBundle, SyncPushOutcome, SyncResolutionRequest, WorkspaceSnapshot,
-    WorkspaceSummary,
+    DebugSseRequest, DebugWsConnectRequest, DebugWsConnectResponse, DebugWsLiveEvent,
+    DebugWsRequest, DebugWsSendRequest, DesktopHostRuntime, ExportFormatKind,
+    ExtractedVarApplyItem, ExtractedVarOutcome, MockServerStatus, ProtoMethodSummary,
+    ProtoServiceSummary, ScenarioExecutionBundle, SyncPushOutcome, SyncResolutionRequest,
+    WorkspaceSnapshot, WorkspaceSummary,
 };
 use crate::keyring::KeyringVault;
 use crate::load_worker::{
@@ -671,6 +672,35 @@ pub async fn debug_execute_ws(
             let _ = on_event.send(frame);
         })
         .await
+}
+
+#[tauri::command]
+pub async fn debug_ws_connect(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugWsConnectRequest,
+    on_event: Channel<DebugWsLiveEvent>,
+) -> Result<DebugWsConnectResponse, DesktopHostError> {
+    runtime
+        .ws_connect(req, move |ev| {
+            let _ = on_event.send(ev);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn debug_ws_send(
+    runtime: State<'_, DesktopHostRuntime>,
+    req: DebugWsSendRequest,
+) -> Result<WsFrameMessage, DesktopHostError> {
+    runtime.ws_send(req).await
+}
+
+#[tauri::command]
+pub async fn debug_ws_disconnect(
+    runtime: State<'_, DesktopHostRuntime>,
+    session_id: String,
+) -> Result<bool, DesktopHostError> {
+    runtime.ws_disconnect(&session_id).await
 }
 
 #[tauri::command]

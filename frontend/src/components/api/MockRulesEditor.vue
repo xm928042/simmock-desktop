@@ -44,8 +44,15 @@ import {
 } from '../../utils/apiDraft.ts'
 import { formatCodeText } from '../../utils/codeFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import {
+  COMMON_CONTENT_TYPES,
+  COMMON_HEADER_NAMES,
+  COMMON_RESPONSE_HEADER_NAMES,
+} from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
+
+const matchHeaderDatalistId = `sm-mock-match-headers-${Math.random().toString(36).slice(2, 8)}`
 
 const props = withDefaults(
   defineProps<{
@@ -1096,6 +1103,8 @@ onBeforeUnmount(() => {
             <div v-if="showResponseHeaders" class="sub-collapsible-body">
               <KvTableEditor
                 :model-value="responseHeaderRows"
+                :key-suggestions="COMMON_RESPONSE_HEADER_NAMES"
+                :value-suggestions="COMMON_CONTENT_TYPES"
                 @update:model-value="handleResponseHeadersUpdate"
               />
             </div>
@@ -1161,6 +1170,7 @@ onBeforeUnmount(() => {
                   type="text"
                   class="sm-input sm-mono compact-input"
                   :value="row.field"
+                  :list="bucket === 'match_headers' ? matchHeaderDatalistId : undefined"
                   :placeholder="
                     bucket === 'match_body'
                       ? t('mock.matchJsonPathPlaceholder')
@@ -1211,6 +1221,9 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+          <datalist :id="matchHeaderDatalistId">
+            <option v-for="item in COMMON_HEADER_NAMES" :key="item" :value="item" />
+          </datalist>
         </section>
 
         <!-- Dynamic Response Template Editor + Real-time Preview -->

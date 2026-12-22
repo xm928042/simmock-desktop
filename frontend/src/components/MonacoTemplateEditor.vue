@@ -187,6 +187,7 @@ onMounted(async () => {
       automaticLayout: true,
       fixedOverflowWidgets: true,
       minimap: { enabled: false },
+      contextmenu: false,
       fontFamily: "JetBrains Mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
       fontSize: 12.5,
       lineHeight: 20,

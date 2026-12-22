@@ -798,7 +798,6 @@ pub fn save_workspace_requests(
             normalized_dirs.push(joined);
         }
     }
-    normalized_dirs.sort();
 
     let mut seen_ids = HashSet::new();
     let mut planned_req_dirs = Vec::with_capacity(requests.len());
@@ -1337,7 +1336,6 @@ fn load_split_requests(
                         valid_dirs.push(joined);
                     }
                 }
-                valid_dirs.sort();
                 Ok(valid_dirs)
             }) {
             Ok(dirs) => request_directories = dirs,
@@ -4134,9 +4132,9 @@ mod tests {
         assert_eq!(
             loaded.request_directories,
             vec![
-                "empty-folder".to_string(),
                 "orders/v1".to_string(),
-                "realtime".to_string()
+                "realtime".to_string(),
+                "empty-folder".to_string()
             ]
         );
         assert_eq!(loaded.requests.len(), 5);
@@ -4149,7 +4147,7 @@ mod tests {
         // Remove `realtime` requests and verify stale files and empty subdirs are cleaned up.
         save_workspace_requests(
             &root,
-            &[http_req, grpc_req],
+            &[http_req.clone(), grpc_req.clone()],
             &["orders/v1".to_string()],
             None,
         )
@@ -4158,6 +4156,23 @@ mod tests {
         let reloaded = load_workspace(&root).expect("reload pruned requests");
         assert_eq!(reloaded.requests.len(), 2);
         assert_eq!(reloaded.request_directories, vec!["orders/v1".to_string()]);
+
+        // Verify custom non-alphabetical nested directory order round-trips faithfully.
+        let custom_order = vec![
+            "zeta".to_string(),
+            "alpha/nested".to_string(),
+            "beta".to_string(),
+            "orders/v1".to_string(),
+        ];
+        save_workspace_requests(
+            &root,
+            &[http_req, grpc_req],
+            &custom_order,
+            None,
+        )
+        .expect("save custom ordered directories");
+        let reordered = load_workspace(&root).expect("reload custom ordered directories");
+        assert_eq!(reordered.request_directories, custom_order);
     }
 
     #[test]

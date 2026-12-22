@@ -591,6 +591,12 @@ test('debug store isolates per-tab state, dispatches all 5 protocols, and bounds
   assert.equal(sseState.sseEvents.length, MAX_STREAM_ITEMS)
   assert.equal(sseState.sseEvents[0].data, 'event-101')
   assert.equal(sseState.sseEvents[MAX_STREAM_ITEMS - 1].data, 'event-600')
+  assert.equal(sseState.sseStreamEntries.length, MAX_STREAM_ITEMS)
+  assert.equal(sseState.sseStreamEntries[0].data, 'event-600')
+  assert.equal(sseState.sseStreamEntries[0].seq, 600)
+  assert.equal(sseState.sseStreamEntries[MAX_STREAM_ITEMS - 1].data, 'event-101')
+  assert.equal(sseState.sseStreamEntries[MAX_STREAM_ITEMS - 1].seq, 101)
+  assert.equal(sseState.sseStreamTruncated, true)
 
   // Hydrate & execute WebSocket tab with 600 streamed frames -> bounded to 500 latest
   const wsApi = createDefaultApiSpec('websocket', 'realtime')
@@ -601,6 +607,12 @@ test('debug store isolates per-tab state, dispatches all 5 protocols, and bounds
   assert.equal(wsState.wsFrames.length, MAX_STREAM_ITEMS)
   assert.equal(wsState.wsFrames[0].payload, 'frame-101')
   assert.equal(wsState.wsFrames[MAX_STREAM_ITEMS - 1].payload, 'frame-600')
+  assert.equal(wsState.wsStreamEntries.length, MAX_STREAM_ITEMS)
+  assert.equal(wsState.wsStreamEntries[0].payload, 'frame-600')
+  assert.equal(wsState.wsStreamEntries[0].seq, 600)
+  assert.equal(wsState.wsStreamEntries[MAX_STREAM_ITEMS - 1].payload, 'frame-101')
+  assert.equal(wsState.wsStreamEntries[MAX_STREAM_ITEMS - 1].seq, 101)
+  assert.equal(wsState.wsStreamTruncated, true)
 
   // Hydrate & execute GraphQL + introspection + invalid JSON variables error
   const gqlApi = createDefaultApiSpec('graphql', 'graphql')
@@ -1588,4 +1600,65 @@ test('regression: workspace store draft mutations trigger downstream Vue compute
   } finally {
     stopApiWatch()
   }
+})
+
+test('interactive WebSocket connect/send/disconnect maintains newest-first timeline and cleans up on tab close', async () => {
+  setActivePinia(createPinia())
+  const disconnectedSessions: string[] = []
+  const cancelledIds: string[] = []
+  const demoTransport = createBrowserDemoTransport()
+  const transport: HostTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+      if (cmd === HOST_IPC_COMMANDS.debugWsDisconnect) {
+        disconnectedSessions.push(String(args?.sessionId ?? ''))
+      }
+      if (cmd === HOST_IPC_COMMANDS.debugCancelRequest) {
+        cancelledIds.push(String(args?.requestId ?? ''))
+        return true as T
+      }
+      return demoTransport.invoke<T>(cmd, args)
+    },
+    createChannel: demoTransport.createChannel,
+    listen: demoTransport.listen,
+  }
+
+  const debug = useDebugStore()
+  debug.setClient(new HostClient(transport))
+  const wsApi = createDefaultApiSpec('websocket', 'realtime')
+  const state = debug.hydrateFromApi('tab-live-ws', wsApi, 'http://127.0.0.1:9000')
+
+  const ok = await debug.connectWebSocket('tab-live-ws', 'demo-workspace', 'local-mock')
+  assert.equal(ok, true)
+  assert.equal(state.wsStatus, 'connected')
+  assert.equal(state.wsHandshakeInfo?.status_code, 101)
+  assert.equal(state.wsStreamEntries[0].dir, 'system')
+  assert.equal(state.wsStreamEntries[0].systemKind, 'connected')
+  assert.equal(state.wsStreamEntries[1].dir, 'in')
+  assert.ok(state.wsStreamEntries[1].payload.includes('connected'))
+
+  state.wsSendText = 'ping-1'
+  const sentOk = await debug.sendWebSocketFrame('tab-live-ws', 'demo-workspace', 'local-mock')
+  assert.equal(sentOk, true)
+  assert.equal(state.wsStreamEntries[0].dir, 'out')
+  assert.equal(state.wsStreamEntries[0].payload, 'ping-1')
+  assert.equal(state.wsStreamEntries[1].dir, 'in')
+  assert.equal(state.wsStreamEntries[1].payload, 'echo:ping-1')
+  // Original chronological wsFrames stays oldest-first for mockBridge compatibility.
+  assert.equal(state.wsFrames[state.wsFrames.length - 1].payload, 'echo:ping-1')
+
+  await debug.disconnectWebSocket('tab-live-ws')
+  assert.equal(state.wsStatus, 'closed')
+  assert.equal(state.wsStreamEntries[0].systemKind, 'disconnected')
+  assert.equal(disconnectedSessions.length, 1)
+
+  // Closing a tab with an active WS session automatically disconnects it.
+  await debug.connectWebSocket('tab-dispose-ws', 'demo-workspace', 'local-mock')
+  debug.disposeTabState('tab-dispose-ws')
+  assert.equal(disconnectedSessions.length, 2)
+
+  // Closing a tab with an active SSE request cancels it.
+  const sseTab = debug.ensureTabState('tab-dispose-sse', { protocol: 'sse' })
+  sseTab.activeRequestId = 'sse-active-1'
+  debug.disposeTabState('tab-dispose-sse')
+  assert.deepEqual(cancelledIds, ['sse-active-1'])
 })

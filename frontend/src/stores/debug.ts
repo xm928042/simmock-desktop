@@ -7,6 +7,7 @@ import type {
   DebugGraphQlResult,
   DebugGrpcResult,
   DebugHttpResult,
+  DebugWsConnectResponse,
   DesktopHostError,
   ExampleStub,
   GrpcCallType,
@@ -23,6 +24,7 @@ import type {
   SseReceivedEvent,
   SseStreamResult,
   TemplatizeResult,
+  WsConnectionStatus,
   WsFrameMessage,
   WsFrameType,
   WsSessionResult,
@@ -80,6 +82,28 @@ export type DebugResponseTab =
   | 'schema_diff'
   | 'schema'
 
+export type WsStreamDirection = 'in' | 'out' | 'system'
+export type WsSystemEventKind = 'connected' | 'disconnected' | 'abnormal_close' | 'error'
+
+export interface WsStreamEntry {
+  seq: number
+  ts: number
+  dir: WsStreamDirection
+  frame_type: string
+  payload: string
+  systemKind?: WsSystemEventKind
+  closeCode?: number | null
+  closeReason?: string | null
+}
+
+export interface SseStreamEntry {
+  seq: number
+  ts: number
+  event: string
+  id: string | null
+  data: string
+}
+
 export interface TabDebugState {
   // Request editing state
   url: string
@@ -115,8 +139,17 @@ export interface TabDebugState {
   graphqlSchema: JsonValue | null
   sseResult: SseStreamResult | null
   sseEvents: SseReceivedEvent[]
+  sseStreamEntries: SseStreamEntry[]
+  sseStreamSeq: number
+  sseStreamTruncated: boolean
+  wsStatus: WsConnectionStatus
+  wsSessionId: string | null
+  wsHandshakeInfo: DebugWsConnectResponse | null
   wsResult: WsSessionResult | null
   wsFrames: WsFrameMessage[]
+  wsStreamEntries: WsStreamEntry[]
+  wsStreamSeq: number
+  wsStreamTruncated: boolean
   grpcResult: DebugGrpcResult | null
   protoInspect: ProtoInspectResult | null
   schemaDiffResult: SchemaDiffResult | null
@@ -177,8 +210,17 @@ function createDefaultTabDebugState(seed?: Partial<TabDebugState>): TabDebugStat
     graphqlSchema: null,
     sseResult: null,
     sseEvents: [],
+    sseStreamEntries: [],
+    sseStreamSeq: 0,
+    sseStreamTruncated: false,
+    wsStatus: 'idle',
+    wsSessionId: null,
+    wsHandshakeInfo: null,
     wsResult: null,
     wsFrames: [],
+    wsStreamEntries: [],
+    wsStreamSeq: 0,
+    wsStreamTruncated: false,
     grpcResult: null,
     protoInspect: null,
     schemaDiffResult: null,
@@ -194,6 +236,15 @@ function appendBounded<T>(list: T[], item: T, maxItems = MAX_STREAM_ITEMS): void
   if (list.length > maxItems) {
     list.splice(0, list.length - maxItems)
   }
+}
+
+function prependBounded<T>(list: T[], item: T, maxItems = MAX_STREAM_ITEMS): boolean {
+  list.unshift(item)
+  if (list.length > maxItems) {
+    list.length = maxItems
+    return true
+  }
+  return false
 }
 
 function rowsToRecord(rows: KvRow[]): Record<string, string> {
@@ -330,7 +381,7 @@ export const useDebugStore = defineStore('debug', () => {
     }
     const created = createDefaultTabDebugState(seed)
     tabStates.value[tabId] = created
-    return created
+    return tabStates.value[tabId]
   }
 
   function getTabState(tabId: string): TabDebugState | null {
@@ -368,7 +419,7 @@ export const useDebugStore = defineStore('debug', () => {
 
     bumpRequestSeq(tabId)
     tabStates.value[tabId] = next
-    return next
+    return tabStates.value[tabId]
   }
 
   function hydrateFromSavedRequest(tabId: string, req: SavedRequestSpec): TabDebugState {
@@ -423,7 +474,7 @@ export const useDebugStore = defineStore('debug', () => {
 
     bumpRequestSeq(tabId)
     tabStates.value[tabId] = next
-    return next
+    return tabStates.value[tabId]
   }
 
   function applyHydratedDebugRequest(tabId: string, hydrated: MockToDebugHydration): TabDebugState {
@@ -451,7 +502,7 @@ export const useDebugStore = defineStore('debug', () => {
 
     bumpRequestSeq(tabId)
     tabStates.value[tabId] = next
-    return next
+    return tabStates.value[tabId]
   }
 
   function hydrateFromMockRoute(
@@ -583,23 +634,46 @@ export const useDebugStore = defineStore('debug', () => {
         }
 
         case 'sse': {
+          const requestId = `sse-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${reqId}`}`
+          state.activeRequestId = requestId
           const effectiveUrl =
             state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
           state.sseEvents = []
+          state.sseStreamEntries = []
+          state.sseStreamSeq = 0
+          state.sseStreamTruncated = false
           state.sseResult = null
           state.activeResponseTab = 'stream'
           const result = await client.debugExecuteSse(
             {
+              request_id: requestId,
               workspace_id: workspaceId,
               env_slug: envSlug,
               url: effectiveUrl,
               method: state.method.toUpperCase() || 'GET',
               headers,
               body: state.bodyMode === 'none' ? null : state.bodyText,
+              timeout_ms: state.settings.timeout_ms,
+              unlimited_stream: true,
             },
             (ev) => {
               if (!isCurrentRequest(tabId, state, reqId)) return
               appendBounded(state.sseEvents, ev, MAX_STREAM_ITEMS)
+              if (
+                prependBounded(
+                  state.sseStreamEntries,
+                  {
+                    seq: ++state.sseStreamSeq,
+                    ts: Date.now(),
+                    event: ev.event || 'message',
+                    id: ev.id,
+                    data: ev.data,
+                  },
+                  MAX_STREAM_ITEMS,
+                )
+              ) {
+                state.sseStreamTruncated = true
+              }
             },
           )
           if (!isCurrentRequest(tabId, state, reqId)) return
@@ -607,6 +681,21 @@ export const useDebugStore = defineStore('debug', () => {
           if (state.sseEvents.length === 0 && result.events.length > 0) {
             for (const ev of result.events) {
               appendBounded(state.sseEvents, ev, MAX_STREAM_ITEMS)
+              if (
+                prependBounded(
+                  state.sseStreamEntries,
+                  {
+                    seq: ++state.sseStreamSeq,
+                    ts: Date.now(),
+                    event: ev.event || 'message',
+                    id: ev.id,
+                    data: ev.data,
+                  },
+                  MAX_STREAM_ITEMS,
+                )
+              ) {
+                state.sseStreamTruncated = true
+              }
             }
           }
           break
@@ -616,6 +705,9 @@ export const useDebugStore = defineStore('debug', () => {
           const effectiveUrl =
             state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
           state.wsFrames = []
+          state.wsStreamEntries = []
+          state.wsStreamSeq = 0
+          state.wsStreamTruncated = false
           state.wsResult = null
           state.activeResponseTab = 'stream'
           const outboundFrames: WsFrameMessage[] =
@@ -633,6 +725,21 @@ export const useDebugStore = defineStore('debug', () => {
             (frame) => {
               if (!isCurrentRequest(tabId, state, reqId)) return
               appendBounded(state.wsFrames, frame, MAX_STREAM_ITEMS)
+              if (
+                prependBounded(
+                  state.wsStreamEntries,
+                  {
+                    seq: ++state.wsStreamSeq,
+                    ts: Date.now(),
+                    dir: 'in',
+                    frame_type: frame.frame_type,
+                    payload: frame.payload,
+                  },
+                  MAX_STREAM_ITEMS,
+                )
+              ) {
+                state.wsStreamTruncated = true
+              }
             },
           )
           if (!isCurrentRequest(tabId, state, reqId)) return
@@ -640,6 +747,21 @@ export const useDebugStore = defineStore('debug', () => {
           if (state.wsFrames.length === 0 && result.received_frames.length > 0) {
             for (const frame of result.received_frames) {
               appendBounded(state.wsFrames, frame, MAX_STREAM_ITEMS)
+              if (
+                prependBounded(
+                  state.wsStreamEntries,
+                  {
+                    seq: ++state.wsStreamSeq,
+                    ts: Date.now(),
+                    dir: 'in',
+                    frame_type: frame.frame_type,
+                    payload: frame.payload,
+                  },
+                  MAX_STREAM_ITEMS,
+                )
+              ) {
+                state.wsStreamTruncated = true
+              }
             }
           }
           break
@@ -674,7 +796,9 @@ export const useDebugStore = defineStore('debug', () => {
     } catch (err: unknown) {
       if (isCurrentRequest(tabId, state, reqId)) {
         const parsed = parseHostError(err)
-        state.lastError = parsed
+        if (parsed.code !== 'debug.cancelled' || state.protocol !== 'sse') {
+          state.lastError = parsed
+        }
         if (parsed.code !== 'debug.cancelled' && state.protocol === 'http') {
           pushConsoleEntry({
             id: state.activeRequestId ?? `err-${Date.now()}`,
@@ -832,6 +956,249 @@ export const useDebugStore = defineStore('debug', () => {
     }
   }
 
+  function pushWsStreamEntry(
+    state: TabDebugState,
+    entry: Omit<WsStreamEntry, 'seq' | 'ts'>,
+  ): void {
+    if (
+      prependBounded(
+        state.wsStreamEntries,
+        {
+          seq: ++state.wsStreamSeq,
+          ts: Date.now(),
+          ...entry,
+        },
+        MAX_STREAM_ITEMS,
+      )
+    ) {
+      state.wsStreamTruncated = true
+    }
+  }
+
+  async function connectWebSocket(
+    tabId: string,
+    workspaceId: string | null,
+    envSlug: string | null,
+  ): Promise<boolean> {
+    const state = ensureTabState(tabId)
+    if (state.wsSessionId) {
+      await disconnectWebSocket(tabId)
+    }
+    const reqId = bumpRequestSeq(tabId)
+    const sessionId = `ws-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${reqId}`}`
+    const effectiveUrl =
+      state.params.length > 0 ? applyQueryParamsToUrl(state.url, state.params) : state.url
+    const headers = rowsToRecord(state.headers)
+
+    state.wsSessionId = sessionId
+    state.wsStatus = 'connecting'
+    state.wsHandshakeInfo = null
+    state.wsResult = null
+    state.wsFrames = []
+    state.wsStreamEntries = []
+    state.wsStreamSeq = 0
+    state.wsStreamTruncated = false
+    state.running = true
+    state.activeRequestId = sessionId
+    state.responseExpanded = true
+    state.activeResponseTab = 'stream'
+    state.lastError = null
+    let earlyClosedCleanly = false
+
+    try {
+      const res = await client.debugWsConnect(
+        {
+          session_id: sessionId,
+          workspace_id: workspaceId,
+          env_slug: envSlug,
+          url: effectiveUrl,
+          headers,
+          timeout_ms: state.settings.timeout_ms,
+        },
+        (ev) => {
+          if (tabStates.value[tabId] !== state || state.wsSessionId !== sessionId) return
+          if (ev.kind === 'frame') {
+            appendBounded(state.wsFrames, ev.frame, MAX_STREAM_ITEMS)
+            pushWsStreamEntry(state, {
+              dir: 'in',
+              frame_type: ev.frame.frame_type,
+              payload: ev.frame.payload,
+            })
+            return
+          }
+          if (ev.kind === 'error') {
+            state.lastError = ev.error
+            pushWsStreamEntry(state, {
+              dir: 'system',
+              frame_type: 'system',
+              payload: ev.error.message_zh || ev.error.message_en,
+              systemKind: 'error',
+            })
+            return
+          }
+          if (ev.kind === 'closed') {
+            earlyClosedCleanly = ev.closed_cleanly
+            state.wsStatus = 'closed'
+            state.wsSessionId = null
+            state.activeRequestId = null
+            state.running = false
+            const abnormal = !ev.closed_cleanly || (ev.code !== null && ev.code !== 1000 && ev.code !== 1001)
+            pushWsStreamEntry(state, {
+              dir: 'system',
+              frame_type: 'system',
+              payload: abnormal
+                ? `closed:${ev.code ?? 'abnormal'}`
+                : 'disconnected',
+              systemKind: abnormal ? 'abnormal_close' : 'disconnected',
+              closeCode: ev.code,
+              closeReason: ev.reason,
+            })
+            if (state.wsHandshakeInfo) {
+              state.wsResult = {
+                status_code: state.wsHandshakeInfo.status_code,
+                negotiated_subprotocol: state.wsHandshakeInfo.negotiated_subprotocol,
+                response_headers: state.wsHandshakeInfo.response_headers,
+                received_frames: [...state.wsFrames],
+                closed_cleanly: ev.closed_cleanly,
+                timed_out: false,
+                total_ms: state.wsHandshakeInfo.handshake_ms,
+              }
+            }
+          }
+        },
+      )
+
+      if (!isCurrentRequest(tabId, state, reqId)) {
+        // Close any late-completed handshake session so no orphan socket leaks.
+        void client.debugWsDisconnect(res.session_id).catch(() => {})
+        return false
+      }
+
+      state.wsHandshakeInfo = res
+      state.wsResult = {
+        status_code: res.status_code,
+        negotiated_subprotocol: res.negotiated_subprotocol,
+        response_headers: res.response_headers,
+        received_frames: [...state.wsFrames],
+        closed_cleanly: earlyClosedCleanly,
+        timed_out: false,
+        total_ms: res.handshake_ms,
+      }
+      if (state.wsSessionId === sessionId) {
+        state.wsStatus = 'connected'
+        state.running = false
+        pushWsStreamEntry(state, {
+          dir: 'system',
+          frame_type: 'system',
+          payload: 'connected',
+          systemKind: 'connected',
+        })
+      }
+      return true
+    } catch (err: unknown) {
+      if (isCurrentRequest(tabId, state, reqId)) {
+        const parsed = parseHostError(err)
+        state.wsStatus = 'closed'
+        state.wsSessionId = null
+        state.activeRequestId = null
+        state.running = false
+        if (parsed.code !== 'debug.cancelled') {
+          state.lastError = parsed
+          pushWsStreamEntry(state, {
+            dir: 'system',
+            frame_type: 'system',
+            payload: parsed.message_zh || parsed.message_en,
+            systemKind: 'error',
+          })
+        } else {
+          pushWsStreamEntry(state, {
+            dir: 'system',
+            frame_type: 'system',
+            payload: 'disconnected',
+            systemKind: 'disconnected',
+          })
+        }
+      }
+      return false
+    }
+  }
+
+  async function sendWebSocketFrame(
+    tabId: string,
+    workspaceId: string | null,
+    envSlug: string | null,
+    overrideFrame?: WsFrameMessage,
+  ): Promise<boolean> {
+    const state = tabStates.value[tabId]
+    if (!state || state.wsStatus !== 'connected' || !state.wsSessionId) {
+      return false
+    }
+    const sessionId = state.wsSessionId
+    const frame: WsFrameMessage = overrideFrame ?? {
+      frame_type: state.wsFrameType,
+      payload: state.wsSendText,
+    }
+    state.lastError = null
+    try {
+      const sent = await client.debugWsSend({
+        session_id: sessionId,
+        workspace_id: workspaceId,
+        env_slug: envSlug,
+        frame,
+      })
+      if (tabStates.value[tabId] === state) {
+        pushWsStreamEntry(state, {
+          dir: 'out',
+          frame_type: sent.frame_type,
+          payload: sent.payload,
+        })
+      }
+      return true
+    } catch (err: unknown) {
+      if (tabStates.value[tabId] === state) {
+        const parsed = parseHostError(err)
+        state.lastError = parsed
+        if (parsed.code === 'ws.not_connected') {
+          state.wsStatus = 'closed'
+          state.wsSessionId = null
+          state.activeRequestId = null
+          state.running = false
+        }
+      }
+      return false
+    }
+  }
+
+  async function disconnectWebSocket(tabId: string): Promise<boolean> {
+    const state = tabStates.value[tabId]
+    if (!state) return false
+    const sessionId = state.wsSessionId
+    if (!sessionId) {
+      if (state.wsStatus === 'connecting' || state.wsStatus === 'connected') {
+        state.wsStatus = 'closed'
+      }
+      state.running = false
+      state.activeRequestId = null
+      return false
+    }
+    bumpRequestSeq(tabId)
+    state.wsSessionId = null
+    state.wsStatus = 'closed'
+    state.running = false
+    state.activeRequestId = null
+    pushWsStreamEntry(state, {
+      dir: 'system',
+      frame_type: 'system',
+      payload: 'disconnected',
+      systemKind: 'disconnected',
+    })
+    try {
+      return await client.debugWsDisconnect(sessionId)
+    } catch {
+      return false
+    }
+  }
+
   async function cancelActiveRequest(tabId: string): Promise<boolean> {
     const state = tabStates.value[tabId]
     if (!state?.activeRequestId) return false
@@ -848,9 +1215,12 @@ export const useDebugStore = defineStore('debug', () => {
     const cloned = cloneValue(source)
     cloned.running = false
     cloned.activeRequestId = null
+    cloned.wsStatus = 'idle'
+    cloned.wsSessionId = null
+    cloned.wsHandshakeInfo = null
     bumpRequestSeq(toTabId)
     tabStates.value[toTabId] = cloned
-    return cloned
+    return tabStates.value[toTabId]
   }
 
   function setResponseExpanded(tabId: string, expanded: boolean): void {
@@ -864,6 +1234,16 @@ export const useDebugStore = defineStore('debug', () => {
   }
 
   function disposeTabState(tabId: string): void {
+    const existing = tabStates.value[tabId]
+    if (existing?.wsSessionId) {
+      const sid = existing.wsSessionId
+      existing.wsSessionId = null
+      void client.debugWsDisconnect(sid).catch(() => {})
+    } else if (existing?.activeRequestId) {
+      const rid = existing.activeRequestId
+      existing.activeRequestId = null
+      void client.debugCancelRequest(rid).catch(() => {})
+    }
     requestSeqMap.delete(tabId)
     delete tabStates.value[tabId]
   }
@@ -883,6 +1263,9 @@ export const useDebugStore = defineStore('debug', () => {
     syncUrlFromParams,
     syncParamsFromUrl,
     executeActiveProtocol,
+    connectWebSocket,
+    sendWebSocketFrame,
+    disconnectWebSocket,
     cancelActiveRequest,
     introspectGraphQl,
     runSchemaDiff,

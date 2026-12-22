@@ -633,10 +633,21 @@ async fn e2e_single_port_five_protocols_and_self_loop_guard() {
         .await
         .expect("passthrough self-loop returns structured 502 response");
     assert_eq!(self_loop.status, 502);
-    assert!(
-        self_loop.body_text.contains("outbound.self_loop"),
-        "expected outbound.self_loop error, got: {}",
-        self_loop.body_text
+    let self_loop_json = self_loop.body_json.as_ref().expect("502 error JSON");
+    let self_loop_err = self_loop_json["error"].as_object().expect("error object");
+    assert_eq!(self_loop_err.len(), 2, "unexpected keys in {self_loop_json}");
+    assert_eq!(self_loop_err["code"], json!(502));
+    assert!(self_loop_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+    let self_loop_hdr = self_loop
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+        .map(|(_, v)| v.as_str());
+    assert_eq!(
+        self_loop_hdr,
+        Some("outbound.self_loop"),
+        "expected outbound.self_loop header, got: {:?}",
+        self_loop.headers
     );
 
     // Verify TrayState syncs cleanly from live MockServerStatus entries.

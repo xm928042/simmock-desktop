@@ -29,7 +29,11 @@ import {
   type DebugHttpRequest,
   type DebugHttpResult,
   type DebugSseRequest,
+  type DebugWsConnectRequest,
+  type DebugWsConnectResponse,
+  type DebugWsLiveEvent,
   type DebugWsRequest,
+  type DebugWsSendRequest,
   type DesktopHostError,
   type ExampleVersionRecord,
   type ExampleVersionSummary,
@@ -116,6 +120,9 @@ export const HOST_IPC_COMMANDS = {
   debugExecuteGraphQl: 'debug_execute_graphql',
   debugExecuteSse: 'debug_execute_sse',
   debugExecuteWs: 'debug_execute_ws',
+  debugWsConnect: 'debug_ws_connect',
+  debugWsSend: 'debug_ws_send',
+  debugWsDisconnect: 'debug_ws_disconnect',
   debugExecuteGrpc: 'debug_execute_grpc',
   protoInspect: 'proto_inspect',
   templatePreview: 'template_preview',
@@ -1150,12 +1157,33 @@ function parseDemoCsvPreview(
   }
 }
 
+function pickDemoNegotiatedSubprotocol(
+  subprotocols?: string[],
+  headers?: Record<string, string>,
+): string | null {
+  const firstExplicit = subprotocols?.map((s) => s.trim()).find(Boolean)
+  if (firstExplicit) return firstExplicit
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.trim().toLowerCase() === 'sec-websocket-protocol') {
+        const firstToken = value
+          .split(',')
+          .map((s) => s.trim())
+          .find(Boolean)
+        return firstToken ?? null
+      }
+    }
+  }
+  return null
+}
+
 export function createBrowserDemoTransport(): HostTransport {
   const workspaces = new Map<string, DemoWorkspaceEntry>()
   const activeMocks = new Map<string, MockServerStatus>()
   const activeRuns = new Map<string, ActiveLoadRunSummary>()
   const secretsVault = new Map<string, Map<string, string>>()
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  const demoWsSessions = new Map<string, { onEvent: unknown }>()
   let versionSeq = 1
   let wsSeq = 1
   let runSeq = 1
@@ -1468,7 +1496,7 @@ export function createBrowserDemoTransport(): HostTransport {
         const requests = cloneDeep((args.requests as SavedRequestSpec[]) ?? [])
         const requestDirectories = Array.from(
           new Set(((args.requestDirectories as string[]) ?? []).map((d) => d.trim()).filter(Boolean)),
-        ).sort()
+        )
         const entry = requireWorkspace(workspaceId)
         validateSavedRequestsInMemory(requests, requestDirectories)
         entry.snapshot.requests = requests
@@ -1971,7 +1999,7 @@ export function createBrowserDemoTransport(): HostTransport {
         }
         const result: WsSessionResult = {
           status_code: 101,
-          negotiated_subprotocol: req.subprotocols?.[0] ?? null,
+          negotiated_subprotocol: pickDemoNegotiatedSubprotocol(req.subprotocols, req.headers),
           response_headers: { upgrade: 'websocket' },
           received_frames: received,
           closed_cleanly: true,
@@ -1979,6 +2007,67 @@ export function createBrowserDemoTransport(): HostTransport {
           total_ms: 12.6,
         }
         return result
+      }
+
+      case HOST_IPC_COMMANDS.debugWsConnect: {
+        const req = args.req as DebugWsConnectRequest
+        const sessionId = req.session_id?.trim() || `ws-demo-${Date.now()}`
+        demoWsSessions.set(sessionId, { onEvent: args.onEvent })
+        notifyChannel(args.onEvent, {
+          kind: 'frame',
+          session_id: sessionId,
+          frame: { frame_type: 'text', payload: '{"event":"connected","preview":true}' },
+        } satisfies DebugWsLiveEvent)
+        const response: DebugWsConnectResponse = {
+          session_id: sessionId,
+          status_code: 101,
+          negotiated_subprotocol: pickDemoNegotiatedSubprotocol(req.subprotocols, req.headers),
+          response_headers: { upgrade: 'websocket', connection: 'Upgrade' },
+          handshake_ms: 8.4,
+        }
+        return response
+      }
+
+      case HOST_IPC_COMMANDS.debugWsSend: {
+        const req = args.req as DebugWsSendRequest
+        const session = demoWsSessions.get(req.session_id)
+        if (!session) {
+          throw hostError(
+            'ws.not_connected',
+            'WebSocket 尚未连接或已断开',
+            'WebSocket is not connected',
+          )
+        }
+        const sent: WsFrameMessage = {
+          frame_type: req.frame.frame_type || 'text',
+          payload: req.frame.payload,
+        }
+        notifyChannel(session.onEvent, {
+          kind: 'frame',
+          session_id: req.session_id,
+          frame: {
+            frame_type: sent.frame_type,
+            payload: `echo:${sent.payload}`,
+          },
+        } satisfies DebugWsLiveEvent)
+        return sent
+      }
+
+      case HOST_IPC_COMMANDS.debugWsDisconnect: {
+        const sessionId = String(args.sessionId ?? '').trim()
+        const session = demoWsSessions.get(sessionId)
+        if (!session) {
+          return false
+        }
+        demoWsSessions.delete(sessionId)
+        notifyChannel(session.onEvent, {
+          kind: 'closed',
+          session_id: sessionId,
+          closed_cleanly: true,
+          code: 1000,
+          reason: null,
+        } satisfies DebugWsLiveEvent)
+        return true
       }
 
       case HOST_IPC_COMMANDS.debugExecuteGrpc: {
@@ -2859,6 +2948,25 @@ export class HostClient {
       req,
       onEvent: channel,
     })
+  }
+
+  async debugWsConnect(
+    req: DebugWsConnectRequest,
+    onEvent?: (event: DebugWsLiveEvent) => void,
+  ): Promise<DebugWsConnectResponse> {
+    const channel = await this.createChannel<DebugWsLiveEvent>(onEvent)
+    return this.invoke<DebugWsConnectResponse>(HOST_IPC_COMMANDS.debugWsConnect, {
+      req,
+      onEvent: channel,
+    })
+  }
+
+  debugWsSend(req: DebugWsSendRequest): Promise<WsFrameMessage> {
+    return this.invoke<WsFrameMessage>(HOST_IPC_COMMANDS.debugWsSend, { req })
+  }
+
+  debugWsDisconnect(sessionId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.debugWsDisconnect, { sessionId })
   }
 
   debugExecuteGrpc(

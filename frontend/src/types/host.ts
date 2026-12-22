@@ -574,6 +574,7 @@ export interface GraphQlClientResponse {
 export type DebugGraphQlResult = GraphQlClientResponse
 
 export interface DebugSseRequest {
+  request_id?: string | null
   workspace_id?: string | null
   env_slug?: string | null
   url: string
@@ -583,6 +584,7 @@ export interface DebugSseRequest {
   timeout_ms?: number | null
   max_events?: number | null
   max_response_bytes?: number | null
+  unlimited_stream?: boolean
   extra_vars?: Record<string, JsonValue>
 }
 
@@ -598,6 +600,7 @@ export interface SseStreamResult {
   headers: Record<string, string>
   events: SseReceivedEvent[]
   timed_out: boolean
+  cancelled?: boolean
   truncated_by_max_events: boolean
   total_ms: number
 }
@@ -606,6 +609,46 @@ export interface WsFrameMessage {
   frame_type: string
   payload: string
 }
+
+export type WsConnectionStatus = 'idle' | 'connecting' | 'connected' | 'closed'
+
+export interface DebugWsConnectRequest {
+  session_id: string
+  workspace_id?: string | null
+  env_slug?: string | null
+  url: string
+  headers?: Record<string, string>
+  subprotocols?: string[]
+  timeout_ms?: number | null
+  extra_vars?: Record<string, JsonValue>
+}
+
+export interface DebugWsConnectResponse {
+  session_id: string
+  status_code: number
+  negotiated_subprotocol: string | null
+  response_headers: Record<string, string>
+  handshake_ms: number
+}
+
+export interface DebugWsSendRequest {
+  session_id: string
+  workspace_id?: string | null
+  env_slug?: string | null
+  frame: WsFrameMessage
+  extra_vars?: Record<string, JsonValue>
+}
+
+export type DebugWsLiveEvent =
+  | { kind: 'frame'; session_id: string; frame: WsFrameMessage }
+  | {
+      kind: 'closed'
+      session_id: string
+      closed_cleanly: boolean
+      code: number | null
+      reason: string | null
+    }
+  | { kind: 'error'; session_id: string; error: DesktopHostError }
 
 export interface DebugWsRequest {
   workspace_id?: string | null

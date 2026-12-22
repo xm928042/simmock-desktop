@@ -395,9 +395,23 @@ function handleGrpcCallTypeChange(callType: GrpcCallType): void {
 }
 
 // WebSocket Frame Helpers
+const isWsConnected = computed<boolean>(
+  () => props.state.protocol === 'websocket' && props.state.wsStatus === 'connected',
+)
+
 function handleWsFrameTypeChange(frameType: WsFrameType): void {
   props.state.wsFrameType = frameType
   emit('dirty')
+}
+
+async function handleSendWsFrame(override?: WsFrameSpec): Promise<void> {
+  if (!isWsConnected.value) return
+  const payload = override ? override.payload : props.state.wsSendText
+  const frameType = override ? override.frame_type : props.state.wsFrameType
+  await debug.sendWebSocketFrame(props.tabId, props.workspaceId, props.envSlug, {
+    frame_type: frameType,
+    payload,
+  })
 }
 
 function handleSaveWsFrame(): void {
@@ -416,6 +430,11 @@ function handleUseWsFrame(frame: WsFrameSpec): void {
 
 function handleRemoveWsFrame(index: number): void {
   wsSavedFrames.value.splice(index, 1)
+}
+
+function handleClearWsComposer(): void {
+  props.state.wsSendText = ''
+  emit('dirty')
 }
 
 onBeforeUnmount(() => {
@@ -922,38 +941,65 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="body-toolbar">
-        <div class="mode-pills">
-          <button
-            type="button"
-            class="mode-pill"
-            :class="{ 'is-active': state.wsFrameType === 'text' }"
-            @click="handleWsFrameTypeChange('text')"
-          >
-            {{ t('api.wsFrameText') }}
-          </button>
-          <button
-            type="button"
-            class="mode-pill"
-            :class="{ 'is-active': state.wsFrameType === 'binary' }"
-            @click="handleWsFrameTypeChange('binary')"
-          >
-            {{ t('api.wsFrameBinary') }}
-          </button>
+        <div class="ws-toolbar-left">
+          <div class="mode-pills">
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ 'is-active': state.wsFrameType === 'text' }"
+              @click="handleWsFrameTypeChange('text')"
+            >
+              {{ t('api.wsFrameText') }}
+            </button>
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ 'is-active': state.wsFrameType === 'binary' }"
+              @click="handleWsFrameTypeChange('binary')"
+            >
+              {{ t('api.wsFrameBinary') }}
+            </button>
+          </div>
+          <span v-if="!isWsConnected" class="ws-connect-hint">
+            {{ t('api.wsConnectFirstHint') }}
+          </span>
         </div>
 
-        <button
-          type="button"
-          class="sm-btn sm-btn--sm"
-          :disabled="!state.wsSendText.trim()"
-          @click="handleSaveWsFrame"
-        >
-          <Plus :size="12" />
-          <span>{{ t('api.wsAddFrame') }}</span>
-        </button>
+        <div class="toolbar-right">
+          <button
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            :disabled="!state.wsSendText"
+            @click="handleClearWsComposer"
+          >
+            <Trash2 :size="12" />
+            <span>{{ t('api.clearRows') }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-btn sm-btn--sm"
+            :disabled="!state.wsSendText.trim()"
+            @click="handleSaveWsFrame"
+          >
+            <Plus :size="12" />
+            <span>{{ t('api.wsSaveSnippet') }}</span>
+          </button>
+          <button
+            type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            data-testid="ws-send-btn"
+            :disabled="!isWsConnected"
+            :title="isWsConnected ? t('api.wsSendMessage') : t('api.wsConnectFirstHint')"
+            @click="handleSendWsFrame()"
+          >
+            <Send :size="12" />
+            <span>{{ t('api.wsSendMessage') }}</span>
+          </button>
+        </div>
       </div>
 
       <div class="gql-pane">
-        <div class="pane-label">{{ t('api.wsInitialFrameLabel') }}</div>
+        <div class="pane-label">{{ t('api.wsMessagePayloadLabel') }}</div>
         <textarea
           rows="5"
           class="sm-textarea sm-mono"
@@ -965,20 +1011,31 @@ onBeforeUnmount(() => {
               emit('dirty')
             }
           "
+          @keydown.meta.enter.prevent="handleSendWsFrame()"
+          @keydown.ctrl.enter.prevent="handleSendWsFrame()"
         />
       </div>
 
       <div v-if="wsSavedFrames.length > 0" class="ws-frame-list">
-        <div class="pane-label">{{ t('api.wsFrameListTitle') }} ({{ wsSavedFrames.length }})</div>
+        <div class="pane-label">{{ t('api.wsSnippetListTitle') }} ({{ wsSavedFrames.length }})</div>
         <div v-for="(frame, idx) in wsSavedFrames" :key="idx" class="ws-frame-item">
           <span class="sm-pill-badge sm-pill-badge--accent">{{ frame.frame_type }}</span>
           <span class="ws-frame-payload sm-mono truncate">{{ frame.payload }}</span>
           <button
             type="button"
+            class="sm-btn sm-btn--primary sm-btn--sm"
+            :disabled="!isWsConnected"
+            :title="isWsConnected ? t('api.wsSendMessage') : t('api.wsConnectFirstHint')"
+            @click="handleSendWsFrame(frame)"
+          >
+            <Send :size="11" />
+            <span>{{ t('api.send') }}</span>
+          </button>
+          <button
+            type="button"
             class="sm-btn sm-btn--ghost sm-btn--sm"
             @click="handleUseWsFrame(frame)"
           >
-            <Send :size="11" />
             <span>{{ t('api.wsUseFrame') }}</span>
           </button>
           <button
@@ -1199,6 +1256,18 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.ws-toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ws-connect-hint {
+  font-size: 11.5px;
+  color: var(--sm-wb-text-muted);
 }
 
 .ws-frame-item {

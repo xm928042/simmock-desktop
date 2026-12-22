@@ -8,11 +8,13 @@ import {
   Layers,
   Loader2,
   Play,
+  Plug,
   Rows2,
   Save,
   Server,
   Square,
   Terminal,
+  Unplug,
   Zap,
 } from 'lucide-vue-next'
 import AssertionsEditor from './AssertionsEditor.vue'
@@ -226,14 +228,6 @@ const assertionsCount = computed<number>(() => activeAssertions.value.length)
 const sendShortcut = computed(() => formatShortcut('Enter'))
 const saveShortcut = computed(() => formatShortcut('S'))
 
-const directoryOptions = computed<string[]>(() => {
-  const dirs = new Set(requests.activeDirectories)
-  if (boundRequest.value?.directory_path) {
-    dirs.add(boundRequest.value.directory_path)
-  }
-  return Array.from(dirs).sort((a, b) => a.localeCompare(b))
-})
-
 function syncDebugToBoundRequest(overrideAssertions?: AssertionSpec[]): void {
   const tab = activeTab.value
   const state = debugState.value
@@ -268,10 +262,25 @@ function updateBoundRequestMeta(mutator: (draft: SavedRequestSpec) => void): voi
   }
 }
 
+const isWsActive = computed<boolean>(
+  () =>
+    debugState.value?.protocol === 'websocket' &&
+    (debugState.value.wsStatus === 'connecting' || debugState.value.wsStatus === 'connected'),
+)
+const isWsConnected = computed<boolean>(
+  () => debugState.value?.protocol === 'websocket' && debugState.value.wsStatus === 'connected',
+)
+
 function handleProtocolChange(nextProto: ProtocolKind): void {
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state) return
+
+  if (state.wsSessionId) {
+    void debug.disconnectWebSocket(tab.id)
+  } else if (state.running && state.activeRequestId) {
+    void debug.cancelActiveRequest(tab.id)
+  }
 
   const nextMethod = defaultMethodForProtocol(nextProto)
   state.protocol = nextProto
@@ -280,6 +289,9 @@ function handleProtocolChange(nextProto: ProtocolKind): void {
     state.activeResponseTab = 'stream'
   } else {
     state.activeResponseTab = 'body'
+  }
+  if (nextProto === 'websocket') {
+    activeSubTab.value = 'body'
   }
 
   if (nextProto === 'grpc') {
@@ -426,11 +438,33 @@ function handleSettingsUpdate(nextSettings: RequestSettingsSpec): void {
 
 async function handleCancelRequest(): Promise<void> {
   const tab = activeTab.value
-  if (!tab) return
+  const state = debugState.value
+  if (!tab || !state) return
+  if (state.protocol === 'websocket') {
+    await handleDisconnectWs()
+    return
+  }
   const cancelled = await debug.cancelActiveRequest(tab.id)
   if (cancelled) {
-    showToast('success', t('api.requestCancelled'))
+    showToast(
+      'success',
+      state.protocol === 'sse' ? t('api.sseDisconnected') : t('api.requestCancelled'),
+    )
   }
+}
+
+async function handleConnectWs(): Promise<void> {
+  const tab = activeTab.value
+  const state = debugState.value
+  if (!tab || !state || state.wsStatus === 'connecting' || state.wsStatus === 'connected') return
+  await debug.connectWebSocket(tab.id, workspace.activeWorkspaceId, workspace.activeEnvSlug)
+}
+
+async function handleDisconnectWs(): Promise<void> {
+  const tab = activeTab.value
+  if (!tab) return
+  await debug.disconnectWebSocket(tab.id)
+  showToast('success', t('api.wsDisconnected'))
 }
 
 function handleBodyDirty(): void {
@@ -465,7 +499,16 @@ function handleUpdateAssertions(next: AssertionSpec[]): void {
 async function handleSend(): Promise<void> {
   const tab = activeTab.value
   const state = debugState.value
-  if (!tab || !state || state.running) return
+  if (!tab || !state) return
+  if (state.protocol === 'websocket') {
+    if (state.wsStatus === 'connected') {
+      await debug.sendWebSocketFrame(tab.id, workspace.activeWorkspaceId, workspace.activeEnvSlug)
+    } else if (state.wsStatus !== 'connecting') {
+      await handleConnectWs()
+    }
+    return
+  }
+  if (state.running) return
   await debug.executeActiveProtocol(
     tab.id,
     workspace.activeWorkspaceId,
@@ -709,6 +752,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
         <select
           class="sm-select proto-select sm-mono"
           :value="debugState.protocol"
+          :disabled="isWsActive"
           @change="handleProtocolChange(($event.target as HTMLSelectElement).value as ProtocolKind)"
         >
           <option v-for="p in PROTOCOLS" :key="p.value" :value="p.value">
@@ -720,6 +764,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           v-if="debugState.protocol === 'http' || debugState.protocol === 'sse'"
           class="sm-select method-select sm-mono"
           :value="debugState.method"
+          :disabled="debugState.protocol === 'sse' && debugState.running"
           @change="handleMethodChange(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="m in HTTP_METHODS" :key="m" :value="m">{{ m }}</option>
@@ -729,19 +774,21 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           type="text"
           class="sm-input sm-mono url-input"
           :value="debugState.url"
+          :disabled="isWsActive || (debugState.protocol === 'sse' && debugState.running)"
           :placeholder="
             debugState.protocol === 'grpc'
               ? t('api.grpcEndpointPlaceholder')
               : t('api.urlPlaceholder')
           "
           @input="handleUrlInput(($event.target as HTMLInputElement).value)"
-          @keydown.enter.prevent="handleSend"
+          @keydown.enter.prevent="debugState.protocol === 'websocket' ? handleConnectWs() : handleSend()"
         />
 
         <button
           v-if="workspace.activeWorkspaceId"
           type="button"
           class="sm-btn sm-btn--ghost sm-btn--sm mock-fill-btn"
+          :disabled="isWsActive"
           :title="t('api.fillLocalMockTooltip')"
           data-testid="fill-local-mock-btn"
           @click="handleFillLocalMockUrl"
@@ -750,8 +797,59 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           <span>{{ t('api.fillLocalMock') }}</span>
         </button>
 
+        <template v-if="debugState.protocol === 'websocket'">
+          <span
+            class="ws-conn-pill"
+            :class="`is-${debugState.wsStatus}`"
+            data-testid="ws-status-pill"
+          >
+            <span class="ws-conn-dot" aria-hidden="true" />
+            <span>
+              {{
+                debugState.wsStatus === 'connected'
+                  ? t('api.wsConnected')
+                  : debugState.wsStatus === 'connecting'
+                    ? t('api.wsConnecting')
+                    : debugState.wsStatus === 'closed'
+                      ? t('api.wsDisconnected')
+                      : t('api.wsIdle')
+              }}
+            </span>
+          </span>
+          <button
+            v-if="isWsActive"
+            type="button"
+            class="sm-btn sm-btn--danger send-btn"
+            data-testid="ws-disconnect-btn"
+            @click="handleDisconnectWs"
+          >
+            <Unplug :size="13" />
+            <span>{{ t('api.wsDisconnect') }}</span>
+          </button>
+          <button
+            v-else
+            type="button"
+            class="sm-btn sm-btn--primary send-btn"
+            data-testid="ws-connect-btn"
+            :title="`${t('api.wsConnect')} (${sendShortcut})`"
+            @click="handleConnectWs"
+          >
+            <Plug :size="13" />
+            <span>{{ t('api.wsConnect') }}</span>
+          </button>
+        </template>
         <button
-          v-if="debugState.running && debugState.protocol === 'http'"
+          v-else-if="debugState.running && debugState.protocol === 'sse'"
+          type="button"
+          class="sm-btn sm-btn--danger send-btn"
+          data-testid="sse-disconnect-btn"
+          @click="handleCancelRequest"
+        >
+          <Square :size="12" />
+          <span>{{ t('api.sseDisconnect') }}</span>
+        </button>
+        <button
+          v-else-if="debugState.running && debugState.protocol === 'http'"
           type="button"
           class="sm-btn sm-btn--danger send-btn"
           data-testid="cancel-request-btn"
@@ -765,12 +863,21 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           type="button"
           class="sm-btn sm-btn--primary send-btn"
           :disabled="debugState.running"
-          :title="`${t('api.send')} (${sendShortcut})`"
+          :title="`${debugState.protocol === 'sse' ? t('api.sseConnect') : t('api.send')} (${sendShortcut})`"
           @click="handleSend"
         >
           <Loader2 v-if="debugState.running" :size="13" class="spin-icon" />
+          <Plug v-else-if="debugState.protocol === 'sse'" :size="13" />
           <Play v-else :size="13" />
-          <span>{{ debugState.running ? t('api.sending') : t('api.send') }}</span>
+          <span>
+            {{
+              debugState.running
+                ? t('api.sending')
+                : debugState.protocol === 'sse'
+                  ? t('api.sseConnect')
+                  : t('api.send')
+            }}
+          </span>
         </button>
 
         <button
@@ -818,7 +925,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
         </button>
       </div>
 
-      <!-- Compact Saved Request Metadata Strip (Request Metadata: Name + Folder) -->
+      <!-- Compact Saved Request Metadata Strip (Request Name) -->
       <div v-if="boundRequest" class="api-meta-strip">
         <input
           type="text"
@@ -831,24 +938,6 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             })
           "
         />
-
-        <div class="meta-pair">
-          <span class="meta-label">{{ t('api.requestFolderLabel') }}</span>
-          <select
-            class="sm-select meta-select"
-            :value="boundRequest.directory_path"
-            @change="
-              updateBoundRequestMeta((d) => {
-                d.directory_path = ($event.target as HTMLSelectElement).value
-              })
-            "
-          >
-            <option value="">{{ t('workbench.ungroupedRequests') }}</option>
-            <option v-for="dir in directoryOptions" :key="dir" :value="dir">
-              {{ dir }}
-            </option>
-          </select>
-        </div>
 
         <div v-if="actionToast" class="meta-toast" :class="`meta-toast--${actionToast.tone}`">
           <span>{{ actionToast.text }}</span>
@@ -1171,6 +1260,46 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   padding: 0 14px;
 }
 
+.ws-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ws-conn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sm-wb-text-muted);
+}
+
+.ws-conn-pill.is-connecting .ws-conn-dot {
+  background: var(--sm-wb-warning);
+}
+
+.ws-conn-pill.is-connected .ws-conn-dot {
+  background: var(--sm-wb-success);
+}
+
+.ws-conn-pill.is-connected {
+  color: var(--sm-wb-success);
+  border-color: color-mix(in srgb, var(--sm-wb-success) 35%, var(--sm-wb-border));
+}
+
+.ws-conn-pill.is-closed .ws-conn-dot {
+  background: var(--sm-wb-danger);
+}
+
 .spin-icon {
   animation: sm-spin 1s linear infinite;
 }
@@ -1198,24 +1327,6 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   padding: 0 8px;
   font-size: 12px;
   font-weight: 600;
-}
-
-.meta-pair {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.meta-label {
-  font-size: 11px;
-  color: var(--sm-wb-text-muted);
-  white-space: nowrap;
-}
-
-.meta-select {
-  height: 25px;
-  padding: 0 6px;
-  font-size: 11.5px;
 }
 
 .quick-toast-bar {

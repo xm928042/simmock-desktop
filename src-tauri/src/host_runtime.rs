@@ -41,7 +41,8 @@ use simmock_runner::{
     MultipartFieldValue, RunnerHttpClient, RunnerHttpRequest, RunnerHttpTransport,
     ScenarioExecutionReport, ScenarioExecutor, ScenarioRunConfig, SecretProvider, SseClient,
     SseClientRequest, SseReceivedEvent, SseStreamResult, StepResponseView, WsClient,
-    WsClientRequest, WsSessionResult, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
+    WsClientRequest, WsConnectRequest, WsLiveEvent, WsLiveHandle, WsSessionResult,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
 };
 use simmock_template::{
     DesktopLocalPolicy, GuardedHttpClient, OutboundCaller, OutboundContext, OutboundPolicy,
@@ -417,6 +418,8 @@ pub struct DebugGraphQlRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DebugSseRequest {
+    /// Optional client-assigned request identifier used for cancellation via `debug_cancel_request`.
+    pub request_id: Option<String>,
     /// Optional workspace ID for environment variable and local mock port resolution.
     pub workspace_id: Option<String>,
     /// Optional environment slug override.
@@ -436,6 +439,8 @@ pub struct DebugSseRequest {
     pub max_events: Option<usize>,
     /// Optional cap on total bytes read across the stream.
     pub max_response_bytes: Option<usize>,
+    /// When `true`, keep streaming until EOF or manual cancellation instead of timing out.
+    pub unlimited_stream: bool,
     /// Optional ad-hoc variable overrides merged into `${vars.*}`.
     pub extra_vars: BTreeMap<String, Value>,
 }
@@ -443,6 +448,7 @@ pub struct DebugSseRequest {
 impl Default for DebugSseRequest {
     fn default() -> Self {
         Self {
+            request_id: None,
             workspace_id: None,
             env_slug: None,
             url: String::new(),
@@ -452,9 +458,87 @@ impl Default for DebugSseRequest {
             timeout_ms: None,
             max_events: None,
             max_response_bytes: None,
+            unlimited_stream: false,
             extra_vars: BTreeMap::new(),
         }
     }
+}
+
+/// Interactive WebSocket connect request executed in-process via [`WsClient::connect`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugWsConnectRequest {
+    /// Client-assigned session identifier used for send and disconnect operations.
+    pub session_id: String,
+    /// Optional workspace ID for environment variable and local mock port resolution.
+    pub workspace_id: Option<String>,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Target WebSocket URL (`ws://` or `wss://`).
+    pub url: String,
+    /// Optional custom HTTP upgrade headers.
+    pub headers: BTreeMap<String, String>,
+    /// Optional `Sec-WebSocket-Protocol` subprotocols offered during handshake.
+    pub subprotocols: Vec<String>,
+    /// Optional handshake timeout in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+/// Handshake metadata returned after an interactive WebSocket session connects.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugWsConnectResponse {
+    /// Active session identifier.
+    pub session_id: String,
+    /// HTTP upgrade response status code (`101` on success).
+    pub status_code: u16,
+    /// Negotiated `Sec-WebSocket-Protocol` value, if any.
+    pub negotiated_subprotocol: Option<String>,
+    /// Lowercased HTTP upgrade response headers.
+    pub response_headers: BTreeMap<String, String>,
+    /// Handshake elapsed duration in milliseconds.
+    pub handshake_ms: f64,
+}
+
+/// Request payload to send a frame over an active interactive WebSocket session.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DebugWsSendRequest {
+    /// Target active WebSocket session identifier.
+    pub session_id: String,
+    /// Optional workspace ID for resolving `${vars.*}` / `${secrets.*}` inside the frame payload.
+    pub workspace_id: Option<String>,
+    /// Optional environment slug override.
+    pub env_slug: Option<String>,
+    /// Frame to transmit.
+    pub frame: WsFrameMessage,
+    /// Optional ad-hoc variable overrides merged into `${vars.*}`.
+    pub extra_vars: BTreeMap<String, Value>,
+}
+
+/// Real-time event streamed to the frontend over a Tauri channel for an active WebSocket session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DebugWsLiveEvent {
+    /// Inbound data frame received from the peer.
+    Frame {
+        session_id: String,
+        frame: WsFrameMessage,
+    },
+    /// Session terminated cleanly or unexpectedly.
+    Closed {
+        session_id: String,
+        closed_cleanly: bool,
+        code: Option<u16>,
+        reason: Option<String>,
+    },
+    /// Transport or protocol error emitted on the live session.
+    Error {
+        session_id: String,
+        error: DesktopHostError,
+    },
 }
 
 /// Outbound WebSocket debug request executed in-process via [`WsClient`].
@@ -665,6 +749,11 @@ impl MockStatusMeta {
 
 type WorkspaceMockSlot = Arc<Mutex<Option<RunningMockEntry>>>;
 
+struct ActiveWsSession {
+    handle: WsLiveHandle,
+    generation: u64,
+}
+
 struct DesktopHostInner {
     db: RuntimeDb,
     vault: KeyringVault,
@@ -674,6 +763,8 @@ struct DesktopHostInner {
     running_mocks: StdRwLock<HashMap<String, WorkspaceMockSlot>>,
     mock_status_index: StdRwLock<HashMap<String, MockStatusMeta>>,
     active_debug_cancels: StdMutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    active_ws_sessions: StdMutex<HashMap<String, ActiveWsSession>>,
+    ws_session_gen: AtomicU64,
     traffic_tx: broadcast::Sender<WorkspaceTrafficNotification>,
     reload_tx: broadcast::Sender<WorkspaceReloadNotification>,
     watcher_shutdown_tx: watch::Sender<bool>,
@@ -739,6 +830,8 @@ impl DesktopHostRuntime {
             running_mocks: StdRwLock::new(HashMap::new()),
             mock_status_index: StdRwLock::new(HashMap::new()),
             active_debug_cancels: StdMutex::new(HashMap::new()),
+            active_ws_sessions: StdMutex::new(HashMap::new()),
+            ws_session_gen: AtomicU64::new(0),
             traffic_tx,
             reload_tx,
             watcher_shutdown_tx,
@@ -2306,6 +2399,25 @@ impl DesktopHostRuntime {
     where
         F: FnMut(SseReceivedEvent) + Send,
     {
+        let cancel_rx = req
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|req_id| {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                if let Ok(mut map) = self.inner.active_debug_cancels.lock() {
+                    map.insert(req_id.to_string(), tx);
+                }
+                (req_id.to_string(), rx)
+            });
+
+        let _cancel_guard = cancel_rx.as_ref().map(|(req_id, _)| DebugCancelGuard {
+            runtime: self.clone(),
+            request_id: req_id.clone(),
+        });
+        let cancel_receiver = cancel_rx.map(|(_, rx)| rx);
+
         let local_port = req
             .workspace_id
             .as_deref()
@@ -2350,10 +2462,11 @@ impl DesktopHostRuntime {
                 timeout_ms: req.timeout_ms,
                 max_events: req.max_events,
                 max_response_bytes: req.max_response_bytes,
+                unlimited_stream: req.unlimited_stream,
             };
 
             let (tx, mut rx) = mpsc::channel::<SseReceivedEvent>(64);
-            let stream_fut = client.execute_streaming(sse_req, Some(tx));
+            let stream_fut = client.execute_streaming_cancellable(sse_req, Some(tx), cancel_receiver);
             let forward_fut = async {
                 while let Some(event) = rx.recv().await {
                     on_event(event);
@@ -2365,6 +2478,252 @@ impl DesktopHostRuntime {
         .await;
 
         result.map_err(|err| scrub_host_error_secrets(err, &secrets))
+    }
+
+    /// Opens a persistent interactive WebSocket session and spawns a background task forwarding
+    /// inbound frames, close notifications, and errors to `on_event`.
+    pub async fn ws_connect<F>(
+        &self,
+        req: DebugWsConnectRequest,
+        mut on_event: F,
+    ) -> Result<DebugWsConnectResponse, DesktopHostError>
+    where
+        F: FnMut(DebugWsLiveEvent) + Send + 'static,
+    {
+        let session_id = {
+            let trimmed = req.session_id.trim();
+            if trimmed.is_empty() {
+                format!("ws-{}", Uuid::new_v4())
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        // Close any stale session using the same session_id before establishing a new one.
+        let prev_handle = self
+            .inner
+            .active_ws_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&session_id))
+            .map(|s| s.handle);
+        if let Some(handle) = prev_handle {
+            let _ = handle.close().await;
+        }
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut map) = self.inner.active_debug_cancels.lock() {
+            map.insert(session_id.clone(), cancel_tx);
+        }
+        let _cancel_guard = DebugCancelGuard {
+            runtime: self.clone(),
+            request_id: session_id.clone(),
+        };
+
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let connect_res = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+
+            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
+            let mut headers = BTreeMap::new();
+            for (k, v) in &req.headers {
+                headers.insert(
+                    k.clone(),
+                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
+                );
+            }
+
+            let client = WsClient::new(
+                Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
+                OutboundCaller::RunnerStep,
+            )
+            .with_local_mock_port(local_port);
+
+            let (tx, rx) = mpsc::channel::<WsLiveEvent>(64);
+            let handle = client
+                .connect_cancellable(
+                    WsConnectRequest {
+                        url,
+                        headers,
+                        subprotocols: req.subprotocols,
+                        handshake_timeout_ms: req.timeout_ms,
+                    },
+                    tx,
+                    Some(cancel_rx),
+                )
+                .await
+                .map_err(DesktopHostError::from)?;
+            Ok::<_, DesktopHostError>((handle, rx))
+        }
+        .await;
+
+        let (handle, mut rx) = connect_res.map_err(|err| scrub_host_error_secrets(err, &secrets))?;
+        let handshake = handle.handshake().clone();
+        let generation = self.inner.ws_session_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+        if let Ok(mut map) = self.inner.active_ws_sessions.lock() {
+            map.insert(
+                session_id.clone(),
+                ActiveWsSession {
+                    handle: handle.clone(),
+                    generation,
+                },
+            );
+        }
+
+        let runtime_bg = self.clone();
+        let sid_bg = session_id.clone();
+        let secrets_bg = secrets;
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let mapped = match ev {
+                    WsLiveEvent::Frame { frame } => DebugWsLiveEvent::Frame {
+                        session_id: sid_bg.clone(),
+                        frame,
+                    },
+                    WsLiveEvent::Closed {
+                        closed_cleanly,
+                        code,
+                        reason,
+                    } => {
+                        if let Ok(mut map) = runtime_bg.inner.active_ws_sessions.lock() {
+                            if map.get(&sid_bg).is_some_and(|s| s.generation == generation) {
+                                map.remove(&sid_bg);
+                            }
+                        }
+                        DebugWsLiveEvent::Closed {
+                            session_id: sid_bg.clone(),
+                            closed_cleanly,
+                            code,
+                            reason: reason.map(|r| scrub_explicit_secrets(&r, &secrets_bg)),
+                        }
+                    }
+                    WsLiveEvent::Error { error } => DebugWsLiveEvent::Error {
+                        session_id: sid_bg.clone(),
+                        error: scrub_host_error_secrets(DesktopHostError::from(error), &secrets_bg),
+                    },
+                };
+                let is_closed = matches!(mapped, DebugWsLiveEvent::Closed { .. });
+                on_event(mapped);
+                if is_closed {
+                    break;
+                }
+            }
+            if let Ok(mut map) = runtime_bg.inner.active_ws_sessions.lock() {
+                if map.get(&sid_bg).is_some_and(|s| s.generation == generation) {
+                    map.remove(&sid_bg);
+                }
+            }
+        });
+
+        Ok(DebugWsConnectResponse {
+            session_id,
+            status_code: handshake.status_code,
+            negotiated_subprotocol: handshake.negotiated_subprotocol,
+            response_headers: handshake.response_headers,
+            handshake_ms: handshake.handshake_ms,
+        })
+    }
+
+    /// Sends a single frame over an active interactive WebSocket session and returns a
+    /// secret-scrubbed copy suitable for displaying in the UI stream log.
+    pub async fn ws_send(
+        &self,
+        req: DebugWsSendRequest,
+    ) -> Result<WsFrameMessage, DesktopHostError> {
+        let session_id = req.session_id.trim();
+        let handle = self
+            .inner
+            .active_ws_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(session_id).map(|s| s.handle.clone()))
+            .ok_or_else(|| {
+                DesktopHostError::new(
+                    "ws.not_connected",
+                    "WebSocket 尚未连接或已断开",
+                    "WebSocket is not connected",
+                )
+            })?;
+
+        if handle.is_closed() {
+            if let Ok(mut map) = self.inner.active_ws_sessions.lock() {
+                map.remove(session_id);
+            }
+            return Err(DesktopHostError::new(
+                "ws.not_connected",
+                "WebSocket 尚未连接或已断开",
+                "WebSocket is not connected",
+            ));
+        }
+
+        let local_port = req
+            .workspace_id
+            .as_deref()
+            .and_then(|id| self.running_mock_port(id));
+        let resolved_ctx = self
+            .resolve_debug_vars(
+                req.workspace_id.as_deref(),
+                req.env_slug.as_deref(),
+                &req.extra_vars,
+            )
+            .await?;
+        let secrets = resolved_ctx.secrets.clone();
+
+        let rendered = async {
+            let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
+            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let payload = render_template_text_if_needed(&mut engine, &req.frame.payload, &tpl_ctx)?;
+            Ok::<_, DesktopHostError>(WsFrameMessage {
+                frame_type: req.frame.frame_type.clone(),
+                payload,
+            })
+        }
+        .await
+        .map_err(|err| scrub_host_error_secrets(err, &secrets))?;
+
+        handle
+            .send_frame(&rendered)
+            .await
+            .map_err(|err| scrub_host_error_secrets(DesktopHostError::from(err), &secrets))?;
+
+        Ok(WsFrameMessage {
+            frame_type: rendered.frame_type,
+            payload: scrub_explicit_secrets(&rendered.payload, &secrets),
+        })
+    }
+
+    /// Cancels a connecting WebSocket handshake or cleanly closes an active WebSocket session.
+    pub async fn ws_disconnect(&self, session_id: &str) -> Result<bool, DesktopHostError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let cancelled_handshake = self.cancel_debug_request(trimmed);
+        let removed = self
+            .inner
+            .active_ws_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(trimmed));
+        if let Some(session) = removed {
+            let _ = session.handle.close().await;
+            return Ok(true);
+        }
+        Ok(cancelled_handshake)
     }
 
     /// Executes a full-duplex WebSocket debug session in-process, invoking `on_frame` for each
@@ -3229,6 +3588,21 @@ impl DesktopHostRuntime {
         self.inner.is_shutdown.store(true, Ordering::SeqCst);
         let _ = self.inner.watcher_shutdown_tx.send(true);
         self.inner.watcher.stop_all();
+
+        let drained_ws: Vec<ActiveWsSession> = self
+            .inner
+            .active_ws_sessions
+            .lock()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for session in drained_ws {
+            let _ = session.handle.close().await;
+        }
+        if let Ok(mut cancels) = self.inner.active_debug_cancels.lock() {
+            for (_, tx) in cancels.drain() {
+                let _ = tx.send(());
+            }
+        }
 
         let watcher_handle = {
             let mut guard = self.inner.watcher_task.lock().await;
@@ -5311,6 +5685,76 @@ service Greeter {
             .await
             .expect("query request logs");
         assert_eq!(logs.len(), 5);
+        // Verify SSE Last-Event-ID resume over the local mock server via debug_execute_sse
+        // after the 5-protocol log count assertions so existing assertions remain untouched.
+        let mut resume_headers = BTreeMap::new();
+        resume_headers.insert("Last-Event-ID".to_string(), "1".to_string());
+        let sse_resumed = runtime
+            .execute_sse(
+                DebugSseRequest {
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("http://127.0.0.1:{port}/events"),
+                    headers: resume_headers,
+                    max_events: Some(2),
+                    timeout_ms: Some(3_000),
+                    ..DebugSseRequest::default()
+                },
+                |_| {},
+            )
+            .await
+            .expect("execute resumed SSE against local mock");
+        assert_eq!(sse_resumed.status, 200);
+        assert_eq!(sse_resumed.events.len(), 1);
+        assert_eq!(sse_resumed.events[0].event.as_deref(), Some("done"));
+
+        let resumed_notif = tokio::time::timeout(Duration::from_secs(3), traffic_rx.recv())
+            .await
+            .expect("resumed traffic notification arrives")
+            .expect("traffic channel open");
+        assert_eq!(
+            resumed_notif.event.response_preview,
+            "sse_stream(1/2 events, resumed_after=1)"
+        );
+
+        let mut tail_headers = BTreeMap::new();
+        tail_headers.insert("last-event-id".to_string(), "2".to_string());
+        let sse_tail = runtime
+            .execute_sse(
+                DebugSseRequest {
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("http://127.0.0.1:{port}/events"),
+                    headers: tail_headers,
+                    max_events: Some(2),
+                    timeout_ms: Some(3_000),
+                    ..DebugSseRequest::default()
+                },
+                |_| {},
+            )
+            .await
+            .expect("execute tail-resumed SSE against local mock");
+        assert_eq!(sse_tail.status, 200);
+        assert!(sse_tail.events.is_empty());
+
+        let mut unknown_headers = BTreeMap::new();
+        unknown_headers.insert("Last-Event-ID".to_string(), "999".to_string());
+        let sse_fallback = runtime
+            .execute_sse(
+                DebugSseRequest {
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("http://127.0.0.1:{port}/events"),
+                    headers: unknown_headers,
+                    max_events: Some(2),
+                    timeout_ms: Some(3_000),
+                    ..DebugSseRequest::default()
+                },
+                |_| {},
+            )
+            .await
+            .expect("execute unknown-id fallback SSE against local mock");
+        assert_eq!(sse_fallback.status, 200);
+        assert_eq!(sse_fallback.events.len(), 2);
+        assert_eq!(sse_fallback.events[0].event.as_deref(), Some("tick"));
+        assert_eq!(sse_fallback.events[1].event.as_deref(), Some("done"));
         let http_log = logs
             .iter()
             .find(|l| l.protocol == "http")
@@ -5366,6 +5810,70 @@ service Greeter {
             after_env_switch.body_json,
             Some(json!({ "order_id": "ord-100", "env": "staging-env" }))
         );
+
+        // 6. Interactive WebSocket live session: connect -> send -> receive -> disconnect.
+        let (live_tx, mut live_rx) = mpsc::channel::<DebugWsLiveEvent>(16);
+        let conn = runtime
+            .ws_connect(
+                DebugWsConnectRequest {
+                    session_id: "live-ws-test-1".to_string(),
+                    workspace_id: Some(snap.record.id.clone()),
+                    url: format!("ws://127.0.0.1:{port}/ws/chat"),
+                    timeout_ms: Some(3_000),
+                    ..DebugWsConnectRequest::default()
+                },
+                move |ev| {
+                    let _ = live_tx.try_send(ev);
+                },
+            )
+            .await
+            .expect("interactive ws_connect succeeds");
+        assert_eq!(conn.status_code, 101);
+        let welcome_ev = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+            .await
+            .expect("welcome event arrives")
+            .expect("channel open");
+        assert!(matches!(
+            welcome_ev,
+            DebugWsLiveEvent::Frame { frame, .. } if frame.payload.contains("connected")
+        ));
+        let sent_frame = runtime
+            .ws_send(DebugWsSendRequest {
+                session_id: conn.session_id.clone(),
+                workspace_id: Some(snap.record.id.clone()),
+                frame: WsFrameMessage {
+                    frame_type: "text".to_string(),
+                    payload: "ping-interactive".to_string(),
+                },
+                ..DebugWsSendRequest::default()
+            })
+            .await
+            .expect("interactive ws_send succeeds");
+        assert_eq!(sent_frame.payload, "ping-interactive");
+        let pong_ev = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+            .await
+            .expect("pong event arrives")
+            .expect("channel open");
+        assert!(matches!(
+            pong_ev,
+            DebugWsLiveEvent::Frame { frame, .. } if frame.payload.contains("pong")
+        ));
+        assert!(runtime
+            .ws_disconnect(&conn.session_id)
+            .await
+            .expect("ws_disconnect succeeds"));
+        let err_after_close = runtime
+            .ws_send(DebugWsSendRequest {
+                session_id: conn.session_id.clone(),
+                frame: WsFrameMessage {
+                    frame_type: "text".to_string(),
+                    payload: "should-fail".to_string(),
+                },
+                ..DebugWsSendRequest::default()
+            })
+            .await
+            .expect_err("ws_send after disconnect must fail");
+        assert_eq!(err_after_close.code, "ws.not_connected");
 
         runtime.shutdown_all().await;
     }
@@ -5557,10 +6065,21 @@ service Greeter {
             .await
             .expect("mock returns 502 error response for blocked self-loop");
         assert_eq!(self_loop_resp.status, 502);
-        assert!(
-            self_loop_resp.body_text.contains("outbound.self_loop"),
-            "expected outbound.self_loop in passthrough response, got: {}",
-            self_loop_resp.body_text
+        let self_loop_json = self_loop_resp.body_json.as_ref().expect("502 error JSON");
+        let self_loop_err = self_loop_json["error"].as_object().expect("error object");
+        assert_eq!(self_loop_err.len(), 2, "unexpected keys in {self_loop_json}");
+        assert_eq!(self_loop_err["code"], json!(502));
+        assert!(self_loop_err["message"].as_str().is_some_and(|m| !m.trim().is_empty()));
+        let self_loop_hdr = self_loop_resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-simmock-error-code"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            self_loop_hdr,
+            Some("outbound.self_loop"),
+            "expected outbound.self_loop header in passthrough response, got: {:?}",
+            self_loop_resp.headers
         );
 
         runtime.shutdown_all().await;
@@ -7843,6 +8362,74 @@ service Greeter {
             .unwrap(),
             "s123"
         );
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn execute_sse_unlimited_stream_cancels_via_request_id_and_preserves_events() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = RuntimeDb::open(&temp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+        let vault = KeyringVault::with_data_dir(temp.path().to_path_buf());
+        let runtime = DesktopHostRuntime::new(db, vault).expect("create runtime");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: live-sse-1\n\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<SseReceivedEvent>(8);
+        let rt_bg = runtime.clone();
+        let sse_task = tokio::spawn(async move {
+            rt_bg
+                .execute_sse(
+                    DebugSseRequest {
+                        request_id: Some("sse-cancel-test-1".to_string()),
+                        url: format!("http://{addr}/stream"),
+                        timeout_ms: Some(1_000),
+                        unlimited_stream: true,
+                        ..DebugSseRequest::default()
+                    },
+                    move |ev| {
+                        let _ = ev_tx.try_send(ev);
+                    },
+                )
+                .await
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("first SSE event arrives")
+            .expect("channel open");
+        assert_eq!(first.data, "live-sse-1");
+
+        assert!(runtime.cancel_debug_request("sse-cancel-test-1"));
+        let res = tokio::time::timeout(Duration::from_secs(2), sse_task)
+            .await
+            .expect("SSE cancel returns promptly")
+            .expect("task joins")
+            .expect("cancelled SSE returns Ok");
+        assert!(res.cancelled);
+        assert!(!res.timed_out);
+        assert_eq!(res.events.len(), 1);
+        assert_eq!(res.events[0].data, "live-sse-1");
 
         runtime.shutdown_all().await;
     }

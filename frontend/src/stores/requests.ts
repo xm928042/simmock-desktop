@@ -11,17 +11,21 @@ import type {
 import { cloneValue, defaultMethodForProtocol } from '../utils/apiDraft.ts'
 import { createDefaultAuthSpec, createDefaultSettingsSpec } from '../utils/httpDebugHelpers.ts'
 import { parseHostError } from '../utils/hostError.ts'
+import {
+  computeDirectoryMove,
+  computeRequestMove,
+  generateUniqueDirectoryPath,
+  isSameOrDescendantDir,
+  leafDirectoryName,
+  normalizeDirectoryPath,
+  parentDirectoryPath,
+  type DirectoryMoveAnchor,
+  type MoveDirectoryResult,
+  type RequestMoveAnchor,
+} from '../utils/requestTree.ts'
 import { useWorkspaceStore } from './workspace.ts'
 
 let requestIdSeq = 1
-
-function normalizeDirectoryPath(raw: string): string {
-  return raw
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/^\/+|\/+$/g, '')
-    .replace(/\/+/g, '/')
-}
 
 function generateRequestId(): string {
   const uuid = globalThis.crypto?.randomUUID?.()
@@ -76,6 +80,10 @@ export const useRequestsStore = defineStore('requests', () => {
   let client: HostClient = hostClient
   let requestEditSeq = 0
   let lastSyncedWorkspaceId: string | null = null
+  const dirtyContentRequestIds = new Set<string>()
+  const treeRenamedNames = new Map<string, string>()
+  let treeSavePromise: Promise<boolean> | null = null
+  let treeSavePending = false
 
   const draftRequests = shallowRef<SavedRequestSpec[]>([])
   const draftDirectories = ref<string[]>([])
@@ -109,6 +117,9 @@ export const useRequestsStore = defineStore('requests', () => {
   function resetForWorkspace(): void {
     requestEditSeq += 1
     lastSyncedWorkspaceId = null
+    dirtyContentRequestIds.clear()
+    treeRenamedNames.clear()
+    treeSavePending = false
     draftRequests.value = []
     draftDirectories.value = []
     markDirty(false)
@@ -127,6 +138,9 @@ export const useRequestsStore = defineStore('requests', () => {
       return
     }
     lastSyncedWorkspaceId = snap.record.id
+    dirtyContentRequestIds.clear()
+    treeRenamedNames.clear()
+    treeSavePending = false
     draftRequests.value = cloneValue(snap.requests ?? [])
     draftDirectories.value = cloneValue(snap.request_directories ?? [])
     markDirty(false)
@@ -207,7 +221,10 @@ export const useRequestsStore = defineStore('requests', () => {
     return base
   }
 
-  function upsertRequest(req: SavedRequestSpec): SavedRequestSpec | null {
+  function upsertRequest(
+    req: SavedRequestSpec,
+    options?: { markContentDirty?: boolean },
+  ): SavedRequestSpec | null {
     const trimmedId = req.id.trim()
     if (!trimmedId) return null
 
@@ -218,7 +235,6 @@ export const useRequestsStore = defineStore('requests', () => {
     const nextDirs = [...draftDirectories.value]
     if (cloned.directory_path && !nextDirs.includes(cloned.directory_path)) {
       nextDirs.push(cloned.directory_path)
-      nextDirs.sort()
       draftDirectories.value = nextDirs
     }
 
@@ -230,8 +246,29 @@ export const useRequestsStore = defineStore('requests', () => {
       nextList.push(cloned)
     }
     draftRequests.value = nextList
+    if (options?.markContentDirty !== false) {
+      dirtyContentRequestIds.add(trimmedId)
+      treeRenamedNames.delete(trimmedId)
+    }
     bumpEditSeq()
     return cloned
+  }
+
+  function renameRequest(requestId: string, nextName: string): SavedRequestSpec | null {
+    const trimmed = nextName.trim()
+    if (!trimmed) return null
+    const idx = draftRequests.value.findIndex((item) => item.id === requestId)
+    if (idx < 0) return null
+    const current = draftRequests.value[idx]
+    if (current.name === trimmed) return null
+
+    const updated = { ...cloneValue(current), name: trimmed }
+    const nextList = [...draftRequests.value]
+    nextList.splice(idx, 1, updated)
+    draftRequests.value = nextList
+    treeRenamedNames.set(requestId, trimmed)
+    bumpEditSeq()
+    return updated
   }
 
   function deleteRequest(id: string): boolean {
@@ -240,6 +277,8 @@ export const useRequestsStore = defineStore('requests', () => {
     const nextList = [...draftRequests.value]
     nextList.splice(idx, 1)
     draftRequests.value = nextList
+    dirtyContentRequestIds.delete(id)
+    treeRenamedNames.delete(id)
     bumpEditSeq()
     return true
   }
@@ -247,20 +286,147 @@ export const useRequestsStore = defineStore('requests', () => {
   function duplicateRequest(id: string): SavedRequestSpec | null {
     const source = draftRequests.value.find((item) => item.id === id)
     if (!source) return null
+    const sourceDir = normalizeDirectoryPath(source.directory_path)
     const copy = cloneValue(source)
     copy.id = generateRequestId()
     copy.name = source.name.trim() ? `${source.name.trim()} (Copy)` : 'Request (Copy)'
-    copy.sort_order = draftRequests.value.length
-    draftRequests.value = [...draftRequests.value, copy]
+    copy.directory_path = sourceDir
+
+    const siblings = draftRequests.value
+      .filter((item) => normalizeDirectoryPath(item.directory_path) === sourceDir)
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+    const srcPos = siblings.findIndex((item) => item.id === id)
+    const orderedSiblings = [...siblings]
+    orderedSiblings.splice(srcPos >= 0 ? srcPos + 1 : orderedSiblings.length, 0, copy)
+    const orderById = new Map<string, number>()
+    orderedSiblings.forEach((item, idx) => {
+      orderById.set(item.id, idx)
+    })
+    copy.sort_order = orderById.get(copy.id) ?? draftRequests.value.length
+
+    draftRequests.value = [
+      ...draftRequests.value.map((item) => {
+        const nextOrder = orderById.get(item.id)
+        if (nextOrder === undefined || item.sort_order === nextOrder) return item
+        return { ...item, sort_order: nextOrder }
+      }),
+      copy,
+    ]
     bumpEditSeq()
     return copy
+  }
+
+  function duplicateDirectory(
+    sourceDirPath: string,
+    copySuffix = 'Copy',
+  ): { ok: boolean; newDirPath?: string; createdRequestIds: string[] } {
+    const src = normalizeDirectoryPath(sourceDirPath)
+    if (!src) {
+      return { ok: false, createdRequestIds: [] }
+    }
+
+    const inSubtree = (dir: string): boolean => {
+      const norm = normalizeDirectoryPath(dir)
+      return Boolean(norm) && isSameOrDescendantDir(norm, src)
+    }
+
+    const hasDir = draftDirectories.value.some(inSubtree)
+    const hasReq = draftRequests.value.some((req) => inSubtree(req.directory_path))
+    if (!hasDir && !hasReq) {
+      return { ok: false, createdRequestIds: [] }
+    }
+
+    const parent = parentDirectoryPath(src)
+    const leaf = leafDirectoryName(src)
+    const suffix = copySuffix.trim() || 'Copy'
+    const newRootPath = generateUniqueDirectoryPath(
+      draftDirectories.value,
+      draftRequests.value,
+      parent,
+      `${leaf} ${suffix}`,
+    )
+
+    const rewriteDir = (dir: string): string => {
+      const norm = normalizeDirectoryPath(dir)
+      return norm === src ? newRootPath : `${newRootPath}${norm.slice(src.length)}`
+    }
+
+    const clonedDirs: string[] = []
+    let lastSubtreeIdx = -1
+    draftDirectories.value.forEach((dir, idx) => {
+      if (inSubtree(dir)) {
+        lastSubtreeIdx = idx
+        clonedDirs.push(rewriteDir(dir))
+      }
+    })
+    if (!clonedDirs.includes(newRootPath)) {
+      clonedDirs.unshift(newRootPath)
+    }
+
+    const nextDirs = [...draftDirectories.value]
+    const insertIdx = lastSubtreeIdx >= 0 ? lastSubtreeIdx + 1 : nextDirs.length
+    nextDirs.splice(insertIdx, 0, ...clonedDirs)
+
+    const sourceRequests = draftRequests.value
+      .filter((req) => inSubtree(req.directory_path))
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+
+    const createdRequestIds: string[] = []
+    const clonedRequests: SavedRequestSpec[] = sourceRequests.map((req) => {
+      const copy = cloneValue(req)
+      copy.id = generateRequestId()
+      copy.directory_path = rewriteDir(req.directory_path)
+      createdRequestIds.push(copy.id)
+      return copy
+    })
+
+    draftDirectories.value = nextDirs
+    if (clonedRequests.length > 0) {
+      draftRequests.value = [...draftRequests.value, ...clonedRequests]
+    }
+    bumpEditSeq()
+    return { ok: true, newDirPath: newRootPath, createdRequestIds }
+  }
+
+  function duplicateRootDirectory(
+    rootLabel: string,
+    copySuffix = 'Copy',
+  ): { ok: boolean; newDirPath?: string; createdRequestIds: string[] } {
+    const cleanRoot = normalizeDirectoryPath(rootLabel) || 'New Folder'
+    const suffix = copySuffix.trim() || 'Copy'
+    const newRootPath = generateUniqueDirectoryPath(
+      draftDirectories.value,
+      draftRequests.value,
+      '',
+      `${cleanRoot} ${suffix}`,
+    )
+
+    const rootReqs = draftRequests.value
+      .filter((req) => normalizeDirectoryPath(req.directory_path) === '')
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
+
+    const createdRequestIds: string[] = []
+    const clonedRequests: SavedRequestSpec[] = rootReqs.map((req) => {
+      const copy = cloneValue(req)
+      copy.id = generateRequestId()
+      copy.directory_path = newRootPath
+      createdRequestIds.push(copy.id)
+      return copy
+    })
+
+    draftDirectories.value = [...draftDirectories.value, newRootPath]
+    if (clonedRequests.length > 0) {
+      draftRequests.value = [...draftRequests.value, ...clonedRequests]
+    }
+    bumpEditSeq()
+    return { ok: true, newDirPath: newRootPath, createdRequestIds }
   }
 
   function addDirectory(dirPath: string): boolean {
     const normalized = normalizeDirectoryPath(dirPath)
     if (!normalized) return false
     if (draftDirectories.value.includes(normalized)) return false
-    draftDirectories.value = [...draftDirectories.value, normalized].sort()
+    draftDirectories.value = [...draftDirectories.value, normalized]
     bumpEditSeq()
     return true
   }
@@ -270,8 +436,7 @@ export const useRequestsStore = defineStore('requests', () => {
     const newNorm = normalizeDirectoryPath(newDirPath)
     if (!oldNorm || !newNorm || oldNorm === newNorm) return false
 
-    const matchesDir = (value: string): boolean =>
-      value === oldNorm || value.startsWith(`${oldNorm}/`)
+    const matchesDir = (value: string): boolean => isSameOrDescendantDir(value, oldNorm)
     const rewriteDir = (value: string): string =>
       value === oldNorm ? newNorm : `${newNorm}${value.slice(oldNorm.length)}`
 
@@ -279,12 +444,33 @@ export const useRequestsStore = defineStore('requests', () => {
     const hadReq = draftRequests.value.some((req) => matchesDir(req.directory_path))
     if (!hadDir && !hadReq) return false
 
-    const nextDirs = new Set<string>()
+    const dirCollision = draftDirectories.value.some(
+      (dir) => !matchesDir(dir) && isSameOrDescendantDir(dir, newNorm),
+    )
+    const reqCollision = draftRequests.value.some((req) => {
+      const reqDir = normalizeDirectoryPath(req.directory_path)
+      return Boolean(reqDir) && !matchesDir(reqDir) && isSameOrDescendantDir(reqDir, newNorm)
+    })
+    if (dirCollision || reqCollision) return false
+
+    const seen = new Set<string>()
+    const nextDirs: string[] = []
     for (const dir of draftDirectories.value) {
-      nextDirs.add(matchesDir(dir) ? rewriteDir(dir) : dir)
+      const rewritten = matchesDir(dir) ? rewriteDir(dir) : dir
+      if (!seen.has(rewritten)) {
+        seen.add(rewritten)
+        nextDirs.push(rewritten)
+      }
     }
-    nextDirs.add(newNorm)
-    draftDirectories.value = Array.from(nextDirs).sort()
+    if (!seen.has(newNorm)) {
+      const firstChildIdx = nextDirs.findIndex((dir) => isSameOrDescendantDir(dir, newNorm))
+      if (firstChildIdx >= 0) {
+        nextDirs.splice(firstChildIdx, 0, newNorm)
+      } else {
+        nextDirs.push(newNorm)
+      }
+    }
+    draftDirectories.value = nextDirs
 
     draftRequests.value = draftRequests.value.map((req) =>
       matchesDir(req.directory_path)
@@ -293,6 +479,182 @@ export const useRequestsStore = defineStore('requests', () => {
     )
     bumpEditSeq()
     return true
+  }
+
+  function moveRequest(
+    requestId: string,
+    targetDirPath: string,
+    anchor?: RequestMoveAnchor,
+  ): boolean {
+    const out = computeRequestMove(
+      draftRequests.value,
+      draftDirectories.value,
+      requestId,
+      targetDirPath,
+      anchor,
+    )
+    if (!out.changed) return false
+    draftRequests.value = out.requests
+    draftDirectories.value = out.directories
+    bumpEditSeq()
+    return true
+  }
+
+  function moveDirectory(
+    sourceDirPath: string,
+    targetParentDirPath: string,
+    anchor?: DirectoryMoveAnchor,
+  ): MoveDirectoryResult {
+    const out = computeDirectoryMove(
+      draftDirectories.value,
+      draftRequests.value,
+      sourceDirPath,
+      targetParentDirPath,
+      anchor,
+    )
+    if (!out.result.ok || out.result.reason === 'noop') {
+      return out.result
+    }
+    draftDirectories.value = out.directories
+    draftRequests.value = out.requests
+    bumpEditSeq()
+    return out.result
+  }
+
+  function materializeRootDirectory(
+    targetName: string,
+    options?: { autoDeduplicate?: boolean },
+  ): { ok: boolean; dirPath?: string; reason?: 'invalid' | 'conflict' } {
+    const normalized = normalizeDirectoryPath(targetName)
+    if (!normalized || normalized.includes('/')) {
+      return { ok: false, reason: 'invalid' }
+    }
+
+    const hasCollision = (candidate: string): boolean => {
+      const dirHit = draftDirectories.value.some((dir) => isSameOrDescendantDir(dir, candidate))
+      const reqHit = draftRequests.value.some((req) => {
+        const reqDir = normalizeDirectoryPath(req.directory_path)
+        return Boolean(reqDir) && isSameOrDescendantDir(reqDir, candidate)
+      })
+      return dirHit || reqHit
+    }
+
+    let finalPath = normalized
+    if (hasCollision(normalized)) {
+      if (!options?.autoDeduplicate) {
+        return { ok: false, reason: 'conflict' }
+      }
+      finalPath = generateUniqueDirectoryPath(
+        draftDirectories.value,
+        draftRequests.value,
+        '',
+        normalized,
+      )
+    }
+
+    const nextDirs = draftDirectories.value.includes(finalPath)
+      ? [...draftDirectories.value]
+      : [...draftDirectories.value, finalPath]
+    draftDirectories.value = nextDirs
+    draftRequests.value = draftRequests.value.map((req) =>
+      normalizeDirectoryPath(req.directory_path) === ''
+        ? { ...cloneValue(req), directory_path: finalPath }
+        : req,
+    )
+    bumpEditSeq()
+    return { ok: true, dirPath: finalPath }
+  }
+
+  function moveRootDirectory(
+    defaultName: string,
+    targetParentDirPath: string,
+    anchor?: DirectoryMoveAnchor,
+  ): MoveDirectoryResult {
+    const cleanName = normalizeDirectoryPath(defaultName)
+    if (!cleanName || cleanName.includes('/')) {
+      return { ok: false, reason: 'invalid' }
+    }
+    const destParent = normalizeDirectoryPath(targetParentDirPath)
+    const newPath = destParent ? `${destParent}/${cleanName}` : cleanName
+
+    const dirCollision = draftDirectories.value.some((dir) => isSameOrDescendantDir(dir, newPath))
+    const reqCollision = draftRequests.value.some((req) => {
+      const reqDir = normalizeDirectoryPath(req.directory_path)
+      return Boolean(reqDir) && isSameOrDescendantDir(reqDir, newPath)
+    })
+    if (dirCollision || reqCollision) {
+      return { ok: false, reason: 'conflict' }
+    }
+
+    const tempDirs = draftDirectories.value.includes(cleanName)
+      ? [...draftDirectories.value]
+      : [...draftDirectories.value, cleanName]
+    const tempReqs = draftRequests.value.map((req) =>
+      normalizeDirectoryPath(req.directory_path) === ''
+        ? { ...cloneValue(req), directory_path: cleanName }
+        : req,
+    )
+
+    const out = computeDirectoryMove(tempDirs, tempReqs, cleanName, destParent, anchor)
+    if (!out.result.ok) {
+      return out.result
+    }
+    draftDirectories.value = out.directories
+    draftRequests.value = out.requests
+    bumpEditSeq()
+    return out.result
+  }
+
+  function deleteDirectoryWithRequests(dirPath: string): string[] {
+    const normalized = normalizeDirectoryPath(dirPath)
+    if (!normalized) return []
+
+    const matchesDir = (value: string): boolean => {
+      const norm = normalizeDirectoryPath(value)
+      return Boolean(norm) && isSameOrDescendantDir(norm, normalized)
+    }
+
+    const removedIds: string[] = []
+    const nextReqs: SavedRequestSpec[] = []
+    for (const req of draftRequests.value) {
+      if (matchesDir(req.directory_path)) {
+        removedIds.push(req.id)
+      } else {
+        nextReqs.push(req)
+      }
+    }
+    const nextDirs = draftDirectories.value.filter((d) => !matchesDir(d))
+    const changed = nextDirs.length !== draftDirectories.value.length || removedIds.length > 0
+    if (!changed) return []
+
+    draftDirectories.value = nextDirs
+    draftRequests.value = nextReqs
+    for (const id of removedIds) {
+      dirtyContentRequestIds.delete(id)
+      treeRenamedNames.delete(id)
+    }
+    bumpEditSeq()
+    return removedIds
+  }
+
+  function deleteRootRequests(): string[] {
+    const removedIds: string[] = []
+    const nextReqs: SavedRequestSpec[] = []
+    for (const req of draftRequests.value) {
+      if (normalizeDirectoryPath(req.directory_path) === '') {
+        removedIds.push(req.id)
+      } else {
+        nextReqs.push(req)
+      }
+    }
+    if (removedIds.length === 0) return []
+    draftRequests.value = nextReqs
+    for (const id of removedIds) {
+      dirtyContentRequestIds.delete(id)
+      treeRenamedNames.delete(id)
+    }
+    bumpEditSeq()
+    return removedIds
   }
 
   function deleteDirectory(dirPath: string): boolean {
@@ -378,11 +740,94 @@ export const useRequestsStore = defineStore('requests', () => {
     }
 
     if (created.length > 0) {
-      draftDirectories.value = Array.from(nextDirs).sort()
+      draftDirectories.value = Array.from(nextDirs)
       draftRequests.value = [...draftRequests.value, ...created]
       bumpEditSeq()
     }
     return created
+  }
+
+  async function runSingleTreePersist(): Promise<boolean> {
+    const wsId = workspace.activeWorkspaceId
+    if (!wsId) return false
+
+    const savingEditSeq = requestEditSeq
+    const renamedSnapshot = new Map(treeRenamedNames)
+    const persistedById = new Map<string, SavedRequestSpec>()
+    for (const item of workspace.snapshot?.requests ?? []) {
+      persistedById.set(item.id, item)
+    }
+
+    const payloadRequests: SavedRequestSpec[] = []
+    for (const draft of draftRequests.value) {
+      if (dirtyContentRequestIds.has(draft.id)) {
+        const persisted = persistedById.get(draft.id)
+        if (!persisted) {
+          // Brand-new unsaved content draft stays in memory so it never blocks tree auto-save.
+          continue
+        }
+        payloadRequests.push({
+          ...cloneValue(persisted),
+          directory_path: draft.directory_path,
+          sort_order: draft.sort_order,
+          name: renamedSnapshot.get(draft.id) ?? persisted.name,
+        })
+      } else {
+        payloadRequests.push(cloneValue(draft))
+      }
+    }
+
+    const payloadDirs = [...draftDirectories.value]
+    lastError.value = null
+    try {
+      const saved = await client.workspaceSaveRequests(wsId, payloadRequests, payloadDirs)
+      if (workspace.activeWorkspaceId !== wsId) {
+        return true
+      }
+      workspace.applyRequestsSnapshot(saved)
+      for (const [id, name] of renamedSnapshot.entries()) {
+        if (treeRenamedNames.get(id) === name) {
+          treeRenamedNames.delete(id)
+        }
+      }
+      if (requestEditSeq === savingEditSeq) {
+        if (dirtyContentRequestIds.size === 0) {
+          draftRequests.value = cloneValue(saved.requests ?? [])
+          draftDirectories.value = cloneValue(saved.request_directories ?? [])
+          markDirty(false)
+          requestsRevision.value += 1
+        } else {
+          draftDirectories.value = cloneValue(saved.request_directories ?? [])
+          markDirty(true)
+        }
+      }
+      return true
+    } catch (err: unknown) {
+      if (workspace.activeWorkspaceId === wsId) {
+        lastError.value = parseHostError(err)
+      }
+      return false
+    }
+  }
+
+  function persistTreeStructure(): Promise<boolean> {
+    if (treeSavePromise) {
+      treeSavePending = true
+      return treeSavePromise
+    }
+
+    treeSavePromise = (async () => {
+      let ok = await runSingleTreePersist()
+      while (treeSavePending) {
+        treeSavePending = false
+        const nextOk = await runSingleTreePersist()
+        ok = nextOk
+      }
+      treeSavePromise = null
+      return ok
+    })()
+
+    return treeSavePromise
   }
 
   async function saveRequests(): Promise<WorkspaceSnapshot | null> {
@@ -401,6 +846,8 @@ export const useRequestsStore = defineStore('requests', () => {
       if (workspace.activeWorkspaceId === wsId) {
         workspace.applyRequestsSnapshot(saved)
         if (requestEditSeq === savingEditSeq) {
+          dirtyContentRequestIds.clear()
+          treeRenamedNames.clear()
           draftRequests.value = cloneValue(saved.requests ?? [])
           draftDirectories.value = cloneValue(saved.request_directories ?? [])
           markDirty(false)
@@ -434,12 +881,22 @@ export const useRequestsStore = defineStore('requests', () => {
     syncFromSnapshot,
     createDefaultSavedRequest,
     upsertRequest,
+    renameRequest,
     deleteRequest,
     duplicateRequest,
     addDirectory,
     renameDirectory,
+    duplicateDirectory,
+    duplicateRootDirectory,
+    moveRequest,
+    moveDirectory,
+    materializeRootDirectory,
+    moveRootDirectory,
     deleteDirectory,
+    deleteDirectoryWithRequests,
+    deleteRootRequests,
     copyFromMockApis,
+    persistTreeStructure,
     saveRequests,
   }
 })

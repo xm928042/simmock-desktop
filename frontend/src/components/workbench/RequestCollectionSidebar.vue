@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
@@ -8,10 +8,12 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  FilePlus,
   Folder,
   FolderOpen,
   FolderPlus,
   List,
+  MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
@@ -36,6 +38,16 @@ import {
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { normalizeBodyMode } from '../../utils/httpDebugHelpers.ts'
+import {
+  buildRequestCollectionTree,
+  flattenRequestTree,
+  generateUniqueDirectoryPath,
+  isSameOrDescendantDir,
+  leafDirectoryName,
+  normalizeDirectoryPath,
+  parentDirectoryPath,
+  type FlattenedTreeRow,
+} from '../../utils/requestTree.ts'
 
 type ProtocolFilter = 'all' | ProtocolKind
 type SidebarView = 'collections' | 'history'
@@ -46,12 +58,48 @@ interface HistoryDayGroup {
   items: DebugHistoryRecord[]
 }
 
-interface RequestDirectoryGroup {
-  dirPath: string
-  label: string
+interface TreeDragPayload {
+  kind: 'dir' | 'request'
   isRoot: boolean
-  requests: SavedRequestSpec[]
+  dirPath: string
+  requestId: string
+  label: string
+  badgeLabel: string
+  badgeTone: string
+  startX: number
+  startY: number
+  currentX: number
+  currentY: number
+  active: boolean
 }
+
+interface TreeDropTarget {
+  kind: 'dir' | 'root_group' | 'request' | 'root'
+  dirPath: string
+  requestId: string
+  position: 'before' | 'inside' | 'after'
+  invalid: boolean
+}
+
+interface DirActionMenuState {
+  dirPath: string
+  isRoot: boolean
+  top: number
+  left: number
+}
+
+interface RequestActionMenuState {
+  request: SavedRequestSpec
+  top: number
+  left: number
+}
+
+const DRAG_THRESHOLD_PX = 5
+const HOVER_EXPAND_MS = 450
+const AUTO_SCROLL_EDGE_PX = 24
+const AUTO_SCROLL_STEP_PX = 8
+const BODY_DRAGGING_CLASS = 'sm-tree-dragging-active'
+const DIR_MENU_WIDTH_PX = 160
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -73,20 +121,44 @@ const searchQuery = ref('')
 const debouncedQuery = ref('')
 const protocolFilter = ref<ProtocolFilter>('all')
 const remoteMatchedRequestIds = ref<Set<string> | null>(null)
-const newRequestMenuOpen = ref(false)
-const creatingDir = ref(false)
-const newDirPath = ref('')
+const createMenuOpen = ref(false)
+const protocolSubmenuOpen = ref(false)
+const dirActionMenu = ref<DirActionMenuState | null>(null)
+const dirActionSubmenuOpen = ref(false)
+const requestActionMenu = shallowRef<RequestActionMenuState | null>(null)
 const renamingDirPath = ref<string | null>(null)
 const renameDirInput = ref('')
+const renamingRequestId = ref<string | null>(null)
+const renameRequestInput = ref('')
 const collapsedDirs = reactive<Record<string, boolean>>({})
 const isResizing = ref(false)
 const sidebarError = ref('')
 
-const newRequestMenuRef = ref<HTMLElement | null>(null)
+const createMenuRef = ref<HTMLElement | null>(null)
+const dirActionMenuRef = ref<HTMLElement | null>(null)
+const requestActionMenuRef = ref<HTMLElement | null>(null)
 const sidebarTreeRef = ref<HTMLElement | null>(null)
+const renameDirInputRef = ref<HTMLInputElement | null>(null)
+const renameRequestInputRef = ref<HTMLInputElement | null>(null)
+
+function bindRenameDirInput(el: unknown): void {
+  renameDirInputRef.value = el instanceof HTMLInputElement ? el : null
+}
+
+function bindRenameRequestInput(el: unknown): void {
+  renameRequestInputRef.value = el instanceof HTMLInputElement ? el : null
+}
+
+const dragState = ref<TreeDragPayload | null>(null)
+const dropTarget = ref<TreeDropTarget | null>(null)
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let searchSeq = 0
+let errorTimer: ReturnType<typeof setTimeout> | null = null
+let hoverExpandTimer: ReturnType<typeof setTimeout> | null = null
+let hoverExpandDirKey: string | null = null
+let suppressNextClick = false
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
 
 const protocolFilters: Array<{ id: ProtocolFilter; label: string }> = [
   { id: 'all', label: 'All' },
@@ -105,8 +177,33 @@ const protocolCreateOptions: Array<{ protocol: ProtocolKind; labelKey: string; b
   { protocol: 'grpc', labelKey: 'api.protocolGrpc', badge: 'gRPC' },
 ]
 
-function normalizeDir(dirPath: string): string {
-  return dirPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/')
+function showSidebarError(message: string, autoDismissMs = 3500): void {
+  sidebarError.value = message
+  if (errorTimer) {
+    clearTimeout(errorTimer)
+    errorTimer = null
+  }
+  if (autoDismissMs > 0) {
+    errorTimer = setTimeout(() => {
+      sidebarError.value = ''
+      errorTimer = null
+    }, autoDismissMs)
+  }
+}
+
+function clearSidebarError(): void {
+  sidebarError.value = ''
+  if (errorTimer) {
+    clearTimeout(errorTimer)
+    errorTimer = null
+  }
+}
+
+async function autoSaveTree(): Promise<void> {
+  const ok = await requests.persistTreeStructure()
+  if (!ok && requests.lastError) {
+    showSidebarError(formatHostError(requests.lastError, workbench.locale), 5000)
+  }
 }
 
 watch(
@@ -115,6 +212,12 @@ watch(
     searchSeq += 1
     remoteMatchedRequestIds.value = null
     renamingDirPath.value = null
+    renamingRequestId.value = null
+    closeCreateMenu()
+    closeDirActionMenu()
+    closeRequestActionMenu()
+    clearSidebarError()
+    cancelTreeDrag()
   },
 )
 
@@ -159,6 +262,10 @@ async function runSearch(): Promise<void> {
   }
 }
 
+const isFiltering = computed<boolean>(
+  () => Boolean(debouncedQuery.value) || protocolFilter.value !== 'all',
+)
+
 const filteredRequests = computed<SavedRequestSpec[]>(() => {
   const all = requests.activeRequests
   const proto = protocolFilter.value
@@ -176,63 +283,88 @@ const filteredRequests = computed<SavedRequestSpec[]>(() => {
   })
 })
 
-const directoryGroups = computed<RequestDirectoryGroup[]>(() => {
-  const isFiltering = Boolean(debouncedQuery.value) || protocolFilter.value !== 'all'
-  const dirMap = new Map<string, SavedRequestSpec[]>()
+const requestTree = computed(() =>
+  buildRequestCollectionTree(requests.activeDirectories, filteredRequests.value, {
+    includeEmptyDirectories: !isFiltering.value,
+  }),
+)
 
-  if (!isFiltering) {
-    for (const rawDir of requests.activeDirectories) {
-      const normalized = normalizeDir(rawDir)
-      if (normalized && !dirMap.has(normalized)) {
-        dirMap.set(normalized, [])
-      }
-    }
+const flattenedRows = computed<FlattenedTreeRow[]>(() =>
+  flattenRequestTree(requestTree.value, collapsedDirs, {
+    rootLabel: t('workbench.ungroupedRequests'),
+    showRootWhenEmpty:
+      requestTree.value.folders.length === 0 &&
+      !isFiltering.value &&
+      requests.activeRequests.length > 0,
+  }),
+)
+
+const isDraggingActive = computed<boolean>(() => Boolean(dragState.value?.active))
+
+const ghostStyle = computed(() => {
+  const state = dragState.value
+  if (!state || !state.active) return {}
+  return {
+    transform: `translate3d(${state.currentX + 12}px, ${state.currentY + 12}px, 0)`,
   }
-
-  const rootReqs: SavedRequestSpec[] = []
-  for (const req of filteredRequests.value) {
-    const dir = normalizeDir(req.directory_path)
-    if (!dir) {
-      rootReqs.push(req)
-    } else {
-      const bucket = dirMap.get(dir) ?? []
-      bucket.push(req)
-      dirMap.set(dir, bucket)
-    }
-  }
-
-  const groups: RequestDirectoryGroup[] = []
-  const sortedDirs = [...dirMap.keys()].sort((a, b) => a.localeCompare(b))
-  for (const dirPath of sortedDirs) {
-    const items = dirMap.get(dirPath) ?? []
-    items.sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
-    groups.push({
-      dirPath,
-      label: dirPath,
-      isRoot: false,
-      requests: items,
-    })
-  }
-
-  if (rootReqs.length > 0 || (groups.length === 0 && !isFiltering && requests.activeRequests.length > 0)) {
-    rootReqs.sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name))
-    groups.push({
-      dirPath: '',
-      label: t('workbench.ungroupedRequests'),
-      isRoot: true,
-      requests: rootReqs,
-    })
-  }
-
-  return groups
 })
+
+const dirActionMenuStyle = computed<Record<string, string> | undefined>(() => {
+  const menu = dirActionMenu.value
+  if (!menu) return undefined
+  return {
+    top: `${menu.top}px`,
+    left: `${menu.left}px`,
+  }
+})
+
+const requestActionMenuStyle = computed<Record<string, string> | undefined>(() => {
+  const menu = requestActionMenu.value
+  if (!menu) return undefined
+  return {
+    top: `${menu.top}px`,
+    left: `${menu.left}px`,
+  }
+})
+
+function rowIndentStyle(depth: number): Record<string, string> {
+  return { paddingLeft: `${6 + depth * 14}px` }
+}
 
 function isDirCollapsed(dirKey: string): boolean {
   return Boolean(collapsedDirs[dirKey])
 }
 
 function toggleDir(dirKey: string): void {
+  if (suppressNextClick) return
   collapsedDirs[dirKey] = !collapsedDirs[dirKey]
+}
+
+function expandDirAndAncestors(dirPath: string): void {
+  let cursor = normalizeDirectoryPath(dirPath)
+  while (cursor) {
+    collapsedDirs[cursor] = false
+    cursor = parentDirectoryPath(cursor)
+  }
+}
+
+function migrateCollapsedDirKeys(oldPrefix: string, newPrefix: string): void {
+  const oldNorm = normalizeDirectoryPath(oldPrefix)
+  const newNorm = normalizeDirectoryPath(newPrefix)
+  if (!oldNorm || !newNorm || oldNorm === newNorm) return
+
+  const updates: Array<[string, boolean]> = []
+  for (const key of Object.keys(collapsedDirs)) {
+    if (key === '__root__') continue
+    if (isSameOrDescendantDir(key, oldNorm)) {
+      const nextKey = key === oldNorm ? newNorm : `${newNorm}${key.slice(oldNorm.length)}`
+      updates.push([nextKey, collapsedDirs[key]])
+      delete collapsedDirs[key]
+    }
+  }
+  for (const [key, val] of updates) {
+    collapsedDirs[key] = val
+  }
 }
 
 function isRequestActive(req: SavedRequestSpec): boolean {
@@ -242,23 +374,118 @@ function isRequestActive(req: SavedRequestSpec): boolean {
 }
 
 function handleSelectRequest(req: SavedRequestSpec): void {
+  if (suppressNextClick) return
   if (!workspace.activeWorkspaceId) return
   workbench.setActiveModule('api_caller')
   tabs.openRequestTab(workspace.activeWorkspaceId, req)
 }
 
+function toggleCreateMenu(): void {
+  closeDirActionMenu()
+  closeRequestActionMenu()
+  createMenuOpen.value = !createMenuOpen.value
+  if (!createMenuOpen.value) {
+    protocolSubmenuOpen.value = false
+  }
+}
+
+function closeCreateMenu(): void {
+  createMenuOpen.value = false
+  protocolSubmenuOpen.value = false
+}
+
+function closeDirActionMenu(): void {
+  dirActionMenu.value = null
+  dirActionSubmenuOpen.value = false
+}
+
+function closeRequestActionMenu(): void {
+  requestActionMenu.value = null
+}
+
+function closeAllRowMenus(): void {
+  closeDirActionMenu()
+  closeRequestActionMenu()
+}
+
+function isDirMenuOpen(dirPath: string, isRoot: boolean): boolean {
+  const menu = dirActionMenu.value
+  if (!menu) return false
+  return menu.isRoot === isRoot && menu.dirPath === dirPath
+}
+
+function isRequestMenuOpen(requestId: string): boolean {
+  return requestActionMenu.value?.request.id === requestId
+}
+
+function toggleDirActionMenu(dirPath: string, isRoot: boolean, event: MouseEvent): void {
+  closeCreateMenu()
+  closeRequestActionMenu()
+  if (isDirMenuOpen(dirPath, isRoot)) {
+    closeDirActionMenu()
+    return
+  }
+  const triggerEl = event.currentTarget as HTMLElement | null
+  if (!triggerEl) return
+  const rect = triggerEl.getBoundingClientRect()
+  const estHeight = 184
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - DIR_MENU_WIDTH_PX - 12))
+  const top =
+    rect.bottom + 4 + estHeight > window.innerHeight
+      ? Math.max(8, rect.top - estHeight - 4)
+      : rect.bottom + 4
+  dirActionSubmenuOpen.value = false
+  dirActionMenu.value = { dirPath, isRoot, top, left }
+}
+
+function toggleRequestActionMenu(req: SavedRequestSpec, event: MouseEvent): void {
+  closeCreateMenu()
+  closeDirActionMenu()
+  if (isRequestMenuOpen(req.id)) {
+    closeRequestActionMenu()
+    return
+  }
+  const triggerEl = event.currentTarget as HTMLElement | null
+  if (!triggerEl) return
+  const rect = triggerEl.getBoundingClientRect()
+  const estHeight = 120
+  const left = Math.max(8, Math.min(rect.left, window.innerWidth - DIR_MENU_WIDTH_PX - 12))
+  const top =
+    rect.bottom + 4 + estHeight > window.innerHeight
+      ? Math.max(8, rect.top - estHeight - 4)
+      : rect.bottom + 4
+  requestActionMenu.value = { request: req, top, left }
+}
+
 function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
-  newRequestMenuOpen.value = false
+  closeCreateMenu()
+  closeAllRowMenus()
   if (!workspace.activeWorkspaceId) return
-  const normalizedDir = normalizeDir(directoryPath)
+  let normalizedDir = normalizeDirectoryPath(directoryPath)
+  if (!normalizedDir) {
+    const defaultRootName = normalizeDirectoryPath(t('workbench.ungroupedRequests'))
+    const hasRealRootNamedDir =
+      Boolean(defaultRootName) &&
+      requests.activeDirectories.some((d) => normalizeDirectoryPath(d) === defaultRootName)
+    const hasVirtualRootReqs = requests.activeRequests.some(
+      (r) => normalizeDirectoryPath(r.directory_path) === '',
+    )
+    if (hasRealRootNamedDir && !hasVirtualRootReqs) {
+      normalizedDir = defaultRootName
+    }
+  }
   const draft = requests.createDefaultSavedRequest(protocol, normalizedDir)
   const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
   if (draft.url.includes('127.0.0.1:9000')) {
     draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
   }
-  const inserted = requests.upsertRequest(draft)
+  const inserted = requests.upsertRequest(draft, { markContentDirty: false })
   if (inserted) {
-    collapsedDirs[normalizedDir || '__root__'] = false
+    if (normalizedDir) {
+      expandDirAndAncestors(normalizedDir)
+    } else {
+      collapsedDirs['__root__'] = false
+    }
     if (protocolFilter.value !== 'all' && protocolFilter.value !== protocol) {
       protocolFilter.value = 'all'
     }
@@ -269,25 +496,56 @@ function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
       remoteMatchedRequestIds.value = null
     }
     workbench.setActiveModule('api_caller')
-    const opened = tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
-    tabs.markTabDirty(opened.id, true)
+    tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+    void autoSaveTree()
     void nextTick(() => {
       sidebarTreeRef.value?.querySelector('.api-row.is-active')?.scrollIntoView({ block: 'nearest' })
     })
   }
 }
 
+function handleCreateDirectory(parentPath = ''): void {
+  closeCreateMenu()
+  closeAllRowMenus()
+  if (!workspace.activeWorkspaceId) return
+  const nextPath = generateUniqueDirectoryPath(
+    requests.activeDirectories,
+    requests.activeRequests,
+    parentPath,
+    t('workbench.defaultFolderName'),
+  )
+  const added = requests.addDirectory(nextPath)
+  if (added) {
+    expandDirAndAncestors(nextPath)
+    if (protocolFilter.value !== 'all') {
+      protocolFilter.value = 'all'
+    }
+    if (searchQuery.value.trim()) {
+      searchSeq += 1
+      searchQuery.value = ''
+      debouncedQuery.value = ''
+      remoteMatchedRequestIds.value = null
+    }
+    clearSidebarError()
+    void autoSaveTree()
+  } else {
+    showSidebarError(t('workbench.dirConflictError'))
+  }
+}
+
 function handleDuplicateRequest(req: SavedRequestSpec): void {
+  closeRequestActionMenu()
   if (!workspace.activeWorkspaceId) return
   const copy = requests.duplicateRequest(req.id)
   if (copy) {
     workbench.setActiveModule('api_caller')
-    const opened = tabs.openRequestTab(workspace.activeWorkspaceId, copy)
-    tabs.markTabDirty(opened.id, true)
+    tabs.openRequestTab(workspace.activeWorkspaceId, copy)
+    void autoSaveTree()
   }
 }
 
 function handleDeleteRequest(req: SavedRequestSpec): void {
+  closeRequestActionMenu()
   const deleted = requests.deleteRequest(req.id)
   if (deleted) {
     const matching = tabs.tabs.filter(
@@ -299,22 +557,121 @@ function handleDeleteRequest(req: SavedRequestSpec): void {
     for (const tab of matching) {
       tabs.closeTab(tab.id)
     }
+    void autoSaveTree()
   }
 }
 
-function handleCommitNewDir(): void {
-  const trimmed = normalizeDir(newDirPath.value)
-  if (trimmed) {
-    requests.addDirectory(trimmed)
-    collapsedDirs[trimmed] = false
+function startRenameRequest(req: SavedRequestSpec): void {
+  closeRequestActionMenu()
+  renamingDirPath.value = null
+  renamingRequestId.value = req.id
+  renameRequestInput.value = req.name || ''
+  void nextTick(() => {
+    renameRequestInputRef.value?.focus()
+    renameRequestInputRef.value?.select()
+  })
+}
+
+function cancelRenameRequest(): void {
+  renamingRequestId.value = null
+  renameRequestInput.value = ''
+}
+
+function commitRenameRequest(reqId: string): void {
+  const updated = requests.renameRequest(reqId, renameRequestInput.value)
+  if (updated && workspace.activeWorkspaceId) {
+    tabs.syncTabFromRequest(updated.id, updated, workspace.activeWorkspaceId)
+    void autoSaveTree()
   }
-  newDirPath.value = ''
-  creatingDir.value = false
+  cancelRenameRequest()
+}
+
+function handleDuplicateDirRow(dirPath: string, isRoot: boolean): void {
+  closeDirActionMenu()
+  const res = isRoot
+    ? requests.duplicateRootDirectory(
+        t('workbench.ungroupedRequests'),
+        t('workbench.folderCopySuffix'),
+      )
+    : requests.duplicateDirectory(dirPath, t('workbench.folderCopySuffix'))
+  if (res.ok && res.newDirPath) {
+    expandDirAndAncestors(res.newDirPath)
+    clearSidebarError()
+    void autoSaveTree()
+  }
+}
+
+function handleCreateSubdirInRoot(): void {
+  closeCreateMenu()
+  closeAllRowMenus()
+  if (!workspace.activeWorkspaceId) return
+  const mat = requests.materializeRootDirectory(t('workbench.ungroupedRequests'), {
+    autoDeduplicate: true,
+  })
+  if (!mat.ok || !mat.dirPath) {
+    showSidebarError(t('workbench.dirConflictError'))
+    return
+  }
+  collapsedDirs[mat.dirPath] = Boolean(collapsedDirs['__root__'])
+  delete collapsedDirs['__root__']
+  handleCreateDirectory(mat.dirPath)
+}
+
+function closeTabsForRequestIds(removedIds: string[]): void {
+  if (removedIds.length === 0) return
+  const idSet = new Set(removedIds)
+  const matching = tabs.tabs.filter(
+    (tab) =>
+      tab.kind === 'saved_request' &&
+      tab.workspaceId === workspace.activeWorkspaceId &&
+      Boolean(tab.requestId && idSet.has(tab.requestId)),
+  )
+  for (const tab of matching) {
+    tabs.closeTab(tab.id)
+  }
+}
+
+function startRenameRootDir(): void {
+  closeDirActionMenu()
+  renamingDirPath.value = '__root__'
+  renameDirInput.value = t('workbench.ungroupedRequests')
+  void nextTick(() => {
+    renameDirInputRef.value?.focus()
+    renameDirInputRef.value?.select()
+  })
+}
+
+function commitRenameRootDir(): void {
+  const rawNextLeaf = renameDirInput.value.trim()
+  if (!rawNextLeaf || rawNextLeaf === t('workbench.ungroupedRequests')) {
+    cancelRenameDir()
+    return
+  }
+  if (rawNextLeaf.includes('/') || rawNextLeaf.includes('\\')) {
+    showSidebarError(t('workbench.dirConflictError'))
+    return
+  }
+  const res = requests.materializeRootDirectory(rawNextLeaf)
+  if (res.ok && res.dirPath) {
+    collapsedDirs[res.dirPath] = false
+    delete collapsedDirs['__root__']
+    clearSidebarError()
+    cancelRenameDir()
+    void autoSaveTree()
+  } else {
+    showSidebarError(t('workbench.dirConflictError'))
+  }
 }
 
 function startRenameDir(dirPath: string): void {
+  closeDirActionMenu()
+  renamingRequestId.value = null
   renamingDirPath.value = dirPath
-  renameDirInput.value = dirPath
+  renameDirInput.value = leafDirectoryName(dirPath)
+  void nextTick(() => {
+    renameDirInputRef.value?.focus()
+    renameDirInputRef.value?.select()
+  })
 }
 
 function cancelRenameDir(): void {
@@ -323,16 +680,61 @@ function cancelRenameDir(): void {
 }
 
 function commitRenameDir(oldDirPath: string): void {
-  const next = normalizeDir(renameDirInput.value)
-  if (next && next !== oldDirPath) {
-    requests.renameDirectory(oldDirPath, next)
-    collapsedDirs[next] = false
+  const rawNextLeaf = renameDirInput.value.trim()
+  if (!rawNextLeaf) {
+    cancelRenameDir()
+    return
   }
-  cancelRenameDir()
+  if (rawNextLeaf.includes('/') || rawNextLeaf.includes('\\')) {
+    showSidebarError(t('workbench.dirConflictError'))
+    return
+  }
+  const parent = parentDirectoryPath(oldDirPath)
+  const nextPath = normalizeDirectoryPath(parent ? `${parent}/${rawNextLeaf}` : rawNextLeaf)
+  if (!nextPath || nextPath === oldDirPath) {
+    cancelRenameDir()
+    return
+  }
+  const renamed = requests.renameDirectory(oldDirPath, nextPath)
+  if (renamed) {
+    migrateCollapsedDirKeys(oldDirPath, nextPath)
+    collapsedDirs[nextPath] = false
+    clearSidebarError()
+    cancelRenameDir()
+    void autoSaveTree()
+  } else {
+    showSidebarError(t('workbench.dirConflictError'))
+  }
 }
 
-function handleDeleteDir(dirPath: string): void {
-  requests.deleteDirectory(dirPath)
+function handleDeleteDirRow(dirPath: string, isRoot: boolean): void {
+  closeDirActionMenu()
+  const row = flattenedRows.value.find((item) =>
+    isRoot ? item.kind === 'root_group' : item.kind === 'dir' && item.dirPath === dirPath,
+  )
+  const count = row && (row.kind === 'dir' || row.kind === 'root_group') ? row.totalRequestCount : 0
+  const displayName = isRoot ? t('workbench.ungroupedRequests') : leafDirectoryName(dirPath)
+  if (
+    count > 0 &&
+    typeof window !== 'undefined' &&
+    !window.confirm(t('workbench.confirmDeleteFolderWithRequests', { name: displayName, n: count }))
+  ) {
+    return
+  }
+  const removedIds = isRoot
+    ? requests.deleteRootRequests()
+    : requests.deleteDirectoryWithRequests(dirPath)
+  closeTabsForRequestIds(removedIds)
+  if (isRoot) {
+    delete collapsedDirs['__root__']
+  } else {
+    for (const key of Object.keys(collapsedDirs)) {
+      if (key !== '__root__' && isSameOrDescendantDir(key, dirPath)) {
+        delete collapsedDirs[key]
+      }
+    }
+  }
+  void autoSaveTree()
 }
 
 function handleCopyFromMockApis(): void {
@@ -346,9 +748,9 @@ function handleCopyFromMockApis(): void {
 }
 
 async function handleOpenFolderQuick(): Promise<void> {
-  sidebarError.value = ''
+  clearSidebarError()
   if (!isTauriRuntime()) {
-    sidebarError.value = t('workbench.browserPreviewPickFolderHint')
+    showSidebarError(t('workbench.browserPreviewPickFolderHint'), 0)
     return
   }
   if (
@@ -368,11 +770,458 @@ async function handleOpenFolderQuick(): Promise<void> {
         tabs.closeWorkspaceTabs(prevWorkspaceId)
       }
     } else if (workspace.lastError) {
-      sidebarError.value = formatHostError(workspace.lastError, workbench.locale)
+      showSidebarError(formatHostError(workspace.lastError, workbench.locale), 0)
     }
   } catch (err: unknown) {
-    sidebarError.value = formatHostError(err, workbench.locale)
+    showSidebarError(formatHostError(err, workbench.locale), 0)
   }
+}
+
+// =============================================================================
+// Pointer-Event Drag-and-Drop (WKWebView-safe, zero text-selection bleed)
+// =============================================================================
+
+function clearHoverExpandTimer(): void {
+  if (hoverExpandTimer) {
+    clearTimeout(hoverExpandTimer)
+    hoverExpandTimer = null
+  }
+  hoverExpandDirKey = null
+}
+
+function scheduleHoverExpand(dirPath: string): void {
+  if (!dirPath || !isDirCollapsed(dirPath)) {
+    clearHoverExpandTimer()
+    return
+  }
+  if (hoverExpandDirKey === dirPath) return
+  clearHoverExpandTimer()
+  hoverExpandDirKey = dirPath
+  hoverExpandTimer = setTimeout(() => {
+    collapsedDirs[dirPath] = false
+    hoverExpandTimer = null
+    hoverExpandDirKey = null
+  }, HOVER_EXPAND_MS)
+}
+
+function detachDragListeners(): void {
+  window.removeEventListener('pointermove', onTreePointerMove)
+  window.removeEventListener('pointerup', onTreePointerUp)
+  window.removeEventListener('pointercancel', cancelTreeDrag)
+  window.removeEventListener('keydown', onDragKeyDown)
+  window.removeEventListener('blur', cancelTreeDrag)
+}
+
+function cancelTreeDrag(): void {
+  clearHoverExpandTimer()
+  detachDragListeners()
+  document.body.classList.remove(BODY_DRAGGING_CLASS)
+  dragState.value = null
+  dropTarget.value = null
+}
+
+function onDragKeyDown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelTreeDrag()
+  }
+}
+
+function isInteractiveDragOrigin(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  return Boolean(target.closest('button, input, select, textarea, a, .row-actions'))
+}
+
+function preventRowSelection(event: MouseEvent): void {
+  if (event.button !== 0) return
+  if (isInteractiveDragOrigin(event.target)) return
+  event.preventDefault()
+}
+
+function startRowPointerDrag(row: FlattenedTreeRow, event: PointerEvent): void {
+  if (
+    event.button !== 0 ||
+    isFiltering.value ||
+    renamingDirPath.value !== null ||
+    renamingRequestId.value !== null
+  ) {
+    return
+  }
+  if (row.kind !== 'dir' && row.kind !== 'root_group' && row.kind !== 'request') return
+  if (isInteractiveDragOrigin(event.target)) return
+
+  event.preventDefault()
+  window.getSelection()?.removeAllRanges()
+  closeCreateMenu()
+  closeAllRowMenus()
+  clearHoverExpandTimer()
+
+  if (row.kind === 'dir') {
+    dragState.value = {
+      kind: 'dir',
+      isRoot: false,
+      dirPath: row.dirPath,
+      requestId: '',
+      label: row.name,
+      badgeLabel: '',
+      badgeTone: '',
+      startX: event.clientX,
+      startY: event.clientY,
+      currentX: event.clientX,
+      currentY: event.clientY,
+      active: false,
+    }
+  } else if (row.kind === 'root_group') {
+    dragState.value = {
+      kind: 'dir',
+      isRoot: true,
+      dirPath: '__root__',
+      requestId: '',
+      label: row.label,
+      badgeLabel: '',
+      badgeTone: '',
+      startX: event.clientX,
+      startY: event.clientY,
+      currentX: event.clientX,
+      currentY: event.clientY,
+      active: false,
+    }
+  } else {
+    const badge = protocolDisplayBadge(row.request.protocol, row.request.method)
+    dragState.value = {
+      kind: 'request',
+      isRoot: false,
+      dirPath: row.dirPath,
+      requestId: row.request.id,
+      label: row.request.name || row.request.url || row.request.id,
+      badgeLabel: badge.label,
+      badgeTone: badge.tone,
+      startX: event.clientX,
+      startY: event.clientY,
+      currentX: event.clientX,
+      currentY: event.clientY,
+      active: false,
+    }
+  }
+
+  window.addEventListener('pointermove', onTreePointerMove)
+  window.addEventListener('pointerup', onTreePointerUp)
+  window.addEventListener('pointercancel', cancelTreeDrag)
+  window.addEventListener('keydown', onDragKeyDown)
+  window.addEventListener('blur', cancelTreeDrag)
+}
+
+function computeDropTargetAt(clientX: number, clientY: number, state: TreeDragPayload): TreeDropTarget | null {
+  const treeEl = sidebarTreeRef.value
+  if (!treeEl) return null
+
+  const hitEl = document.elementFromPoint(clientX, clientY)
+  if (!hitEl || !treeEl.contains(hitEl)) {
+    return null
+  }
+
+  const rowEl = hitEl.closest('[data-tree-kind]') as HTMLElement | null
+  if (!rowEl) {
+    return { kind: 'root', dirPath: '', requestId: '', position: 'inside', invalid: false }
+  }
+
+  const kind = rowEl.dataset.treeKind
+  const rect = rowEl.getBoundingClientRect()
+  const relY = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5
+
+  if (kind === 'root-dropzone') {
+    return { kind: 'root', dirPath: '', requestId: '', position: 'inside', invalid: false }
+  }
+
+  if (kind === 'root-group') {
+    if (state.kind === 'dir') {
+      const position: 'before' | 'inside' | 'after' =
+        relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'inside'
+      return {
+        kind: 'root_group',
+        dirPath: '__root__',
+        requestId: '',
+        position,
+        invalid: state.isRoot,
+      }
+    }
+    return { kind: 'root_group', dirPath: '__root__', requestId: '', position: 'inside', invalid: false }
+  }
+
+  if (kind === 'dir') {
+    const targetDirPath = rowEl.dataset.dirPath ?? ''
+    if (state.kind === 'dir') {
+      const position: 'before' | 'inside' | 'after' =
+        relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'inside'
+      const invalid = !state.isRoot && isSameOrDescendantDir(targetDirPath, state.dirPath)
+      return { kind: 'dir', dirPath: targetDirPath, requestId: '', position, invalid }
+    }
+    return { kind: 'dir', dirPath: targetDirPath, requestId: '', position: 'inside', invalid: false }
+  }
+
+  if (kind === 'request') {
+    const targetReqId = rowEl.dataset.requestId ?? ''
+    const targetDirPath = rowEl.dataset.dirPath ?? ''
+    if (state.kind === 'request') {
+      if (targetReqId === state.requestId) return null
+      const position: 'before' | 'after' = relY < 0.5 ? 'before' : 'after'
+      return { kind: 'request', dirPath: targetDirPath, requestId: targetReqId, position, invalid: false }
+    }
+    if (!targetDirPath) {
+      return {
+        kind: 'root_group',
+        dirPath: '__root__',
+        requestId: '',
+        position: 'inside',
+        invalid: state.isRoot,
+      }
+    }
+    const invalid = !state.isRoot && isSameOrDescendantDir(targetDirPath, state.dirPath)
+    return { kind: 'dir', dirPath: targetDirPath, requestId: '', position: 'inside', invalid }
+  }
+
+  return { kind: 'root', dirPath: '', requestId: '', position: 'inside', invalid: false }
+}
+
+function autoScrollTree(clientY: number): void {
+  const treeEl = sidebarTreeRef.value
+  if (!treeEl) return
+  const rect = treeEl.getBoundingClientRect()
+  if (clientY < rect.top + AUTO_SCROLL_EDGE_PX) {
+    treeEl.scrollTop -= AUTO_SCROLL_STEP_PX
+  } else if (clientY > rect.bottom - AUTO_SCROLL_EDGE_PX) {
+    treeEl.scrollTop += AUTO_SCROLL_STEP_PX
+  }
+}
+
+function onTreePointerMove(event: PointerEvent): void {
+  const state = dragState.value
+  if (!state) return
+
+  const dx = event.clientX - state.startX
+  const dy = event.clientY - state.startY
+  if (!state.active) {
+    if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return
+    state.active = true
+    window.getSelection()?.removeAllRanges()
+    document.body.classList.add(BODY_DRAGGING_CLASS)
+  }
+
+  state.currentX = event.clientX
+  state.currentY = event.clientY
+  autoScrollTree(event.clientY)
+
+  const target = computeDropTargetAt(event.clientX, event.clientY, state)
+  dropTarget.value = target
+
+  if (
+    target &&
+    (target.kind === 'dir' || target.kind === 'root_group') &&
+    target.position === 'inside' &&
+    !target.invalid
+  ) {
+    scheduleHoverExpand(target.dirPath)
+  } else {
+    clearHoverExpandTimer()
+  }
+}
+
+function onTreePointerUp(): void {
+  const state = dragState.value
+  const target = dropTarget.value
+  const wasActive = Boolean(state?.active)
+
+  clearHoverExpandTimer()
+  detachDragListeners()
+  document.body.classList.remove(BODY_DRAGGING_CLASS)
+  dragState.value = null
+  dropTarget.value = null
+
+  if (!wasActive || !state) return
+
+  suppressNextClick = true
+  if (suppressClickTimer) clearTimeout(suppressClickTimer)
+  suppressClickTimer = setTimeout(() => {
+    suppressNextClick = false
+    suppressClickTimer = null
+  }, 0)
+
+  if (!target) return
+  if (target.invalid) {
+    if (state.kind === 'dir' && !state.isRoot) {
+      showSidebarError(t('workbench.dirMoveCycleError'))
+    }
+    return
+  }
+
+  if (state.kind === 'request') {
+    if (target.kind === 'root' || target.kind === 'root_group') {
+      const moved = requests.moveRequest(state.requestId, '')
+      if (moved) {
+        collapsedDirs['__root__'] = false
+        void autoSaveTree()
+      }
+    } else if (target.kind === 'dir') {
+      const moved = requests.moveRequest(state.requestId, target.dirPath)
+      if (moved) {
+        expandDirAndAncestors(target.dirPath)
+        void autoSaveTree()
+      }
+    } else if (target.kind === 'request') {
+      const pos: 'before' | 'after' = target.position === 'before' ? 'before' : 'after'
+      const moved = requests.moveRequest(state.requestId, target.dirPath, {
+        requestId: target.requestId,
+        position: pos,
+      })
+      if (moved) {
+        if (target.dirPath) {
+          expandDirAndAncestors(target.dirPath)
+        } else {
+          collapsedDirs['__root__'] = false
+        }
+        void autoSaveTree()
+      }
+    }
+    return
+  }
+
+  if (state.kind === 'dir') {
+    if (state.isRoot) {
+      if (target.kind === 'root' || target.kind === 'root_group') {
+        return
+      }
+      if (target.kind === 'dir') {
+        const destParent =
+          target.position === 'inside' ? target.dirPath : parentDirectoryPath(target.dirPath)
+        const anchor =
+          target.position === 'inside'
+            ? undefined
+            : { dirPath: target.dirPath, position: target.position }
+        const res = requests.moveRootDirectory(
+          t('workbench.ungroupedRequests'),
+          destParent,
+          anchor,
+        )
+        if (res.ok && res.newPath) {
+          collapsedDirs[res.newPath] = Boolean(collapsedDirs['__root__'])
+          delete collapsedDirs['__root__']
+          if (destParent) {
+            expandDirAndAncestors(destParent)
+          }
+          clearSidebarError()
+          void autoSaveTree()
+        } else if (res.reason === 'conflict') {
+          showSidebarError(t('workbench.dirConflictError'))
+        }
+      }
+      return
+    }
+
+    if (target.kind === 'root_group') {
+      const mat = requests.materializeRootDirectory(t('workbench.ungroupedRequests'), {
+        autoDeduplicate: true,
+      })
+      if (!mat.ok || !mat.dirPath) {
+        showSidebarError(t('workbench.dirConflictError'))
+        return
+      }
+      collapsedDirs[mat.dirPath] = Boolean(collapsedDirs['__root__'])
+      delete collapsedDirs['__root__']
+      const destParent = target.position === 'inside' ? mat.dirPath : ''
+      const anchor =
+        target.position === 'inside'
+          ? undefined
+          : { dirPath: mat.dirPath, position: target.position }
+      const res = requests.moveDirectory(state.dirPath, destParent, anchor)
+      if (res.ok && res.newPath) {
+        if (res.reason !== 'noop') {
+          migrateCollapsedDirKeys(state.dirPath, res.newPath)
+          if (target.position === 'inside') {
+            expandDirAndAncestors(mat.dirPath)
+          }
+          clearSidebarError()
+        }
+      } else if (res.reason === 'cycle') {
+        showSidebarError(t('workbench.dirMoveCycleError'))
+      } else if (res.reason === 'conflict') {
+        showSidebarError(t('workbench.dirConflictError'))
+      }
+      void autoSaveTree()
+      return
+    }
+
+    let destParent = ''
+    let anchor: { dirPath: string; position: 'before' | 'after' } | undefined
+    if (target.kind === 'root') {
+      destParent = ''
+    } else if (target.kind === 'dir') {
+      if (target.position === 'inside') {
+        destParent = target.dirPath
+      } else {
+        destParent = parentDirectoryPath(target.dirPath)
+        anchor = { dirPath: target.dirPath, position: target.position }
+      }
+    }
+
+    const res = requests.moveDirectory(state.dirPath, destParent, anchor)
+    if (res.ok && res.newPath) {
+      if (res.reason !== 'noop') {
+        migrateCollapsedDirKeys(state.dirPath, res.newPath)
+        if (destParent) {
+          expandDirAndAncestors(destParent)
+        }
+        clearSidebarError()
+        void autoSaveTree()
+      }
+    } else if (res.reason === 'cycle') {
+      showSidebarError(t('workbench.dirMoveCycleError'))
+    } else if (res.reason === 'conflict') {
+      showSidebarError(t('workbench.dirConflictError'))
+    }
+  }
+}
+
+function isRowDraggingSource(row: FlattenedTreeRow): boolean {
+  const state = dragState.value
+  if (!state || !state.active) return false
+  if (row.kind === 'dir' && state.kind === 'dir' && !state.isRoot) {
+    return isSameOrDescendantDir(row.dirPath, state.dirPath)
+  }
+  if (row.kind === 'root_group' && state.kind === 'dir' && state.isRoot) {
+    return true
+  }
+  if (row.kind === 'request' && state.kind === 'request') {
+    return row.request.id === state.requestId
+  }
+  return false
+}
+
+function getRowDropClasses(row: FlattenedTreeRow): Record<string, boolean> {
+  const target = dropTarget.value
+  if (!target) return {}
+  if (row.kind === 'dir' && target.kind === 'dir' && target.dirPath === row.dirPath) {
+    return {
+      'is-drop-before': !target.invalid && target.position === 'before',
+      'is-drop-after': !target.invalid && target.position === 'after',
+      'is-drop-inside': !target.invalid && target.position === 'inside',
+      'is-drop-invalid': target.invalid,
+    }
+  }
+  if (row.kind === 'root_group' && target.kind === 'root_group') {
+    return {
+      'is-drop-before': !target.invalid && target.position === 'before',
+      'is-drop-after': !target.invalid && target.position === 'after',
+      'is-drop-inside': !target.invalid && target.position === 'inside',
+      'is-drop-invalid': target.invalid,
+    }
+  }
+  if (row.kind === 'request' && target.kind === 'request' && target.requestId === row.request.id) {
+    return {
+      'is-drop-before': target.position === 'before',
+      'is-drop-after': target.position === 'after',
+    }
+  }
+  return {}
 }
 
 // Resizable Sidebar Handle
@@ -402,17 +1251,40 @@ function onResizeEnd(): void {
 function handleDocumentClick(event: MouseEvent): void {
   const target = event.target as Node | null
   if (
-    newRequestMenuOpen.value &&
-    newRequestMenuRef.value &&
+    createMenuOpen.value &&
+    createMenuRef.value &&
     target &&
-    !newRequestMenuRef.value.contains(target)
+    !createMenuRef.value.contains(target)
   ) {
-    newRequestMenuOpen.value = false
+    closeCreateMenu()
+  }
+  if (dirActionMenu.value && target) {
+    const insideMenu = dirActionMenuRef.value?.contains(target) ?? false
+    const onTrigger = target instanceof Element && Boolean(target.closest('[data-dir-menu-trigger]'))
+    if (!insideMenu && !onTrigger) {
+      closeDirActionMenu()
+    }
+  }
+  if (requestActionMenu.value && target) {
+    const insideMenu = requestActionMenuRef.value?.contains(target) ?? false
+    const onTrigger = target instanceof Element && Boolean(target.closest('[data-req-menu-trigger]'))
+    if (!insideMenu && !onTrigger) {
+      closeRequestActionMenu()
+    }
+  }
+}
+
+function handleDocumentKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    if (createMenuOpen.value) closeCreateMenu()
+    if (dirActionMenu.value) closeDirActionMenu()
+    if (requestActionMenu.value) closeRequestActionMenu()
   }
 }
 
 onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
+  document.addEventListener('keydown', handleDocumentKeydown)
 })
 
 const AUTO_HEADER_SKIP = new Set(['host', 'content-length', 'simmock-request-id'])
@@ -485,6 +1357,8 @@ async function loadHistory(): Promise<void> {
 
 watch(sidebarView, (view) => {
   if (view === 'history') {
+    closeCreateMenu()
+    closeAllRowMenus()
     void loadHistory()
   }
 })
@@ -598,11 +1472,11 @@ function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
     draft.body_mode = normalizeBodyMode(inferBodyModeFromContentType(snap.contentType))
     draft.body_text = snap.bodyPreview
   }
-  const inserted = requests.upsertRequest(draft)
+  const inserted = requests.upsertRequest(draft, { markContentDirty: false })
   if (inserted) {
     workbench.setActiveModule('api_caller')
-    const opened = tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
-    tabs.markTabDirty(opened.id, true)
+    tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
+    void autoSaveTree()
   }
 }
 
@@ -629,7 +1503,12 @@ async function handleClearHistory(): Promise<void> {
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
   if (historyDebounceTimer) clearTimeout(historyDebounceTimer)
+  if (errorTimer) clearTimeout(errorTimer)
+  if (suppressClickTimer) clearTimeout(suppressClickTimer)
+  cancelTreeDrag()
+  document.body.classList.remove(BODY_DRAGGING_CLASS)
   document.removeEventListener('mousedown', handleDocumentClick)
+  document.removeEventListener('keydown', handleDocumentKeydown)
   document.removeEventListener('mousemove', onResizeMove)
   document.removeEventListener('mouseup', onResizeEnd)
 })
@@ -638,6 +1517,7 @@ onBeforeUnmount(() => {
 <template>
   <aside
     class="collection-sidebar"
+    :class="{ 'has-open-menu': createMenuOpen }"
     :style="{ width: `${workbench.sidebarWidth}px` }"
     data-testid="request-collection-sidebar"
   >
@@ -690,104 +1570,136 @@ onBeforeUnmount(() => {
       </div>
 
       <template v-if="sidebarView === 'collections'">
-
-      <div class="search-box">
-        <Search :size="13" class="search-icon" />
-        <input
-          v-model="searchQuery"
-          type="text"
-          class="search-input"
-          :disabled="!workspace.activeWorkspaceId"
-          :placeholder="t('workbench.filterRequestsPlaceholder')"
-        />
-        <button
-          v-if="searchQuery"
-          type="button"
-          class="search-clear"
-          @click="searchQuery = ''"
-        >
-          <X :size="12" />
-        </button>
-      </div>
-
-      <div class="header-actions">
-        <div ref="newRequestMenuRef" class="new-api-anchor">
-          <button
-            type="button"
-            class="sm-btn sm-btn--primary sm-btn--sm"
-            :disabled="!workspace.activeWorkspaceId"
-            @click="newRequestMenuOpen = !newRequestMenuOpen"
-          >
-            <Plus :size="13" />
-            <span>{{ t('workbench.newRequest') }}</span>
-            <ChevronDown :size="12" />
-          </button>
-
-          <div v-if="newRequestMenuOpen" class="new-api-menu" role="menu">
+        <div class="search-action-row">
+          <div class="search-box">
+            <Search :size="13" class="search-icon" />
+            <input
+              v-model="searchQuery"
+              type="text"
+              class="search-input"
+              :disabled="!workspace.activeWorkspaceId"
+              :placeholder="t('workbench.filterRequestsPlaceholder')"
+            />
             <button
-              v-for="opt in protocolCreateOptions"
-              :key="opt.protocol"
+              v-if="searchQuery"
               type="button"
-              class="new-api-menu-item"
-              role="menuitem"
-              @click="handleCreateRequest(opt.protocol)"
+              class="search-clear"
+              @click="searchQuery = ''"
             >
-              <span
-                class="sm-proto-badge sm-proto-badge--sm"
-                :class="`sm-proto-badge--${protocolDisplayBadge(opt.protocol).tone}`"
-              >
-                {{ opt.badge }}
-              </span>
-              <span>{{ t(opt.labelKey) }}</span>
+              <X :size="12" />
             </button>
+          </div>
+
+          <div ref="createMenuRef" class="create-menu-anchor">
+            <button
+              type="button"
+              class="search-add-btn"
+              :class="{ 'is-open': createMenuOpen }"
+              :disabled="!workspace.activeWorkspaceId"
+              :title="t('workbench.createAction')"
+              :aria-label="t('workbench.createAction')"
+              :aria-expanded="createMenuOpen"
+              aria-haspopup="menu"
+              data-testid="sidebar-create-btn"
+              @click="toggleCreateMenu"
+            >
+              <Plus :size="13" />
+            </button>
+
+            <div v-if="createMenuOpen" class="create-menu" role="menu">
+              <div
+                class="create-menu-sub-anchor"
+                @mouseenter="protocolSubmenuOpen = true"
+                @mouseleave="protocolSubmenuOpen = false"
+                @focusin="protocolSubmenuOpen = true"
+                @focusout="
+                  (e) => {
+                    const next = e.relatedTarget as Node | null
+                    const cur = e.currentTarget as HTMLElement | null
+                    if (!cur || !next || !cur.contains(next)) protocolSubmenuOpen = false
+                  }
+                "
+              >
+                <button
+                  type="button"
+                  class="new-api-menu-item has-submenu"
+                  role="menuitem"
+                  aria-haspopup="menu"
+                  data-testid="sidebar-create-endpoint-btn"
+                  @click="handleCreateRequest('http')"
+                >
+                  <FilePlus :size="13" class="menu-item-icon" />
+                  <span class="menu-item-label">{{ t('workbench.newEndpoint') }}</span>
+                  <ChevronRight :size="12" class="menu-item-arrow" />
+                </button>
+
+                <div v-if="protocolSubmenuOpen" class="new-api-submenu-bridge">
+                  <div class="new-api-submenu" role="menu">
+                    <button
+                      v-for="opt in protocolCreateOptions"
+                      :key="opt.protocol"
+                      type="button"
+                      class="new-api-menu-item"
+                      role="menuitem"
+                      @click="handleCreateRequest(opt.protocol)"
+                    >
+                      <span
+                        class="sm-proto-badge sm-proto-badge--sm"
+                        :class="`sm-proto-badge--${protocolDisplayBadge(opt.protocol).tone}`"
+                      >
+                        {{ opt.badge }}
+                      </span>
+                      <span>{{ t(opt.labelKey) }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="new-api-menu-item"
+                role="menuitem"
+                data-testid="sidebar-create-folder-btn"
+                @click="handleCreateDirectory('')"
+              >
+                <FolderPlus :size="13" class="menu-item-icon" />
+                <span class="menu-item-label">{{ t('workbench.newDirectory') }}</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        <button
-          type="button"
-          class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-          :disabled="!workspace.activeWorkspaceId"
-          :title="t('workbench.newDirectory')"
-          :aria-label="t('workbench.newDirectory')"
-          @click="creatingDir = !creatingDir"
+        <!-- Inline Sidebar Error Notice -->
+        <div
+          v-if="sidebarError && workspace.activeWorkspaceId"
+          class="sidebar-inline-error"
+          role="alert"
         >
-          <FolderPlus :size="14" />
-        </button>
-      </div>
+          <span class="truncate">{{ sidebarError }}</span>
+          <button
+            type="button"
+            class="row-action-btn"
+            :aria-label="t('modals.cancel')"
+            @click="clearSidebarError"
+          >
+            <X :size="11" />
+          </button>
+        </div>
 
-      <!-- Inline New Folder Input -->
-      <div v-if="creatingDir" class="new-dir-row">
-        <input
-          v-model="newDirPath"
-          type="text"
-          class="sm-input new-dir-input"
-          :placeholder="t('workbench.newFolderPlaceholder')"
-          @keydown.enter.prevent="handleCommitNewDir"
-          @keydown.esc.prevent="creatingDir = false"
-        />
-        <button
-          type="button"
-          class="sm-btn sm-btn--primary sm-btn--sm"
-          @click="handleCommitNewDir"
-        >
-          {{ t('modals.create') }}
-        </button>
-      </div>
-
-      <!-- Protocol Filter Pills -->
-      <div class="proto-pills">
-        <button
-          v-for="pill in protocolFilters"
-          :key="pill.id"
-          type="button"
-          class="proto-pill"
-          :class="{ 'is-active': protocolFilter === pill.id }"
-          :disabled="!workspace.activeWorkspaceId"
-          @click="protocolFilter = pill.id"
-        >
-          {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
-        </button>
-      </div>
+        <!-- Protocol Filter Pills -->
+        <div class="proto-pills">
+          <button
+            v-for="pill in protocolFilters"
+            :key="pill.id"
+            type="button"
+            class="proto-pill"
+            :class="{ 'is-active': protocolFilter === pill.id }"
+            :disabled="!workspace.activeWorkspaceId"
+            @click="protocolFilter = pill.id"
+          >
+            {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
+          </button>
+        </div>
       </template>
 
       <template v-else>
@@ -905,7 +1817,13 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Directory Tree / Empty States -->
-    <div v-else ref="sidebarTreeRef" class="sidebar-tree sm-scroll">
+    <div
+      v-else
+      ref="sidebarTreeRef"
+      class="sidebar-tree sm-scroll"
+      :class="{ 'is-tree-dragging': isDraggingActive }"
+      @scroll.passive="closeAllRowMenus"
+    >
       <!-- No workspace open -->
       <div v-if="!workspace.activeWorkspaceId" class="sm-empty-state">
         <FolderOpen :size="26" class="empty-icon" />
@@ -971,34 +1889,33 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Filtered empty -->
-      <div v-else-if="directoryGroups.length === 0" class="sm-empty-state">
+      <div v-else-if="flattenedRows.length === 0" class="sm-empty-state">
         <Search :size="22" class="empty-icon" />
         <p class="empty-text">{{ t('modals.commandEmpty') }}</p>
       </div>
 
-      <!-- Directory Tree Groups -->
+      <!-- Nested Flattened Directory Tree -->
       <div v-else class="tree-groups">
-        <div
-          v-for="group in directoryGroups"
-          :key="group.dirPath || '__root__'"
-          class="tree-group"
-        >
+        <template v-for="row in flattenedRows" :key="row.key">
+          <!-- Folder rename inline row -->
           <div
-            v-if="renamingDirPath === group.dirPath && !group.isRoot"
+            v-if="row.kind === 'dir' && renamingDirPath === row.dirPath"
             class="new-dir-row rename-dir-row"
+            :style="rowIndentStyle(row.depth)"
           >
             <input
+              :ref="bindRenameDirInput"
               v-model="renameDirInput"
               type="text"
               class="sm-input new-dir-input"
-              @keydown.enter.prevent="commitRenameDir(group.dirPath)"
+              @keydown.enter.prevent="commitRenameDir(row.dirPath)"
               @keydown.esc.prevent="cancelRenameDir"
             />
             <button
               type="button"
               class="row-action-btn"
               :title="t('api.save')"
-              @click="commitRenameDir(group.dirPath)"
+              @click="commitRenameDir(row.dirPath)"
             >
               <Check :size="12" />
             </button>
@@ -1012,103 +1929,390 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <!-- Folder row -->
           <div
-            v-else
-            class="dir-row"
-            @click="toggleDir(group.dirPath || '__root__')"
+            v-else-if="row.kind === 'dir'"
+            class="dir-row tree-drop-row"
+            :class="[
+              {
+                'is-dragging-source': isRowDraggingSource(row),
+                'is-menu-open': isDirMenuOpen(row.dirPath, false),
+              },
+              getRowDropClasses(row),
+            ]"
+            :style="rowIndentStyle(row.depth)"
+            :title="row.dirPath"
+            data-tree-kind="dir"
+            :data-dir-path="row.dirPath"
+            @mousedown="preventRowSelection($event)"
+            @pointerdown="startRowPointerDrag(row, $event)"
+            @click="toggleDir(row.dirPath)"
           >
-            <ChevronRight
-              v-if="isDirCollapsed(group.dirPath || '__root__')"
-              :size="13"
-              class="dir-chevron"
-            />
+            <ChevronRight v-if="row.isCollapsed" :size="13" class="dir-chevron" />
             <ChevronDown v-else :size="13" class="dir-chevron" />
-            <FolderOpen
-              v-if="!isDirCollapsed(group.dirPath || '__root__')"
-              :size="14"
-              class="dir-icon"
-            />
+            <FolderOpen v-if="!row.isCollapsed" :size="14" class="dir-icon" />
             <Folder v-else :size="14" class="dir-icon" />
-            <span class="dir-name truncate">{{ group.label }}</span>
-            <span class="dir-count sm-mono">{{ group.requests.length }}</span>
+            <span class="dir-name truncate">{{ row.name }}</span>
+            <span class="dir-count sm-mono">{{ row.totalRequestCount }}</span>
 
-            <div class="row-actions" @click.stop>
+            <div class="row-actions" @click.stop @pointerdown.stop @mousedown.stop>
               <button
                 type="button"
                 class="row-action-btn"
-                :title="t('workbench.newRequest')"
-                @click="handleCreateRequest('http', group.isRoot ? '' : group.dirPath)"
+                data-dir-menu-trigger
+                :title="t('workbench.directoryMoreActions')"
+                :aria-label="t('workbench.directoryMoreActions')"
+                :aria-expanded="isDirMenuOpen(row.dirPath, false)"
+                aria-haspopup="menu"
+                @click="toggleDirActionMenu(row.dirPath, false, $event)"
               >
-                <Plus :size="12" />
-              </button>
-              <button
-                v-if="!group.isRoot"
-                type="button"
-                class="row-action-btn"
-                :title="t('workbench.renameDirectory')"
-                @click="startRenameDir(group.dirPath)"
-              >
-                <Pencil :size="11" />
-              </button>
-              <button
-                v-if="!group.isRoot"
-                type="button"
-                class="row-action-btn row-action-btn--danger"
-                :title="t('workbench.deleteDirectory')"
-                @click="handleDeleteDir(group.dirPath)"
-              >
-                <Trash2 :size="12" />
+                <MoreHorizontal :size="14" />
               </button>
             </div>
           </div>
 
+          <!-- Root requests group inline rename row -->
           <div
-            v-if="!isDirCollapsed(group.dirPath || '__root__')"
-            class="dir-children"
+            v-else-if="row.kind === 'root_group' && renamingDirPath === '__root__'"
+            class="new-dir-row rename-dir-row"
+            :style="rowIndentStyle(row.depth)"
           >
-            <div
-              v-for="req in group.requests"
-              :key="req.id"
-              class="api-row"
-              :class="{ 'is-active': isRequestActive(req) }"
-              :title="`${req.name || req.url}\n${req.method} ${req.url}`"
-              @click="handleSelectRequest(req)"
+            <input
+              :ref="bindRenameDirInput"
+              v-model="renameDirInput"
+              type="text"
+              class="sm-input new-dir-input"
+              @keydown.enter.prevent="commitRenameRootDir"
+              @keydown.esc.prevent="cancelRenameDir"
+            />
+            <button
+              type="button"
+              class="row-action-btn"
+              :title="t('api.save')"
+              @click="commitRenameRootDir"
             >
-              <span
-                class="sm-proto-badge sm-proto-badge--sm"
-                :class="`sm-proto-badge--${protocolDisplayBadge(req.protocol, req.method).tone}`"
+              <Check :size="12" />
+            </button>
+            <button
+              type="button"
+              class="row-action-btn"
+              :title="t('modals.cancel')"
+              @click="cancelRenameDir"
+            >
+              <X :size="12" />
+            </button>
+          </div>
+
+          <!-- Root requests group header -->
+          <div
+            v-else-if="row.kind === 'root_group'"
+            class="dir-row tree-drop-row"
+            :class="[
+              {
+                'is-dragging-source': isRowDraggingSource(row),
+                'is-menu-open': isDirMenuOpen('', true),
+              },
+              getRowDropClasses(row),
+            ]"
+            :style="rowIndentStyle(row.depth)"
+            data-tree-kind="root-group"
+            data-dir-path=""
+            @mousedown="preventRowSelection($event)"
+            @pointerdown="startRowPointerDrag(row, $event)"
+            @click="toggleDir('__root__')"
+          >
+            <ChevronRight v-if="row.isCollapsed" :size="13" class="dir-chevron" />
+            <ChevronDown v-else :size="13" class="dir-chevron" />
+            <FolderOpen v-if="!row.isCollapsed" :size="14" class="dir-icon" />
+            <Folder v-else :size="14" class="dir-icon" />
+            <span class="dir-name truncate">{{ row.label }}</span>
+            <span class="dir-count sm-mono">{{ row.totalRequestCount }}</span>
+
+            <div class="row-actions" @click.stop @pointerdown.stop @mousedown.stop>
+              <button
+                type="button"
+                class="row-action-btn"
+                data-dir-menu-trigger
+                :title="t('workbench.directoryMoreActions')"
+                :aria-label="t('workbench.directoryMoreActions')"
+                :aria-expanded="isDirMenuOpen('', true)"
+                aria-haspopup="menu"
+                @click="toggleDirActionMenu('', true, $event)"
               >
-                {{ protocolDisplayBadge(req.protocol, req.method).label }}
-              </span>
-
-              <div class="api-row-meta">
-                <div class="api-row-name truncate">{{ req.name || req.url || req.id }}</div>
-                <div class="api-row-path sm-mono truncate">{{ req.url || req.id }}</div>
-              </div>
-
-              <div class="row-actions" @click.stop>
-                <button
-                  type="button"
-                  class="row-action-btn"
-                  :title="t('workbench.duplicateRequest')"
-                  @click="handleDuplicateRequest(req)"
-                >
-                  <Copy :size="12" />
-                </button>
-                <button
-                  type="button"
-                  class="row-action-btn row-action-btn--danger"
-                  :title="t('workbench.deleteRequest')"
-                  @click="handleDeleteRequest(req)"
-                >
-                  <Trash2 :size="12" />
-                </button>
-              </div>
+                <MoreHorizontal :size="14" />
+              </button>
             </div>
           </div>
+
+          <!-- Request inline rename row -->
+          <div
+            v-else-if="row.kind === 'request' && renamingRequestId === row.request.id"
+            class="new-dir-row rename-dir-row"
+            :style="rowIndentStyle(row.depth)"
+          >
+            <span
+              class="sm-proto-badge sm-proto-badge--sm"
+              :class="`sm-proto-badge--${protocolDisplayBadge(row.request.protocol, row.request.method).tone}`"
+            >
+              {{ protocolDisplayBadge(row.request.protocol, row.request.method).label }}
+            </span>
+            <input
+              :ref="bindRenameRequestInput"
+              v-model="renameRequestInput"
+              type="text"
+              class="sm-input new-dir-input"
+              @keydown.enter.prevent="commitRenameRequest(row.request.id)"
+              @keydown.esc.prevent="cancelRenameRequest"
+            />
+            <button
+              type="button"
+              class="row-action-btn"
+              :title="t('api.save')"
+              @click="commitRenameRequest(row.request.id)"
+            >
+              <Check :size="12" />
+            </button>
+            <button
+              type="button"
+              class="row-action-btn"
+              :title="t('modals.cancel')"
+              @click="cancelRenameRequest"
+            >
+              <X :size="12" />
+            </button>
+          </div>
+
+          <!-- Request row -->
+          <div
+            v-else-if="row.kind === 'request'"
+            class="api-row tree-drop-row"
+            :class="[
+              {
+                'is-active': isRequestActive(row.request),
+                'is-dragging-source': isRowDraggingSource(row),
+                'is-menu-open': isRequestMenuOpen(row.request.id),
+              },
+              getRowDropClasses(row),
+            ]"
+            :style="rowIndentStyle(row.depth)"
+            :title="`${row.request.name || row.request.url}\n${row.request.method} ${row.request.url}`"
+            data-tree-kind="request"
+            :data-dir-path="row.dirPath"
+            :data-request-id="row.request.id"
+            @mousedown="preventRowSelection($event)"
+            @pointerdown="startRowPointerDrag(row, $event)"
+            @click="handleSelectRequest(row.request)"
+          >
+            <span
+              class="sm-proto-badge sm-proto-badge--sm"
+              :class="`sm-proto-badge--${protocolDisplayBadge(row.request.protocol, row.request.method).tone}`"
+            >
+              {{ protocolDisplayBadge(row.request.protocol, row.request.method).label }}
+            </span>
+
+            <div class="api-row-meta">
+              <div class="api-row-name truncate">{{ row.request.name || row.request.url || row.request.id }}</div>
+              <div class="api-row-path sm-mono truncate">{{ row.request.url || row.request.id }}</div>
+            </div>
+
+            <div class="row-actions" @click.stop @pointerdown.stop @mousedown.stop>
+              <button
+                type="button"
+                class="row-action-btn"
+                data-req-menu-trigger
+                :title="t('workbench.requestMoreActions')"
+                :aria-label="t('workbench.requestMoreActions')"
+                :aria-expanded="isRequestMenuOpen(row.request.id)"
+                aria-haspopup="menu"
+                @click="toggleRequestActionMenu(row.request, $event)"
+              >
+                <MoreHorizontal :size="14" />
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <!-- Bottom Root Drop Zone (visible while dragging) -->
+        <div
+          v-if="isDraggingActive"
+          class="root-dropzone"
+          :class="{ 'is-active-drop': dropTarget?.kind === 'root' }"
+          data-tree-kind="root-dropzone"
+        >
+          {{ t('workbench.dropToRootHint') }}
         </div>
       </div>
     </div>
+
+    <!-- Teleported Directory "..." Action Menu -->
+    <Teleport to="body">
+      <div
+        v-if="dirActionMenu"
+        ref="dirActionMenuRef"
+        class="dir-action-menu"
+        :style="dirActionMenuStyle"
+        role="menu"
+        @mousedown.stop
+      >
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="dir-menu-rename-btn"
+          @click="dirActionMenu.isRoot ? startRenameRootDir() : startRenameDir(dirActionMenu.dirPath)"
+        >
+          <Pencil :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.rename') }}</span>
+        </button>
+
+        <div
+          class="dir-menu-sub-anchor"
+          @mouseenter="dirActionSubmenuOpen = true"
+          @mouseleave="dirActionSubmenuOpen = false"
+          @focusin="dirActionSubmenuOpen = true"
+          @focusout="
+            (e) => {
+              const next = e.relatedTarget as Node | null
+              const cur = e.currentTarget as HTMLElement | null
+              if (!cur || !next || !cur.contains(next)) dirActionSubmenuOpen = false
+            }
+          "
+        >
+          <button
+            type="button"
+            class="dir-menu-item"
+            role="menuitem"
+            aria-haspopup="menu"
+            data-testid="dir-menu-new-endpoint-btn"
+            @click="handleCreateRequest('http', dirActionMenu.isRoot ? '' : dirActionMenu.dirPath)"
+          >
+            <FilePlus :size="13" class="dir-menu-icon" />
+            <span class="dir-menu-label">{{ t('workbench.newEndpoint') }}</span>
+            <ChevronRight :size="12" class="dir-menu-arrow" />
+          </button>
+
+          <div v-if="dirActionSubmenuOpen" class="dir-menu-submenu-bridge">
+            <div class="dir-menu-submenu" role="menu">
+              <button
+                v-for="opt in protocolCreateOptions"
+                :key="opt.protocol"
+                type="button"
+                class="dir-menu-item"
+                role="menuitem"
+                @click="handleCreateRequest(opt.protocol, dirActionMenu.isRoot ? '' : dirActionMenu.dirPath)"
+              >
+                <span
+                  class="sm-proto-badge sm-proto-badge--sm"
+                  :class="`sm-proto-badge--${protocolDisplayBadge(opt.protocol).tone}`"
+                >
+                  {{ opt.badge }}
+                </span>
+                <span>{{ t(opt.labelKey) }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="dir-menu-new-folder-btn"
+          @click="dirActionMenu.isRoot ? handleCreateSubdirInRoot() : handleCreateDirectory(dirActionMenu.dirPath)"
+        >
+          <FolderPlus :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.newDirectory') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="dir-menu-duplicate-btn"
+          @click="handleDuplicateDirRow(dirActionMenu.dirPath, dirActionMenu.isRoot)"
+        >
+          <Copy :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.duplicate') }}</span>
+        </button>
+
+        <div class="dir-menu-divider" />
+        <button
+          type="button"
+          class="dir-menu-item dir-menu-item--danger"
+          role="menuitem"
+          data-testid="dir-menu-delete-btn"
+          @click="handleDeleteDirRow(dirActionMenu.dirPath, dirActionMenu.isRoot)"
+        >
+          <Trash2 :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.deleteDirectory') }}</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <!-- Teleported Request "..." Action Menu -->
+    <Teleport to="body">
+      <div
+        v-if="requestActionMenu"
+        ref="requestActionMenuRef"
+        class="dir-action-menu"
+        :style="requestActionMenuStyle"
+        role="menu"
+        @mousedown.stop
+      >
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="req-menu-rename-btn"
+          @click="startRenameRequest(requestActionMenu.request)"
+        >
+          <Pencil :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.rename') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="dir-menu-item"
+          role="menuitem"
+          data-testid="req-menu-duplicate-btn"
+          @click="handleDuplicateRequest(requestActionMenu.request)"
+        >
+          <Copy :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.duplicate') }}</span>
+        </button>
+
+        <div class="dir-menu-divider" />
+        <button
+          type="button"
+          class="dir-menu-item dir-menu-item--danger"
+          role="menuitem"
+          data-testid="req-menu-delete-btn"
+          @click="handleDeleteRequest(requestActionMenu.request)"
+        >
+          <Trash2 :size="13" class="dir-menu-icon" />
+          <span class="dir-menu-label">{{ t('workbench.delete') }}</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <!-- Floating Drag Ghost -->
+    <Teleport to="body">
+      <div
+        v-if="dragState && dragState.active"
+        class="tree-drag-ghost"
+        :style="ghostStyle"
+      >
+        <Folder v-if="dragState.kind === 'dir'" :size="13" class="ghost-folder-icon" />
+        <span
+          v-else
+          class="sm-proto-badge sm-proto-badge--sm"
+          :class="`sm-proto-badge--${dragState.badgeTone}`"
+        >
+          {{ dragState.badgeLabel }}
+        </span>
+        <span class="truncate">{{ dragState.label }}</span>
+      </div>
+    </Teleport>
 
     <!-- Draggable Right Resize Handle -->
     <div
@@ -1130,7 +2334,12 @@ onBeforeUnmount(() => {
   border-right: 1px solid var(--sm-wb-border);
   min-width: 210px;
   max-width: 440px;
+  -webkit-user-select: none;
   user-select: none;
+}
+
+.collection-sidebar.has-open-menu {
+  z-index: var(--sm-wb-z-popover);
 }
 
 .sidebar-resizer {
@@ -1198,10 +2407,18 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+.search-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .search-box {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .search-icon {
@@ -1220,6 +2437,8 @@ onBeforeUnmount(() => {
   background: var(--sm-wb-input-bg);
   color: var(--sm-wb-text);
   font-size: 12px;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .search-input:focus {
@@ -1245,23 +2464,71 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
 }
 
-.header-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.create-menu-anchor {
+  position: relative;
+  flex: 0 0 auto;
 }
 
-.new-api-anchor {
+.search-add-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-panel-alt);
+  color: var(--sm-wb-text-secondary);
+  cursor: pointer;
+  transition:
+    background var(--sm-wb-ease),
+    border-color var(--sm-wb-ease),
+    color var(--sm-wb-ease);
+}
+
+.search-add-btn:hover:not(:disabled),
+.search-add-btn.is-open:not(:disabled) {
+  background: var(--sm-wb-accent-soft);
+  border-color: var(--sm-wb-accent-border);
+  color: var(--sm-wb-accent);
+}
+
+.search-add-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.create-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: var(--sm-wb-z-popover);
+  min-width: 156px;
+  padding: 4px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.create-menu-sub-anchor {
   position: relative;
 }
 
-.new-api-menu {
+.new-api-submenu-bridge {
   position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
+  top: -4px;
+  left: 100%;
+  padding-left: 6px;
   z-index: var(--sm-wb-z-popover);
-  min-width: 170px;
+}
+
+.new-api-submenu {
+  min-width: 164px;
   padding: 4px;
   border-radius: var(--sm-wb-radius-md);
   border: 1px solid var(--sm-wb-border);
@@ -1284,11 +2551,37 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-regular);
   font-size: 12px;
   text-align: left;
+  cursor: pointer;
 }
 
 .new-api-menu-item:hover {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.menu-item-icon {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.new-api-menu-item:hover .menu-item-icon {
+  color: var(--sm-wb-accent);
+}
+
+.menu-item-label {
+  flex: 1 1 auto;
+}
+
+.menu-item-arrow {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .new-dir-row {
@@ -1298,13 +2591,30 @@ onBeforeUnmount(() => {
 }
 
 .rename-dir-row {
-  padding: 2px 4px;
+  padding: 2px 6px;
 }
 
 .new-dir-input {
   flex: 1 1 auto;
+  min-width: 0;
   height: 26px;
   font-size: 12px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.sidebar-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-danger-border);
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+  font-size: 11px;
+  line-height: 1.3;
 }
 
 .proto-pills {
@@ -1345,6 +2655,10 @@ onBeforeUnmount(() => {
   padding: 6px 6px 14px;
 }
 
+.sidebar-tree.is-tree-dragging {
+  cursor: grabbing;
+}
+
 .empty-icon {
   color: var(--sm-wb-text-muted);
 }
@@ -1366,7 +2680,65 @@ onBeforeUnmount(() => {
 .tree-groups {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+}
+
+.tree-drop-row {
+  position: relative;
+}
+
+.tree-drop-row.is-dragging-source {
+  opacity: 0.42;
+}
+
+.tree-drop-row.is-drop-before::before,
+.tree-drop-row.is-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--sm-wb-accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tree-drop-row.is-drop-before::before {
+  top: -1px;
+}
+
+.tree-drop-row.is-drop-after::after {
+  bottom: -1px;
+}
+
+.tree-drop-row.is-drop-inside {
+  background: var(--sm-wb-accent-soft);
+  outline: 1px solid var(--sm-wb-accent-border);
+  outline-offset: -1px;
+}
+
+.tree-drop-row.is-drop-invalid {
+  background: var(--sm-wb-danger-soft);
+  outline: 1px dashed var(--sm-wb-danger-border);
+  outline-offset: -1px;
+}
+
+.root-dropzone {
+  margin-top: 8px;
+  padding: 10px 8px;
+  border: 1px dashed var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  color: var(--sm-wb-text-muted);
+  font-size: 11px;
+  text-align: center;
+  transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease), color var(--sm-wb-ease);
+}
+
+.root-dropzone.is-active-drop {
+  border-color: var(--sm-wb-accent);
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
 }
 
 .dir-row {
@@ -1374,7 +2746,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 5px;
   height: 28px;
-  padding: 0 6px;
+  padding-right: 6px;
   border-radius: var(--sm-wb-radius-sm);
   cursor: pointer;
   color: var(--sm-wb-text-regular);
@@ -1382,7 +2754,8 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.dir-row:hover {
+.dir-row:hover,
+.dir-row.is-menu-open {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
 }
@@ -1404,13 +2777,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.dir-children {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-left: 10px;
-}
-
 .api-row {
   display: flex;
   align-items: center;
@@ -1422,7 +2788,8 @@ onBeforeUnmount(() => {
   transition: background var(--sm-wb-ease), border-color var(--sm-wb-ease);
 }
 
-.api-row:hover {
+.api-row:hover,
+.api-row.is-menu-open {
   background: var(--sm-wb-hover);
 }
 
@@ -1457,11 +2824,14 @@ onBeforeUnmount(() => {
 }
 
 .dir-row:hover .row-actions,
-.api-row:hover .row-actions {
+.dir-row.is-menu-open .row-actions,
+.api-row:hover .row-actions,
+.api-row.is-menu-open .row-actions {
   display: inline-flex;
 }
 
-.dir-row:hover .dir-count {
+.dir-row:hover .dir-count,
+.dir-row.is-menu-open .dir-count {
   display: none;
 }
 
@@ -1475,6 +2845,7 @@ onBeforeUnmount(() => {
   border-radius: var(--sm-wb-radius-xs);
   background: transparent;
   color: var(--sm-wb-text-muted);
+  cursor: pointer;
 }
 
 .row-action-btn:hover {
@@ -1576,5 +2947,145 @@ onBeforeUnmount(() => {
 .history-status-pill--danger {
   background: var(--sm-wb-danger-soft);
   color: var(--sm-wb-danger);
+}
+</style>
+
+<style>
+body.sm-tree-dragging-active,
+body.sm-tree-dragging-active * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  cursor: grabbing !important;
+}
+
+.dir-action-menu {
+  position: fixed;
+  z-index: var(--sm-wb-z-popover);
+  min-width: 160px;
+  padding: 4px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.dir-menu-sub-anchor {
+  position: relative;
+}
+
+.dir-menu-submenu-bridge {
+  position: absolute;
+  top: -4px;
+  left: 100%;
+  padding-left: 6px;
+  z-index: var(--sm-wb-z-popover);
+}
+
+.dir-menu-submenu {
+  min-width: 164px;
+  padding: 4px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dir-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--sm-wb-radius-sm);
+  background: transparent;
+  color: var(--sm-wb-text-regular);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dir-menu-item:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.dir-menu-item--danger {
+  color: var(--sm-wb-danger);
+}
+
+.dir-menu-item--danger:hover {
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
+}
+
+.dir-menu-icon {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.dir-menu-item:hover .dir-menu-icon {
+  color: var(--sm-wb-accent);
+}
+
+.dir-menu-item--danger .dir-menu-icon,
+.dir-menu-item--danger:hover .dir-menu-icon {
+  color: var(--sm-wb-danger);
+}
+
+.dir-menu-label {
+  flex: 1 1 auto;
+}
+
+.dir-menu-arrow {
+  color: var(--sm-wb-text-muted);
+  flex-shrink: 0;
+}
+
+.dir-menu-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--sm-wb-border);
+}
+
+.tree-drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--sm-wb-z-toast);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 220px;
+  padding: 4px 10px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-accent-border);
+  background: var(--sm-wb-elevated);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-popover);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.tree-drag-ghost .ghost-folder-icon {
+  color: var(--sm-wb-accent);
+  flex-shrink: 0;
+}
+
+.tree-drag-ghost .truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>
