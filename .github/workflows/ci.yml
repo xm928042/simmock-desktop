@@ -84,9 +84,13 @@ jobs:
           workspaces: src-tauri -> target
 
       - name: Install isolated simmock-cli load worker
-        run: >
-          cargo install --git https://github.com/xm928042/simmock-core.git
-          --rev 62462f59810e0bf1bf579609bf5a1e8ae251c068 simmock-cli --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_rev="$(python3 -c 'import re; text = open("src-tauri/Cargo.toml", encoding="utf-8").read(); m = re.search(r"simmock-core\.git\"[^}\n]*\brev\s*=\s*\"([0-9a-f]{7,40})\"", text); assert m, "simmock-core rev not found"; print(m.group(1))')"
+          echo "Installing simmock-cli @ ${core_rev}"
+          cargo install --git https://github.com/xm928042/simmock-core.git \
+            --rev "${core_rev}" simmock-cli --locked
 
       - name: Check Rust host targets
         working-directory: src-tauri

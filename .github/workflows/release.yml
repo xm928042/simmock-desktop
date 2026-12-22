@@ -5,6 +5,31 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Target platform(s) to build
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+      windows_bundle_mode:
+        description: Windows output mode (portable skips NSIS/MSI installers for faster builds)
+        type: choice
+        default: all
+        options:
+          - all
+          - portable
+      publish_draft_release:
+        description: Create or update a GitHub Draft Release with built assets
+        type: boolean
+        default: true
+      release_tag:
+        description: Override release tag (defaults to pushed tag or v<app_version>)
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -13,28 +38,117 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Resolve build metadata & matrix
+    runs-on: ubuntu-latest
+    outputs:
+      core_rev: ${{ steps.meta.outputs.core_rev }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Parse core rev, version, release tag, and target matrix
+        id: meta
+        env:
+          INPUT_PLATFORM: ${{ github.event_name == 'workflow_dispatch' && inputs.platform || 'all' }}
+          INPUT_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+
+          const cargoToml = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+          const revMatch = cargoToml.match(/simmock-core\.git"[^}\n]*\brev\s*=\s*"([0-9a-f]{7,40})"/);
+          if (!revMatch) {
+            throw new Error("Could not find simmock-core.git rev in src-tauri/Cargo.toml");
+          }
+          const coreRev = revMatch[1];
+
+          const tauriConf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+          const appVersion = String(tauriConf.version || "").trim();
+          if (!appVersion) {
+            throw new Error("Could not find version in src-tauri/tauri.conf.json");
+          }
+
+          const inputTag = (process.env.INPUT_RELEASE_TAG || "").trim();
+          const releaseTag =
+            inputTag ||
+            (process.env.EVENT_NAME === "push" && process.env.REF_NAME.startsWith("v")
+              ? process.env.REF_NAME
+              : `v${appVersion}`);
+
+          const allTargets = [
+            {
+              os: "macos-14",
+              platform: "macos",
+              target: "aarch64-apple-darwin",
+              ext: "",
+              run_tests: true,
+            },
+            {
+              os: "macos-latest",
+              platform: "macos",
+              target: "x86_64-apple-darwin",
+              ext: "",
+              run_tests: false,
+            },
+            {
+              os: "windows-latest",
+              platform: "windows",
+              target: "x86_64-pc-windows-msvc",
+              ext: ".exe",
+              run_tests: true,
+            },
+            {
+              os: "ubuntu-22.04",
+              platform: "linux",
+              target: "x86_64-unknown-linux-gnu",
+              ext: "",
+              run_tests: true,
+            },
+          ];
+
+          const selectedPlatform = (process.env.INPUT_PLATFORM || "all").trim();
+          const filtered =
+            selectedPlatform === "all"
+              ? allTargets
+              : allTargets.filter((item) => item.platform === selectedPlatform);
+
+          if (filtered.length === 0) {
+            throw new Error(`No build targets matched platform=${selectedPlatform}`);
+          }
+
+          const out = process.env.GITHUB_OUTPUT;
+          fs.appendFileSync(out, `core_rev=${coreRev}\n`);
+          fs.appendFileSync(out, `app_version=${appVersion}\n`);
+          fs.appendFileSync(out, `release_tag=${releaseTag}\n`);
+          fs.appendFileSync(out, `matrix=${JSON.stringify(filtered)}\n`);
+
+          console.log("Resolved metadata:", {
+            coreRev,
+            appVersion,
+            releaseTag,
+            platform: selectedPlatform,
+            targets: filtered.map((t) => t.target),
+          });
+          EOF
+
   build-desktop:
     name: Release (${{ matrix.target }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-14
-            target: aarch64-apple-darwin
-            ext: ""
-            run_tests: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            ext: ""
-            run_tests: false
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: ".exe"
-            run_tests: true
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            ext: ""
-            run_tests: true
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -67,7 +181,7 @@ jobs:
       - name: Build and stage target-specific simmock-cli binary
         run: >
           cargo install --git https://github.com/xm928042/simmock-core.git
-          --rev 62462f59810e0bf1bf579609bf5a1e8ae251c068 simmock-cli --locked
+          --rev "${{ needs.prepare.outputs.core_rev }}" simmock-cli --locked
           --target ${{ matrix.target }} --root "${{ runner.temp }}/simmock-cli-stage"
 
       - name: Stage simmock-cli sidecar binary (Unix)
@@ -110,12 +224,149 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked --target ${{ matrix.target }}
 
-      - name: Build Tauri bundle
-        uses: tauri-apps/tauri-action@v0
+      - name: Build Tauri app (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          override="${{ runner.temp }}/tauri-ci-override.json"
+          printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$override"
+          ./frontend/node_modules/.bin/tauri build \
+            --ci \
+            --target "${{ matrix.target }}" \
+            --config src-tauri/tauri.release.conf.json \
+            --config "$override"
+
+      - name: Build Tauri app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
+        run: |
+          $overridePath = Join-Path "${{ runner.temp }}" "tauri-ci-override.json"
+          '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $overridePath -Encoding UTF8
+          $tauriArgs = @(
+            "build",
+            "--ci",
+            "--target", "${{ matrix.target }}",
+            "--config", "src-tauri/tauri.release.conf.json",
+            "--config", $overridePath
+          )
+          if ($env:WINDOWS_BUNDLE_MODE -eq "portable") {
+            $tauriArgs += "--no-bundle"
+          }
+          Write-Host "Running tauri $($tauriArgs -join ' ')"
+          & .\frontend\node_modules\.bin\tauri.cmd @tauriArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Package Windows portable archive & collect installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          WINDOWS_BUNDLE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_bundle_mode || 'all' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releaseDir = "src-tauri/target/${{ matrix.target }}/release"
+          $appExe = Join-Path $releaseDir "simmock-desktop.exe"
+          if (-not (Test-Path $appExe)) {
+            $fallbackExe = Join-Path $releaseDir "SimMock.exe"
+            if (Test-Path $fallbackExe) {
+              $appExe = $fallbackExe
+            } else {
+              throw "Built Windows executable not found in $releaseDir"
+            }
+          }
+          $cliExe = "src-tauri/binaries/simmock-cli-${{ matrix.target }}.exe"
+          if (-not (Test-Path $cliExe)) {
+            throw "Staged simmock-cli binary not found at $cliExe"
+          }
+
+          $portableName = "SimMock-$($env:APP_VERSION)-windows-x64-portable"
+          $portableDir = Join-Path "dist" $portableName
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          Copy-Item -Path $appExe -Destination (Join-Path $portableDir "SimMock.exe") -Force
+          Copy-Item -Path $cliExe -Destination (Join-Path $portableDir "simmock-cli.exe") -Force
+
+          $readmeLines = @(
+            "SimMock Desktop $($env:APP_VERSION) (Windows x64 绿色免安装版 / Portable)",
+            "",
+            "使用说明 / Usage:",
+            "1. 解压整个压缩包到任意可写目录后，直接双击 SimMock.exe 启动。",
+            "2. 请务必保持 SimMock.exe 与 simmock-cli.exe 位于同一目录（性能压测功能依赖该独立子进程）。",
+            "3. 本应用依赖 Microsoft Edge WebView2 Runtime（Windows 10/11 通常已预装；如缺失请从微软官网安装 Evergreen WebView2 Runtime）。",
+            "4. 若首次启动出现 Windows SmartScreen 未签名提示，请点击“更多信息” -> “仍要运行”。",
+            "5. 敏感凭据通过 Windows Credential Manager 安全保存，不会明文写入项目目录。"
+          )
+          Set-Content -Path (Join-Path $portableDir "README.txt") -Value $readmeLines -Encoding UTF8
+
+          $zipPath = Join-Path "release-assets" "$portableName.zip"
+          Compress-Archive -Path $portableDir -DestinationPath $zipPath -Force
+
+          if ($env:WINDOWS_BUNDLE_MODE -ne "portable") {
+            $nsisDir = Join-Path $releaseDir "bundle/nsis"
+            $msiDir = Join-Path $releaseDir "bundle/msi"
+            if (Test-Path $nsisDir) {
+              Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | Copy-Item -Destination "release-assets" -Force
+            }
+            if (Test-Path $msiDir) {
+              Get-ChildItem -Path $msiDir -Filter "*.msi" -File | Copy-Item -Destination "release-assets" -Force
+            }
+          }
+
+          Get-ChildItem -Path "release-assets" | Format-Table Name, Length
+
+      - name: Collect Unix release bundles
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          bundle_root="src-tauri/target/${{ matrix.target }}/release/bundle"
+          for dir in dmg macos appimage deb rpm; do
+            if [[ -d "$bundle_root/$dir" ]]; then
+              find "$bundle_root/$dir" -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" -o -name "*.deb" -o -name "*.rpm" -o -name "*.tar.gz" \) -exec cp -f {} release-assets/ \;
+            fi
+          done
+          ls -lh release-assets/
+
+      - name: Upload built artifacts
+        uses: actions/upload-artifact@v4
         with:
-          tagName: v__VERSION__
-          releaseName: "SimMock Desktop v__VERSION__"
-          releaseDraft: true
-          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+          name: simmock-desktop-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish Draft GitHub Release
+    needs: [prepare, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_draft_release == true)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          name: "SimMock Desktop ${{ needs.prepare.outputs.release_tag }}"
+          generate_release_notes: true
+          files: release-assets/*
