@@ -1650,12 +1650,12 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                       {{ t('scenarios.formatJsonBtn') }}
                     </button>
                   </div>
-                  <textarea
-                    rows="5"
-                    class="sm-textarea sm-mono"
-                    :value="variablesJson"
+                  <VarTextArea
+                    :rows="5"
+                    textarea-class="sm-textarea sm-mono"
+                    :model-value="variablesJson"
                     data-testid="scenario-initial-vars-input"
-                    @input="handleVariablesJsonInput(($event.target as HTMLTextAreaElement).value)"
+                    @update:model-value="handleVariablesJsonInput($event)"
                   />
                   <span v-if="variablesJsonError" class="field-error">{{ variablesJsonError }}</span>
                 </div>
@@ -1671,12 +1671,12 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                       {{ t('scenarios.formatJsonBtn') }}
                     </button>
                   </div>
-                  <textarea
-                    rows="5"
-                    class="sm-textarea sm-mono"
-                    :value="overrideVarsDraft"
+                  <VarTextArea
+                    :rows="5"
+                    textarea-class="sm-textarea sm-mono"
+                    :model-value="overrideVarsDraft"
                     data-testid="scenario-override-vars-input"
-                    @input="handleOverrideVarsInput(($event.target as HTMLTextAreaElement).value)"
+                    @update:model-value="handleOverrideVarsInput($event)"
                   />
                   <span v-if="overrideVarsJsonError" class="field-error">
                     {{ overrideVarsJsonError }}

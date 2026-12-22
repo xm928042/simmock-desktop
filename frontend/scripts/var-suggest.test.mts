@@ -13,6 +13,7 @@ import {
 } from '../src/utils/httpDebugHelpers.ts'
 import {
   LANG_ID,
+  TEMPLATE_COMPLETION_LANGUAGES,
   disposeTplCompletion,
   registerTplCompletion,
   setCompletionCaptureVars,
@@ -314,13 +315,14 @@ test('browser demo transport serves template function catalog and Monaco provide
     }
   }
 
+  const registeredLangs: string[] = []
   const fakeMonaco = {
     Range: FakeRange,
     languages: {
       CompletionItemKind: { Function: 1, Field: 2, Variable: 3 },
       CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
       registerCompletionItemProvider(lang: string, p: typeof providerObj) {
-        assert.equal(lang, LANG_ID)
+        registeredLangs.push(lang)
         providerObj = p
         return { dispose() {} }
       },
@@ -331,11 +333,35 @@ test('browser demo transport serves template function catalog and Monaco provide
   } as unknown as Parameters<typeof registerTplCompletion>[0]
 
   registerTplCompletion(fakeMonaco, { loadFunctions: async () => SAMPLE_FUNCTIONS })
+  assert.deepEqual(registeredLangs, [...TEMPLATE_COMPLETION_LANGUAGES])
+  assert.equal(registeredLangs[registeredLangs.length - 1], LANG_ID)
   setCompletionEnvVars([{ key: 'API_TOKEN', envName: 'Local', isSecret: true }])
   setCompletionWorkspaceVars([{ name: 'tenant', description: 'Tenant' }])
   setCompletionCaptureVars(['order_id'])
 
   assert.ok(providerObj)
+  // Root `${` immediately surfaces env/global/interface vars, namespaces, builtins, and faker methods
+  const rootRes = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"auth":"${"}' },
+    { lineNumber: 1, column: 12 },
+  )
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.API_TOKEN'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.tenant'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.interface.order_id'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'request.'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'faker.'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'uuid'))
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'faker.id_card_cn'))
+
+  // Without trailing dot (`${vars`), env and direct global suggestions include leading `.`
+  const varsNoDot = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"auth":"${vars"}' },
+    { lineNumber: 1, column: 16 },
+  )
+  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, '.API_TOKEN')
+  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'tenant')?.insertText, '.tenant')
+
   const fakerRes = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"id":"${faker.id"}' },
     { lineNumber: 1, column: 18 },
@@ -348,9 +374,17 @@ test('browser demo transport serves template function catalog and Monaco provide
     { getLineContent: () => '{"auth":"${vars.}' },
     { lineNumber: 1, column: 17 },
   )
-  assert.ok(varsRes.suggestions.some((s) => s.label === 'API_TOKEN'))
+  assert.equal(varsRes.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, 'API_TOKEN')
+  assert.equal(varsRes.suggestions.find((s) => s.label === 'tenant')?.insertText, 'tenant')
   assert.ok(varsRes.suggestions.some((s) => s.label === 'global'))
   assert.ok(varsRes.suggestions.some((s) => s.label === 'interface'))
+
+  const monacoSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'components', 'MonacoTemplateEditor.vue'),
+    'utf8',
+  )
+  assert.ok(monacoSrc.includes('setMonarchTokensProvider'))
+  assert.ok(monacoSrc.includes('<VarTextArea'))
 
   disposeTplCompletion()
   resetTemplateFunctionCatalogCache()

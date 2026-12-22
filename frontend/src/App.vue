@@ -181,15 +181,31 @@ watch(
   },
 )
 
+const activeTabExtractVarNames = computed<string[]>(() => {
+  const tabId = tabs.activeTabId
+  if (!tabId) return []
+  const rules = debug.tabStates[tabId]?.extractRules ?? []
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const rule of rules) {
+    const name = rule.variable_name?.trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+})
+
 watch(
   () => [
     workspace.draftProject,
     workspace.activeEnvSlug,
     workspace.secretKeyCache,
     workbench.selectedMockApiKey,
+    activeTabExtractVarNames.value,
   ] as const,
-  ([project, envSlug, secretKeys, mockApiKey]) => {
-    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys, [], mockApiKey)
+  ([project, envSlug, secretKeys, mockApiKey, extractVars]) => {
+    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys, extractVars, mockApiKey)
     setCompletionEnvVars(
       catalog.envVars.map((item) => ({
         key: item.key,

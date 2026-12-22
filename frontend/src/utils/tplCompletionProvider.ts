@@ -1,8 +1,10 @@
 import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
 import {
+  buildDirectGlobalVarSeeds,
   buildEnvVarSeeds,
   buildGlobalVarSeeds,
   buildInterfaceVarSeeds,
+  buildRootTemplateVarSeeds,
   buildVarsNamespaceSeeds,
   matchVarsPrefix,
   memberExprAt,
@@ -18,13 +20,24 @@ const tr = (key: string, named?: Record<string, unknown>): string =>
   i18n.global.t(key, named ?? {}) as string
 
 export const LANG_ID = 'simmock-template'
+/** All Monaco languages used by request/mock bodies where `${...}` templates may appear.
+ *  Keep `LANG_ID` last so existing tests inspecting the last registered language stay compatible. */
+export const TEMPLATE_COMPLETION_LANGUAGES = [
+  'json',
+  'plaintext',
+  'xml',
+  'html',
+  'javascript',
+  'graphql',
+  LANG_ID,
+] as const
 const INSERTABLE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/
 
 let monacoRef: typeof MonacoType | null = null
 let _completionRegistered = false
 let _hoverRegistered = false
-let _completionDisposable: MonacoType.IDisposable | null = null
-let _hoverDisposable: MonacoType.IDisposable | null = null
+let _completionDisposables: MonacoType.IDisposable[] = []
+let _hoverDisposables: MonacoType.IDisposable[] = []
 let _deps: TplCompletionDeps | null = null
 
 let _functionsCache: FunctionMeta[] | null = null
@@ -39,10 +52,10 @@ export interface TplCompletionDeps {
 }
 
 const CTX_VARS = [
-  { label: 'vars', detailKey: 'tplProvider.ctxVars' },
-  { label: 'request', detailKey: 'tplProvider.ctxRequest' },
-  { label: 'path', detailKey: 'tplProvider.ctxPath' },
-  { label: 'faker', detailKey: 'tplProvider.ctxFaker' },
+  { label: 'vars.', insertText: 'vars.', detailKey: 'tplProvider.ctxVars', triggerSuggest: true, sortText: '10_vars' },
+  { label: 'request.', insertText: 'request.', detailKey: 'tplProvider.ctxRequest', triggerSuggest: true, sortText: '11_request' },
+  { label: 'path', insertText: 'path', detailKey: 'tplProvider.ctxPath', triggerSuggest: false, sortText: '12_path' },
+  { label: 'faker.', insertText: 'faker.', detailKey: 'tplProvider.ctxFaker', triggerSuggest: true, sortText: '13_faker' },
 ]
 
 const REQUEST_PROPS = [
@@ -114,10 +127,10 @@ export function setCompletionCaptureVars(caps: string[]): void {
 }
 
 export function disposeTplCompletion(): void {
-  _completionDisposable?.dispose()
-  _hoverDisposable?.dispose()
-  _completionDisposable = null
-  _hoverDisposable = null
+  for (const d of _completionDisposables) d.dispose()
+  for (const d of _hoverDisposables) d.dispose()
+  _completionDisposables = []
+  _hoverDisposables = []
   _completionRegistered = false
   _hoverRegistered = false
   _functionsCache = null
@@ -136,7 +149,7 @@ export function registerTplCompletion(
   if (_completionRegistered) return false
   _completionRegistered = true
 
-  _completionDisposable = m.languages.registerCompletionItemProvider(LANG_ID, {
+  const completionProvider: MonacoType.languages.CompletionItemProvider = {
     triggerCharacters: ['.', '$', '{'],
     async provideCompletionItems(model, position) {
       const line = model.getLineContent(position.lineNumber)
@@ -196,6 +209,7 @@ export function registerTplCompletion(
 
       const varsMatch = matchVarsPrefix(inner)
       if (varsMatch) {
+        const envKeys = new Set(envVars.map((v) => v.key))
         const seeds =
           varsMatch.level === 'members'
             ? varsMatch.ns === 'interface'
@@ -203,7 +217,13 @@ export function registerTplCompletion(
               : buildGlobalVarSeeds(workspaceVars, varsMatch.typed)
             : [
                 ...buildVarsNamespaceSeeds(expr),
-                ...buildEnvVarSeeds(envVars, expr === 'vars' ? '' : varsMatch.typed),
+                ...buildEnvVarSeeds(envVars, expr === 'vars' ? '' : varsMatch.typed, expr),
+                ...buildDirectGlobalVarSeeds(
+                  workspaceVars,
+                  expr === 'vars' ? '' : varsMatch.typed,
+                  expr,
+                  envKeys,
+                ),
               ]
         if (!seeds.length) return { incomplete: true, suggestions: [] }
         const r = typedReplaceRange(position.lineNumber, position.column, varsMatch.typed)
@@ -222,8 +242,19 @@ export function registerTplCompletion(
         }
       }
 
+      const rootVarItems = buildRootTemplateVarSeeds(
+        envVars,
+        workspaceVars,
+        interfaceCaps,
+        expr,
+      ).map((s) => ({
+        ...s,
+        kind: seedKindToMonaco(s.kind),
+        range,
+      }))
+
       const functions = await ensureFunctions()
-      const fnItems = functions
+      const builtinFnItems = functions
         .filter((f) => !f.name.startsWith('faker.'))
         .map((f) => ({
           label: fnNameOf(f),
@@ -238,22 +269,52 @@ export function registerTplCompletion(
           documentation: {
             value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
           },
+          sortText: `20_${f.name}`,
+          range,
+        }))
+      const fakerFnItems = functions
+        .filter((f) => f.name.startsWith('faker.'))
+        .map((f) => ({
+          label: fnNameOf(f),
+          kind: monacoRef!.languages.CompletionItemKind.Function,
+          insertText: INSERTABLE.test(f.name)
+            ? f.signature.includes('(')
+              ? `${f.name}($0)`
+              : f.name
+            : fnNameOf(f),
+          insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+          documentation: {
+            value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+          },
+          sortText: `30_${f.name}`,
           range,
         }))
       const varItems = CTX_VARS.map((v) => ({
         label: v.label,
         kind: monacoRef!.languages.CompletionItemKind.Variable,
-        insertText: v.label,
+        insertText: v.insertText,
         detail: tr(v.detailKey),
+        sortText: v.sortText,
+        ...(v.triggerSuggest
+          ? { command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' } }
+          : {}),
         range,
       }))
-      return { incomplete: true, suggestions: [...fnItems, ...varItems] }
+      return {
+        incomplete: true,
+        suggestions: [...rootVarItems, ...varItems, ...builtinFnItems, ...fakerFnItems],
+      }
     },
-  })
+  }
+
+  for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
+    _completionDisposables.push(m.languages.registerCompletionItemProvider(lang, completionProvider))
+  }
 
   if (!_hoverRegistered) {
     _hoverRegistered = true
-    _hoverDisposable = m.languages.registerHoverProvider(LANG_ID, {
+    const hoverProvider: MonacoType.languages.HoverProvider = {
       async provideHover(model, position) {
         const word = model.getWordAtPosition(position)
         if (!word) return null
@@ -297,13 +358,16 @@ export function registerTplCompletion(
           }
         }
 
-        const ctx = CTX_VARS.find((v) => v.label === token)
+        const ctx = CTX_VARS.find((v) => v.label.replace(/\.$/, '') === token)
         if (ctx) {
           return { contents: [{ value: `**${ctx.label}** — ${tr(ctx.detailKey)}` }] }
         }
         return null
       },
-    })
+    }
+    for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
+      _hoverDisposables.push(m.languages.registerHoverProvider(lang, hoverProvider))
+    }
   }
 
   return true

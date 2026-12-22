@@ -980,12 +980,15 @@ onBeforeUnmount(() => {
 
             <label class="sm-field">
               <span class="sm-field-label">{{ t('mock.contentTypeLabel') }}</span>
-              <input
-                type="text"
-                class="sm-input sm-mono compact-input"
-                :value="currentContentType"
+              <VarInput
+                input-class="sm-input sm-mono compact-input"
+                :model-value="currentContentType"
+                :static-suggestions="COMMON_CONTENT_TYPES"
+                :open-static-on-focus="true"
+                :api-key="currentApiKey"
+                mode="mock"
                 placeholder="application/json"
-                @input="handleContentTypeChange(($event.target as HTMLInputElement).value)"
+                @update:model-value="handleContentTypeChange($event)"
               />
             </label>
 
@@ -1461,13 +1464,14 @@ onBeforeUnmount(() => {
                   </label>
                   <label class="sm-field">
                     <span class="sm-field-label">{{ t('mock.wsMatchVal') }}</span>
-                    <input
-                      type="text"
-                      class="sm-input sm-mono compact-input"
-                      :value="rule.match_value"
-                      @input="
+                    <VarInput
+                      input-class="sm-input sm-mono compact-input"
+                      :model-value="rule.match_value"
+                      :api-key="currentApiKey"
+                      mode="mock"
+                      @update:model-value="
                         handleUpdateWsOnMessage(idx, (r) => {
-                          r.match_value = ($event.target as HTMLInputElement).value
+                          r.match_value = $event
                         })
                       "
                     />

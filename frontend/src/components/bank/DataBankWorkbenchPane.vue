@@ -21,6 +21,33 @@ import {
 } from 'lucide-vue-next'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
+
+const COMMON_REDIS_COMMANDS = [
+  'GET',
+  'SET',
+  'DEL',
+  'EXISTS',
+  'EXPIRE',
+  'TTL',
+  'INCR',
+  'DECR',
+  'HGET',
+  'HSET',
+  'HDEL',
+  'HGETALL',
+  'LPUSH',
+  'RPUSH',
+  'LPOP',
+  'RPOP',
+  'LRANGE',
+  'SADD',
+  'SMEMBERS',
+  'ZADD',
+  'ZRANGE',
+  'MGET',
+  'MSET',
+  'PING',
+]
 import { useBankStore } from '../../stores/bank.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -2388,16 +2415,16 @@ onBeforeUnmount(() => {
                 <label class="sm-field-label" for="sm-bank-var-value">
                   {{ t('bank.varValueLabel') }}
                 </label>
-                <textarea
+                <VarTextArea
                   id="sm-bank-var-value"
-                  :value="selectedVariable.value ?? ''"
-                  rows="3"
-                  class="sm-textarea sm-mono"
+                  :model-value="selectedVariable.value ?? ''"
+                  :rows="3"
+                  textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.varValuePlaceholder')"
                   data-testid="bank-var-plain-value"
-                  @input="
+                  @update:model-value="
                     updateSelectedVariable((next) => {
-                      next.value = ($event.target as HTMLTextAreaElement).value
+                      next.value = $event
                     })
                   "
                 />
@@ -2736,16 +2763,18 @@ onBeforeUnmount(() => {
                   <label class="sm-field-label" for="sm-bank-op-redis-cmd">
                     {{ t('bank.opRedisCmdLabel') }}
                   </label>
-                  <input
+                  <VarInput
                     id="sm-bank-op-redis-cmd"
-                    :value="selectedOp.redis_command ?? ''"
-                    type="text"
-                    class="sm-input sm-mono"
+                    :model-value="selectedOp.redis_command ?? ''"
+                    input-class="sm-input sm-mono"
+                    :static-suggestions="COMMON_REDIS_COMMANDS"
+                    :open-static-on-focus="true"
+                    :template-suggest="false"
                     :placeholder="t('bank.opRedisCmdPlaceholder')"
                     data-testid="bank-op-redis-cmd-input"
-                    @input="
+                    @update:model-value="
                       updateSelectedOperation((next) => {
-                        next.redis_command = ($event.target as HTMLInputElement).value
+                        next.redis_command = $event
                       })
                     "
                   />
@@ -2917,14 +2946,14 @@ onBeforeUnmount(() => {
                 <label class="sm-field-label" for="sm-bank-op-vars">
                   {{ t('bank.opRuntimeVarsLabel') }}
                 </label>
-                <textarea
+                <VarTextArea
                   id="sm-bank-op-vars"
-                  :value="selectedOpVarsDraft"
-                  rows="3"
-                  class="sm-textarea sm-mono"
+                  :model-value="selectedOpVarsDraft"
+                  :rows="3"
+                  textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.opRuntimeVarsPlaceholder')"
                   data-testid="bank-op-vars-input"
-                  @input="handleOpVarsInput(($event.target as HTMLTextAreaElement).value)"
+                  @update:model-value="handleOpVarsInput($event)"
                 />
                 <span v-if="opVarsError" class="field-error-text">{{ opVarsError }}</span>
               </div>

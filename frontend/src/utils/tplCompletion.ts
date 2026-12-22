@@ -103,9 +103,14 @@ export function buildVarsNamespaceSeeds(token: string): CompletionSeed[] {
   }))
 }
 
-export function buildEnvVarSeeds(vars: EnvVarMeta[], typed: string): CompletionSeed[] {
+export function buildEnvVarSeeds(
+  vars: EnvVarMeta[],
+  typed: string,
+  token = 'vars.',
+): CompletionSeed[] {
   const out: CompletionSeed[] = []
   const typedLower = typed.toLowerCase()
+  const needsDot = token === 'vars'
   for (const v of vars) {
     if (typedLower && !v.key.toLowerCase().startsWith(typedLower)) continue
     const detail = v.isSecret
@@ -114,12 +119,122 @@ export function buildEnvVarSeeds(vars: EnvVarMeta[], typed: string): CompletionS
     out.push({
       label: v.key,
       kind: 'Variable',
-      insertText: v.key,
+      insertText: needsDot ? `.${v.key}` : v.key,
       detail,
       filterText: v.key,
       sortText: `0_env_${v.key}`,
     })
   }
+  return out
+}
+
+export function buildDirectGlobalVarSeeds(
+  vars: BankVarMeta[],
+  typed: string,
+  token = 'vars.',
+  excludeKeys?: Set<string>,
+): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  const typedLower = typed.toLowerCase()
+  const needsDot = token === 'vars'
+  for (const v of vars) {
+    if (excludeKeys?.has(v.name)) continue
+    if (typedLower && !v.name.toLowerCase().startsWith(typedLower)) continue
+    const desc = v.isSecret ? tr('varSuggest.secretMasked') : v.description?.trim()
+    out.push({
+      label: v.name,
+      kind: 'Variable',
+      insertText: needsDot ? `.${v.name}` : v.name,
+      detail:
+        desc ||
+        (v.source === 'auto'
+          ? tr('tplCompletion.globalFromWriteback')
+          : tr('tplCompletion.globalPlain')),
+      documentation: v.isSecret ? undefined : (desc || undefined),
+      filterText: v.name,
+      sortText: `1_global_${v.name}`,
+    })
+  }
+  return out
+}
+
+/**
+ * Builds root-level `${...}` variable suggestions so users see env/interface/global
+ * variables immediately upon typing `${` without having to type `vars.` first.
+ */
+export function buildRootTemplateVarSeeds(
+  envVars: EnvVarMeta[],
+  globalVars: BankVarMeta[],
+  interfaceCaps: string[],
+  typed: string,
+): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  const seen = new Set<string>()
+  const needle = (typed || '').toLowerCase()
+
+  const matches = (candidate: string): boolean =>
+    !needle || candidate.toLowerCase().includes(needle)
+
+  for (const v of envVars) {
+    const expr = `vars.${v.key}`
+    if (seen.has(expr) || !matches(expr)) continue
+    seen.add(expr)
+    out.push({
+      label: expr,
+      kind: 'Variable',
+      insertText: expr,
+      detail: v.isSecret
+        ? tr('varSuggest.secretMasked')
+        : (v.description?.trim() || (v.envName ? tr('varSuggest.envSource', { name: v.envName }) : tr('varSuggest.badgeEnv'))),
+      filterText: expr,
+      sortText: `00_${v.key}`,
+    })
+  }
+
+  for (const name of interfaceCaps) {
+    const expr = `vars.interface.${name}`
+    if (seen.has(expr) || !matches(expr)) continue
+    seen.add(expr)
+    out.push({
+      label: expr,
+      kind: 'Variable',
+      insertText: expr,
+      detail: tr('tplCompletion.ifaceVarDetail'),
+      filterText: expr,
+      sortText: `01_${name}`,
+    })
+  }
+
+  for (const v of globalVars) {
+    const desc = v.isSecret
+      ? tr('varSuggest.secretMasked')
+      : (v.description?.trim() || tr('tplCompletion.globalPlain'))
+    const directExpr = `vars.${v.name}`
+    if (!seen.has(directExpr) && matches(directExpr)) {
+      seen.add(directExpr)
+      out.push({
+        label: directExpr,
+        kind: 'Variable',
+        insertText: directExpr,
+        detail: desc,
+        filterText: directExpr,
+        sortText: `02_a_${v.name}`,
+      })
+    }
+    const nsExpr = `vars.global.${v.name}`
+    if (!seen.has(nsExpr) && matches(nsExpr)) {
+      seen.add(nsExpr)
+      out.push({
+        label: nsExpr,
+        kind: 'Variable',
+        insertText: nsExpr,
+        detail: desc,
+        filterText: nsExpr,
+        sortText: `02_b_${v.name}`,
+      })
+    }
+  }
+
   return out
 }
 

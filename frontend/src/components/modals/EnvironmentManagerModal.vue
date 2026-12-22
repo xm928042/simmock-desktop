@@ -25,6 +25,7 @@ import {
   isValidEnvSlug,
 } from '../../utils/envBankDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import VarInput from '../common/VarInput.vue'
 
 interface EditableEnvVariable extends EnvVariableSpec {
   _rowId: number
@@ -913,12 +914,16 @@ onBeforeUnmount(() => {
                     </div>
 
                     <div v-if="!row.is_secret" class="var-bottom-grid">
-                      <input
-                        v-model="row.default_value"
-                        type="text"
-                        class="sm-input sm-mono"
+                      <VarInput
+                        :model-value="row.default_value ?? ''"
+                        input-class="sm-input sm-mono"
                         :placeholder="t('envManager.valuePlaceholder')"
-                        @input="handleMetaOrVarsChange"
+                        @update:model-value="
+                          (val) => {
+                            row.default_value = val
+                            handleMetaOrVarsChange()
+                          }
+                        "
                       />
                       <input
                         v-model="row.description"

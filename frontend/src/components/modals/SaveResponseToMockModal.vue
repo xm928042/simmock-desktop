@@ -27,6 +27,7 @@ import {
   type ResponseSaveSnapshot,
 } from '../../utils/mockBridge.ts'
 import { defaultPathForProtocol, extractUrlPath } from '../../utils/requestDraft.ts'
+import VarTextArea from '../common/VarTextArea.vue'
 
 type TargetMode = 'append' | 'create'
 type PayloadMode = 'raw' | 'templatized'
@@ -644,18 +645,20 @@ onBeforeUnmount(() => {
                 {{ templatizeError }}
               </div>
 
-              <textarea
+              <VarTextArea
                 v-if="payloadMode === 'raw'"
                 v-model="rawBodyDraft"
-                rows="8"
-                class="sm-textarea sm-mono body-preview-textarea"
+                :rows="8"
+                textarea-class="sm-textarea sm-mono body-preview-textarea"
+                mode="mock"
               />
-              <textarea
+              <VarTextArea
                 v-else
                 v-model="templatizedBodyDraft"
-                rows="8"
-                class="sm-textarea sm-mono body-preview-textarea"
+                :rows="8"
+                textarea-class="sm-textarea sm-mono body-preview-textarea"
                 :placeholder="templatizeLoading ? t('traffic.templatizing') : ''"
+                mode="mock"
               />
             </div>
 
