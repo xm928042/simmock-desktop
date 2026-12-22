@@ -5,14 +5,15 @@ import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-vue-next'
 import KvTableEditor from './KvTableEditor.vue'
 import type { KvRow } from '../../utils/apiDraft.ts'
 import {
-  COMMON_CONTENT_TYPES,
   COMMON_HEADER_NAMES,
+  getHeaderValueSuggestions,
   type AutoHeaderRow,
 } from '../../utils/httpDebugHelpers.ts'
 
 defineProps<{
   modelValue: KvRow[]
   autoHeaders: AutoHeaderRow[]
+  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -119,7 +120,8 @@ function formatAutoValue(row: AutoHeaderRow): string {
       :show-secret-hint="true"
       :allow-bulk-edit="true"
       :key-suggestions="COMMON_HEADER_NAMES"
-      :value-suggestions="COMMON_CONTENT_TYPES"
+      :value-suggestions-for-key="getHeaderValueSuggestions"
+      :interface-vars="interfaceVars"
       @update:model-value="emit('update:modelValue', $event)"
     />
   </div>

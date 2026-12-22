@@ -81,6 +81,69 @@ pub struct DebugGrpcCommandRequest {
     pub request: DebugGrpcRequest,
 }
 
+/// Metadata entry describing a built-in template function or `simmock-faker` method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateFunctionMeta {
+    /// Callable identifier (e.g. `"random_int"` or `"faker.id_card_cn"`).
+    pub name: String,
+    /// Logical category (`"random"`, `"id"`, `"time"`, `"encode"`, `"utils"`, `"http"`, or `"faker"`).
+    pub category: String,
+    /// Display signature (e.g. `"random_int(min, max)"`).
+    pub signature: String,
+    /// Return value hint string (`"any"` / `"str"`).
+    pub returns: String,
+    /// Simplified Chinese description.
+    pub description: String,
+    /// English description.
+    pub description_en: String,
+    /// Example template expression.
+    pub example: String,
+}
+
+/// Builds the authoritative template function + Faker method catalog from `simmock-core`.
+pub fn collect_template_function_catalog() -> Vec<TemplateFunctionMeta> {
+    let builtin = simmock_template::builtin_function_catalog();
+    let faker = simmock_faker::method_catalog();
+    let mut items = Vec::with_capacity(builtin.len() + faker.len());
+
+    for doc in builtin {
+        items.push(TemplateFunctionMeta {
+            name: doc.name.to_string(),
+            category: doc.category.to_string(),
+            signature: doc.signature.to_string(),
+            returns: "any".to_string(),
+            description: doc.description_zh.to_string(),
+            description_en: doc.description_en.to_string(),
+            example: format!("${{{}}}", doc.signature),
+        });
+    }
+
+    for doc in faker {
+        let (description, description_en) = if doc.cn_only {
+            (
+                format!("{}（仅 zh_CN 语种）", doc.description_zh),
+                format!("{} (zh_CN only)", doc.description_en),
+            )
+        } else {
+            (
+                doc.description_zh.to_string(),
+                doc.description_en.to_string(),
+            )
+        };
+        items.push(TemplateFunctionMeta {
+            name: format!("faker.{}", doc.name),
+            category: "faker".to_string(),
+            signature: format!("faker.{}", doc.signature),
+            returns: "str".to_string(),
+            description,
+            description_en,
+            example: format!("${{faker.{}}}", doc.signature),
+        });
+    }
+
+    items
+}
+
 /// Request payload for `template_preview`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -744,6 +807,11 @@ pub async fn proto_inspect(
 }
 
 #[tauri::command]
+pub fn template_list_functions() -> Result<Vec<TemplateFunctionMeta>, DesktopHostError> {
+    Ok(collect_template_function_catalog())
+}
+
+#[tauri::command]
 pub async fn template_preview(
     runtime: State<'_, DesktopHostRuntime>,
     req: TemplatePreviewRequest,
@@ -1282,5 +1350,41 @@ mod tests {
             resolve_optional_workspace_id(None, Some("ws-only".to_string())),
             Some("ws-only".to_string())
         );
+    }
+
+    #[test]
+    fn collect_template_function_catalog_returns_all_74_unique_entries() {
+        let catalog = collect_template_function_catalog();
+        assert_eq!(catalog.len(), 74);
+
+        let mut names = std::collections::HashSet::new();
+        for item in &catalog {
+            assert!(
+                names.insert(item.name.as_str()),
+                "duplicate template catalog entry: {}",
+                item.name
+            );
+            assert!(
+                !item.description.trim().is_empty(),
+                "missing Chinese description for {}",
+                item.name
+            );
+            assert!(
+                !item.description_en.trim().is_empty(),
+                "missing English description for {}",
+                item.name
+            );
+            assert!(
+                item.example.starts_with("${") && item.example.ends_with('}'),
+                "invalid example format for {}: {}",
+                item.name,
+                item.example
+            );
+        }
+
+        assert!(names.contains("uuid"));
+        assert!(names.contains("random_int"));
+        assert!(names.contains("faker.id_card_cn"));
+        assert!(names.contains("faker.name"));
     }
 }

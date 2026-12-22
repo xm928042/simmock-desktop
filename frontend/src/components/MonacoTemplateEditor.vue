@@ -3,6 +3,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type * as MonacoType from 'monaco-editor'
 import { useWorkbenchStore } from '../stores/workbench.ts'
 import { LANG_ID, registerTplCompletion } from '../utils/tplCompletionProvider.ts'
+import { loadTemplateFunctionCatalog } from '../utils/templateCatalog.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -98,85 +99,7 @@ onMounted(async () => {
     }
     defineThemes(m)
     registerTplCompletion(m, {
-      loadFunctions: async () => [
-        {
-          name: 'faker.name',
-          name_en: 'faker.name',
-          category: 'faker',
-          signature: 'faker.name()',
-          signature_en: 'faker.name()',
-          returns: 'str',
-          description: '生成随机姓名',
-          description_en: 'Generate a random person name',
-          example: '${faker.name()}',
-        },
-        {
-          name: 'faker.uuid',
-          name_en: 'faker.uuid',
-          category: 'faker',
-          signature: 'faker.uuid()',
-          signature_en: 'faker.uuid()',
-          returns: 'str',
-          description: '生成 UUID 字符串',
-          description_en: 'Generate UUID string',
-          example: '${faker.uuid()}',
-        },
-        {
-          name: 'faker.phone',
-          name_en: 'faker.phone',
-          category: 'faker',
-          signature: 'faker.phone()',
-          signature_en: 'faker.phone()',
-          returns: 'str',
-          description: '生成合法手机号',
-          description_en: 'Generate a valid mobile phone number',
-          example: '${faker.phone()}',
-        },
-        {
-          name: 'faker.email',
-          name_en: 'faker.email',
-          category: 'faker',
-          signature: 'faker.email()',
-          signature_en: 'faker.email()',
-          returns: 'str',
-          description: '生成随机邮箱地址',
-          description_en: 'Generate a random email address',
-          example: '${faker.email()}',
-        },
-        {
-          name: 'faker.id_card',
-          name_en: 'faker.id_card',
-          category: 'faker',
-          signature: 'faker.id_card()',
-          signature_en: 'faker.id_card()',
-          returns: 'str',
-          description: '生成带真实校验位的身份证号',
-          description_en: 'Generate Chinese ID card with valid checksum',
-          example: '${faker.id_card()}',
-        },
-        {
-          name: 'repeat',
-          name_en: 'repeat',
-          category: 'directive',
-          signature: 'repeat(min, max)',
-          signature_en: 'repeat(min, max)',
-          returns: 'list',
-          description: '重复生成数组元素',
-          description_en: 'Repeat array element template',
-          example: 'repeat(3, 5)',
-        },
-        {
-          name: 'now_iso',
-          name_en: 'now_iso',
-          category: 'datetime',
-          signature: 'now_iso()',
-          signature_en: 'now_iso()',
-          returns: 'str',
-          description: '当前 UTC ISO8601 时间戳',
-          description_en: 'Current UTC ISO8601 timestamp',
-          example: '${now_iso()}',
-        },
-      ],
+      loadFunctions: () => loadTemplateFunctionCatalog(),
     })
 
     editor = m.editor.create(hostRef.value, {
@@ -196,6 +119,10 @@ onMounted(async () => {
       folding: true,
       renderLineHighlight: isEditorReadOnly() ? 'none' : 'line',
       wordWrap: props.wordWrap,
+      quickSuggestions: { other: true, comments: false, strings: true },
+      suggestOnTriggerCharacters: true,
+      acceptSuggestionOnEnter: 'on',
+      wordBasedSuggestions: 'off',
     })
 
     editor.onDidChangeModelContent(() => {

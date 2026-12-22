@@ -25,6 +25,8 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-vue-next'
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 import AssertionsEditor from '../api/AssertionsEditor.vue'
 import { useScenariosStore } from '../../stores/scenarios.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -1910,15 +1912,14 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                           <span class="sm-field-label">
                             {{ t('scenarios.stepOverrideBodyLabel') }}
                           </span>
-                          <textarea
-                            rows="2"
-                            class="sm-textarea sm-mono"
-                            :value="step.override_body ?? ''"
+                          <VarTextArea
+                            :rows="2"
+                            textarea-class="sm-textarea sm-mono"
+                            :model-value="step.override_body ?? ''"
                             :placeholder="t('scenarios.stepOverrideBodyPlaceholder')"
-                            @input="
+                            @update:model-value="
                               mutateStep(lane.phase, idx, (s) => {
-                                const val = ($event.target as HTMLTextAreaElement).value
-                                s.override_body = val.length > 0 ? val : null
+                                s.override_body = $event.length > 0 ? $event : null
                               })
                             "
                           />
@@ -1976,20 +1977,15 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                         </label>
                         <label class="sm-field">
                           <span class="sm-field-label">{{ t('scenarios.stepVarValueLabel') }}</span>
-                          <input
-                            type="text"
-                            class="sm-input sm-mono"
-                            :value="
+                          <VarInput
+                            input-class="sm-input sm-mono"
+                            :model-value="
                               setVarDraftByUid[getStepUid(lane.phase, idx)] ??
                               formatStepVarDraft(step.value)
                             "
                             placeholder="${faker.uuid()}"
-                            @input="
-                              handleStepVarValueInput(
-                                lane.phase,
-                                idx,
-                                ($event.target as HTMLInputElement).value,
-                              )
+                            @update:model-value="
+                              handleStepVarValueInput(lane.phase, idx, $event)
                             "
                           />
                         </label>

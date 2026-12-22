@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 import { useI18n } from 'vue-i18n'
 import {
   ArrowDown,
@@ -48,9 +50,6 @@ const STEP_KINDS: Array<{ kind: ScenarioStepKind; labelKey: string }> = [
 ]
 
 const EXTRACT_SOURCES = ['body', 'header', 'status', 'result'] as const
-
-const apiListId = `sm-step-api-keys-${Math.random().toString(36).slice(2, 8)}`
-const bankOpListId = `sm-step-bank-ops-${Math.random().toString(36).slice(2, 8)}`
 
 function stepKindLabel(kind: ScenarioStepKind): string {
   const found = STEP_KINDS.find((item) => item.kind === kind)
@@ -187,13 +186,6 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
       </div>
     </div>
 
-    <datalist :id="apiListId">
-      <option v-for="key in availableApiKeys" :key="key" :value="key" />
-    </datalist>
-    <datalist :id="bankOpListId">
-      <option v-for="key in availableBankOps" :key="key" :value="key" />
-    </datalist>
-
     <div v-if="modelValue.length === 0" class="pipeline-empty">
       {{ t('api.stepEmpty') }}
     </div>
@@ -274,14 +266,13 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
             </label>
             <label class="sm-field">
               <span class="sm-field-label">{{ t('api.stepVarValue') }}</span>
-              <input
-                type="text"
-                class="sm-input sm-mono compact-input"
-                :value="formatJsonInput(step.value)"
+              <VarInput
+                input-class="sm-input sm-mono compact-input"
+                :model-value="formatJsonInput(step.value)"
                 placeholder="${faker.uuid()}"
-                @input="
+                @update:model-value="
                   mutateStep(idx, (s) => {
-                    s.value = parseJsonInput(($event.target as HTMLInputElement).value)
+                    s.value = parseJsonInput($event)
                   })
                 "
               />
@@ -291,30 +282,30 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
           <div v-else-if="step.kind === 'api_call'" class="step-stack">
             <label class="sm-field">
               <span class="sm-field-label">{{ t('api.stepApiKey') }}</span>
-              <input
-                type="text"
-                class="sm-input sm-mono compact-input"
-                :list="apiListId"
-                :value="step.api_key ?? ''"
+              <VarInput
+                input-class="sm-input sm-mono compact-input"
+                :model-value="step.api_key ?? ''"
+                :static-suggestions="availableApiKeys"
+                :open-static-on-focus="true"
+                :template-suggest="false"
                 placeholder="http:GET:/api/orders"
-                @input="
+                @update:model-value="
                   mutateStep(idx, (s) => {
-                    s.api_key = ($event.target as HTMLInputElement).value
+                    s.api_key = $event
                   })
                 "
               />
             </label>
             <label class="sm-field">
               <span class="sm-field-label">{{ t('api.stepOverrideBody') }}</span>
-              <textarea
-                rows="2"
-                class="sm-textarea sm-mono"
-                :value="step.override_body ?? ''"
+              <VarTextArea
+                :rows="2"
+                textarea-class="sm-textarea sm-mono"
+                :model-value="step.override_body ?? ''"
                 placeholder='{"key": "${vars.token}"}'
-                @input="
+                @update:model-value="
                   mutateStep(idx, (s) => {
-                    const val = ($event.target as HTMLTextAreaElement).value
-                    s.override_body = val.length > 0 ? val : null
+                    s.override_body = $event.length > 0 ? $event : null
                   })
                 "
               />
@@ -324,15 +315,16 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
           <div v-else-if="step.kind === 'bank_op'" class="sm-field-grid">
             <label class="sm-field">
               <span class="sm-field-label">{{ t('api.stepBankOpKey') }}</span>
-              <input
-                type="text"
-                class="sm-input sm-mono compact-input"
-                :list="bankOpListId"
-                :value="step.operation_key ?? ''"
+              <VarInput
+                input-class="sm-input sm-mono compact-input"
+                :model-value="step.operation_key ?? ''"
+                :static-suggestions="availableBankOps"
+                :open-static-on-focus="true"
+                :template-suggest="false"
                 placeholder="count_orders"
-                @input="
+                @update:model-value="
                   mutateStep(idx, (s) => {
-                    s.operation_key = ($event.target as HTMLInputElement).value
+                    s.operation_key = $event
                   })
                 "
               />

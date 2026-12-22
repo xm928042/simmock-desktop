@@ -51,6 +51,12 @@ import { protocolDisplayBadge } from './utils/apiDraft.ts'
 import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
 import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
+import {
+  setCompletionCaptureVars,
+  setCompletionEnvVars,
+  setCompletionWorkspaceVars,
+} from './utils/tplCompletionProvider.ts'
+import { collectWorkspaceVarCatalog } from './utils/varContext.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -168,8 +174,39 @@ watch(
       scenarios.resetForWorkspace()
       load.resetForWorkspace()
       traffic.resetForWorkspace()
+      setCompletionEnvVars([])
+      setCompletionWorkspaceVars([])
+      setCompletionCaptureVars([])
     }
   },
+)
+
+watch(
+  () => [
+    workspace.draftProject,
+    workspace.activeEnvSlug,
+    workspace.secretKeyCache,
+    workbench.selectedMockApiKey,
+  ] as const,
+  ([project, envSlug, secretKeys, mockApiKey]) => {
+    const catalog = collectWorkspaceVarCatalog(project, envSlug, secretKeys, [], mockApiKey)
+    setCompletionEnvVars(
+      catalog.envVars.map((item) => ({
+        key: item.key,
+        envName: item.envName,
+        isSecret: item.isSecret,
+      })),
+    )
+    setCompletionWorkspaceVars(
+      catalog.globalVars.map((item) => ({
+        name: item.name,
+        description: item.description,
+        isSecret: item.isSecret,
+      })),
+    )
+    setCompletionCaptureVars(catalog.interfaceVars.map((item) => item.name))
+  },
+  { immediate: true, deep: true },
 )
 
 function handleQuickCreateRequest(protocol: ProtocolKind): void {

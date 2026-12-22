@@ -26,6 +26,7 @@ import ProtocolBodyEditor from './ProtocolBodyEditor.vue'
 import RequestSettingsEditor from './RequestSettingsEditor.vue'
 import ResponseInspectorPane from './ResponseInspectorPane.vue'
 import SaveResponseToMockModal from '../modals/SaveResponseToMockModal.vue'
+import VarInput from '../common/VarInput.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore, type TabDebugState } from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
@@ -86,6 +87,19 @@ const actionToast = ref<{
   mockTarget?: { apiKey: string; stubName: string }
 } | null>(null)
 const curlCopied = ref(false)
+
+const extractVarNames = computed<string[]>(() => {
+  const rules = debugState.value?.extractRules ?? []
+  const seen = new Set<string>()
+  const names: string[] = []
+  for (const rule of rules) {
+    const name = rule.variable_name?.trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+})
 
 // Local assertions store for ephemeral quick_request tabs
 const quickAssertionsByTab = reactive<Record<string, AssertionSpec[]>>({})
@@ -770,18 +784,18 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           <option v-for="m in HTTP_METHODS" :key="m" :value="m">{{ m }}</option>
         </select>
 
-        <input
-          type="text"
-          class="sm-input sm-mono url-input"
-          :value="debugState.url"
+        <VarInput
+          input-class="sm-input sm-mono url-input"
+          :model-value="debugState.url"
           :disabled="isWsActive || (debugState.protocol === 'sse' && debugState.running)"
           :placeholder="
             debugState.protocol === 'grpc'
               ? t('api.grpcEndpointPlaceholder')
               : t('api.urlPlaceholder')
           "
-          @input="handleUrlInput(($event.target as HTMLInputElement).value)"
-          @keydown.enter.prevent="debugState.protocol === 'websocket' ? handleConnectWs() : handleSend()"
+          :interface-vars="extractVarNames"
+          @update:model-value="handleUrlInput"
+          @enter="debugState.protocol === 'websocket' ? handleConnectWs() : handleSend()"
         />
 
         <button
@@ -1066,6 +1080,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
                   :model-value="debugState.pathParams"
                   :show-description="true"
                   :show-secret-hint="true"
+                  :interface-vars="extractVarNames"
                   @update:model-value="handlePathParamsUpdate"
                 />
               </div>
@@ -1079,6 +1094,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
                   :show-description="true"
                   :show-secret-hint="true"
                   :allow-bulk-edit="true"
+                  :interface-vars="extractVarNames"
                   @update:model-value="handleParamsUpdate"
                 />
               </div>
@@ -1088,6 +1104,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               v-else-if="activeSubTab === 'headers'"
               :model-value="debugState.headers"
               :auto-headers="autoHeaders"
+              :interface-vars="extractVarNames"
               @update:model-value="handleHeadersUpdate"
               @toggle-auto-header="handleToggleAutoHeader"
               @jump-to-auth="activeSubTab = 'auth'"
@@ -1097,6 +1114,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               v-else-if="activeSubTab === 'auth'"
               :model-value="debugState.auth"
               :env-slug="workspace.activeEnvSlug"
+              :interface-vars="extractVarNames"
               @update:model-value="handleAuthUpdate"
             />
 
@@ -1107,6 +1125,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               :workspace-id="workspace.activeWorkspaceId"
               :env-slug="workspace.activeEnvSlug"
               :theme="workbench.theme"
+              :interface-vars="extractVarNames"
               @dirty="handleBodyDirty"
               @grpc-config-change="handleGrpcConfigChange"
             />
@@ -1122,6 +1141,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               </div>
               <AssertionsEditor
                 :model-value="activeAssertions"
+                :interface-vars="extractVarNames"
                 @update:model-value="handleUpdateAssertions"
               />
             </div>

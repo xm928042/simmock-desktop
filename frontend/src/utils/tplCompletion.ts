@@ -7,6 +7,14 @@ export interface BankVarMeta {
   name: string
   description?: string | null
   source?: string | null
+  isSecret?: boolean
+}
+
+export interface EnvVarMeta {
+  key: string
+  envName?: string
+  description?: string | null
+  isSecret?: boolean
 }
 
 export interface PlainRange {
@@ -93,6 +101,26 @@ export function buildVarsNamespaceSeeds(token: string): CompletionSeed[] {
     filterText: ns,
     sortText: ns === 'interface' ? '0_interface' : '1_global',
   }))
+}
+
+export function buildEnvVarSeeds(vars: EnvVarMeta[], typed: string): CompletionSeed[] {
+  const out: CompletionSeed[] = []
+  const typedLower = typed.toLowerCase()
+  for (const v of vars) {
+    if (typedLower && !v.key.toLowerCase().startsWith(typedLower)) continue
+    const detail = v.isSecret
+      ? tr('varSuggest.secretMasked')
+      : (v.description?.trim() || (v.envName ? tr('varSuggest.envSource', { name: v.envName }) : tr('varSuggest.badgeEnv')))
+    out.push({
+      label: v.key,
+      kind: 'Variable',
+      insertText: v.key,
+      detail,
+      filterText: v.key,
+      sortText: `0_env_${v.key}`,
+    })
+  }
+  return out
 }
 
 export function buildInterfaceVarSeeds(caps: string[], typed: string): CompletionSeed[] {

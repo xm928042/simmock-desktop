@@ -571,6 +571,7 @@ pub fn run() {
             commands::debug_ws_disconnect,
             commands::debug_execute_grpc,
             commands::proto_inspect,
+            commands::template_list_functions,
             commands::template_preview,
             commands::matcher_templatize,
             commands::matcher_schema_diff,

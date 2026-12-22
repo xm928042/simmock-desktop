@@ -1,5 +1,6 @@
 import type * as MonacoType from 'monaco-editor/esm/vs/editor/editor.api'
 import {
+  buildEnvVarSeeds,
   buildGlobalVarSeeds,
   buildInterfaceVarSeeds,
   buildVarsNamespaceSeeds,
@@ -7,6 +8,7 @@ import {
   memberExprAt,
   typedReplaceRange,
   type BankVarMeta,
+  type EnvVarMeta,
   type SeedKind,
 } from './tplCompletion.ts'
 import { i18n } from '../i18n/index.ts'
@@ -28,15 +30,16 @@ let _deps: TplCompletionDeps | null = null
 let _functionsCache: FunctionMeta[] | null = null
 let _functionsPromise: Promise<FunctionMeta[]> | null = null
 
+let envVars: EnvVarMeta[] = []
 let workspaceVars: BankVarMeta[] = []
 let interfaceCaps: string[] = []
-let currentWorkspaceId = 0
 
 export interface TplCompletionDeps {
   loadFunctions: () => Promise<FunctionMeta[]>
 }
 
 const CTX_VARS = [
+  { label: 'vars', detailKey: 'tplProvider.ctxVars' },
   { label: 'request', detailKey: 'tplProvider.ctxRequest' },
   { label: 'path', detailKey: 'tplProvider.ctxPath' },
   { label: 'faker', detailKey: 'tplProvider.ctxFaker' },
@@ -47,7 +50,10 @@ const REQUEST_PROPS = [
   { label: 'path', detailKey: 'tplProvider.propPath' },
   { label: 'headers', detailKey: 'tplProvider.propHeaders' },
   { label: 'query', detailKey: 'tplProvider.propQuery' },
+  { label: 'path_params', detailKey: 'tplProvider.propPathParams' },
   { label: 'body', detailKey: 'tplProvider.propBody' },
+  { label: 'raw_body', detailKey: 'tplProvider.propRawBody' },
+  { label: 'form', detailKey: 'tplProvider.propForm' },
   { label: 'client_ip', detailKey: 'tplProvider.propClientIp' },
 ]
 
@@ -95,6 +101,10 @@ function seedKindToMonaco(kind: SeedKind): MonacoType.languages.CompletionItemKi
   return monacoRef!.languages.CompletionItemKind[kind]
 }
 
+export function setCompletionEnvVars(vars: EnvVarMeta[]): void {
+  envVars = vars.slice()
+}
+
 export function setCompletionWorkspaceVars(vars: BankVarMeta[]): void {
   workspaceVars = vars.slice()
 }
@@ -112,9 +122,9 @@ export function disposeTplCompletion(): void {
   _hoverRegistered = false
   _functionsCache = null
   _functionsPromise = null
+  envVars = []
   workspaceVars = []
   interfaceCaps = []
-  currentWorkspaceId = 0
 }
 
 export function registerTplCompletion(
@@ -157,6 +167,33 @@ export function registerTplCompletion(
         }
       }
 
+      if (expr.startsWith('faker.')) {
+        const functions = await ensureFunctions()
+        const typedFaker = expr.slice('faker.'.length).toLowerCase()
+        const fakerItems = functions
+          .filter((f) => f.name.startsWith('faker.'))
+          .filter((f) => !typedFaker || f.name.slice('faker.'.length).toLowerCase().includes(typedFaker))
+          .map((f) => {
+            const shortName = f.name.slice('faker.'.length)
+            return {
+              label: shortName,
+              kind: monacoRef!.languages.CompletionItemKind.Function,
+              insertText: INSERTABLE.test(f.name)
+                ? f.signature.includes('(')
+                  ? `${f.name}($0)`
+                  : f.name
+                : fnNameOf(f),
+              insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+              detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+              documentation: {
+                value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+              },
+              range,
+            }
+          })
+        return { incomplete: true, suggestions: fakerItems }
+      }
+
       const varsMatch = matchVarsPrefix(inner)
       if (varsMatch) {
         const seeds =
@@ -164,7 +201,10 @@ export function registerTplCompletion(
             ? varsMatch.ns === 'interface'
               ? buildInterfaceVarSeeds(interfaceCaps, varsMatch.typed)
               : buildGlobalVarSeeds(workspaceVars, varsMatch.typed)
-            : buildVarsNamespaceSeeds(expr)
+            : [
+                ...buildVarsNamespaceSeeds(expr),
+                ...buildEnvVarSeeds(envVars, expr === 'vars' ? '' : varsMatch.typed),
+              ]
         if (!seeds.length) return { incomplete: true, suggestions: [] }
         const r = typedReplaceRange(position.lineNumber, position.column, varsMatch.typed)
         return {
@@ -183,21 +223,23 @@ export function registerTplCompletion(
       }
 
       const functions = await ensureFunctions()
-      const fnItems = functions.map((f) => ({
-        label: fnNameOf(f),
-        kind: monacoRef!.languages.CompletionItemKind.Function,
-        insertText: INSERTABLE.test(f.name)
-          ? f.signature.includes('(')
-            ? `${f.name}($0)`
-            : f.name
-          : fnNameOf(f),
-        insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
-        detail: `${fnSignatureOf(f)} -> ${f.returns}`,
-        documentation: {
-          value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
-        },
-        range,
-      }))
+      const fnItems = functions
+        .filter((f) => !f.name.startsWith('faker.'))
+        .map((f) => ({
+          label: fnNameOf(f),
+          kind: monacoRef!.languages.CompletionItemKind.Function,
+          insertText: INSERTABLE.test(f.name)
+            ? f.signature.includes('(')
+              ? `${f.name}($0)`
+              : f.name
+            : fnNameOf(f),
+          insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+          documentation: {
+            value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+          },
+          range,
+        }))
       const varItems = CTX_VARS.map((v) => ({
         label: v.label,
         kind: monacoRef!.languages.CompletionItemKind.Variable,

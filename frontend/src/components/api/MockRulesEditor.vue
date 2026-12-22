@@ -17,6 +17,8 @@ import {
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -48,11 +50,10 @@ import {
   COMMON_CONTENT_TYPES,
   COMMON_HEADER_NAMES,
   COMMON_RESPONSE_HEADER_NAMES,
+  getHeaderValueSuggestions,
 } from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
-
-const matchHeaderDatalistId = `sm-mock-match-headers-${Math.random().toString(36).slice(2, 8)}`
 
 const props = withDefaults(
   defineProps<{
@@ -1104,7 +1105,9 @@ onBeforeUnmount(() => {
               <KvTableEditor
                 :model-value="responseHeaderRows"
                 :key-suggestions="COMMON_RESPONSE_HEADER_NAMES"
-                :value-suggestions="COMMON_CONTENT_TYPES"
+                :value-suggestions-for-key="getHeaderValueSuggestions"
+                :api-key="currentApiKey"
+                mode="mock"
                 @update:model-value="handleResponseHeadersUpdate"
               />
             </div>
@@ -1166,19 +1169,20 @@ onBeforeUnmount(() => {
                 :key="`${bucket}-${rIdx}`"
                 class="matcher-row"
               >
-                <input
-                  type="text"
-                  class="sm-input sm-mono compact-input"
-                  :value="row.field"
-                  :list="bucket === 'match_headers' ? matchHeaderDatalistId : undefined"
+                <VarInput
+                  input-class="sm-input sm-mono compact-input"
+                  :model-value="row.field"
+                  :static-suggestions="bucket === 'match_headers' ? COMMON_HEADER_NAMES : []"
+                  :open-static-on-focus="bucket === 'match_headers'"
+                  :template-suggest="false"
                   :placeholder="
                     bucket === 'match_body'
                       ? t('mock.matchJsonPathPlaceholder')
                       : t('mock.matchFieldPlaceholder')
                   "
-                  @change="
+                  @update:model-value="
                     handleUpdateMatchRule(bucket, rIdx, {
-                      field: ($event.target as HTMLInputElement).value,
+                      field: $event,
                     })
                   "
                 />
@@ -1195,19 +1199,20 @@ onBeforeUnmount(() => {
                     {{ t(opt.labelKey) }}
                   </option>
                 </select>
-                <input
-                  type="text"
-                  class="sm-input sm-mono compact-input"
-                  :value="isExistenceOp(row.operator) ? '' : row.expected"
+                <VarInput
+                  input-class="sm-input sm-mono compact-input"
+                  :model-value="isExistenceOp(row.operator) ? '' : row.expected"
                   :disabled="isExistenceOp(row.operator)"
                   :placeholder="
                     isExistenceOp(row.operator)
                       ? t('api.assertionDisabledHint')
                       : t('api.valuePlaceholder')
                   "
-                  @change="
+                  :api-key="currentApiKey"
+                  mode="mock"
+                  @update:model-value="
                     handleUpdateMatchRule(bucket, rIdx, {
-                      expected: ($event.target as HTMLInputElement).value,
+                      expected: $event,
                     })
                   "
                 />
@@ -1221,9 +1226,6 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-          <datalist :id="matchHeaderDatalistId">
-            <option v-for="item in COMMON_HEADER_NAMES" :key="item" :value="item" />
-          </datalist>
         </section>
 
         <!-- Dynamic Response Template Editor + Real-time Preview -->
@@ -1337,14 +1339,14 @@ onBeforeUnmount(() => {
                 </label>
               </div>
               <div class="sse-data-row">
-                <textarea
-                  rows="2"
-                  class="sm-textarea sm-mono"
-                  :value="ev.data"
+                <VarTextArea
+                  :rows="2"
+                  textarea-class="sm-textarea sm-mono"
+                  :model-value="ev.data"
                   :placeholder="t('mock.sseEventData')"
-                  @input="
-                    handleUpdateSseEvent(idx, { data: ($event.target as HTMLTextAreaElement).value })
-                  "
+                  :api-key="currentApiKey"
+                  mode="mock"
+                  @update:model-value="handleUpdateSseEvent(idx, { data: $event })"
                 />
                 <button
                   type="button"
@@ -1397,13 +1399,14 @@ onBeforeUnmount(() => {
                   <option value="text">text</option>
                   <option value="binary">binary</option>
                 </select>
-                <input
-                  type="text"
-                  class="sm-input sm-mono compact-input"
-                  :value="frame.payload"
-                  @input="
+                <VarInput
+                  input-class="sm-input sm-mono compact-input"
+                  :model-value="frame.payload"
+                  :api-key="currentApiKey"
+                  mode="mock"
+                  @update:model-value="
                     handleUpdateWsOnConnect(idx, {
-                      payload: ($event.target as HTMLInputElement).value,
+                      payload: $event,
                     })
                   "
                 />
@@ -1488,18 +1491,18 @@ onBeforeUnmount(() => {
                   </label>
                 </div>
                 <div class="sse-data-row">
-                  <input
-                    type="text"
-                    class="sm-input sm-mono compact-input"
-                    :value="rule.replies[0]?.payload ?? ''"
+                  <VarInput
+                    input-class="sm-input sm-mono compact-input"
+                    :model-value="rule.replies[0]?.payload ?? ''"
                     :placeholder="t('mock.wsReplyPayload')"
-                    @input="
+                    :api-key="currentApiKey"
+                    mode="mock"
+                    @update:model-value="
                       handleUpdateWsOnMessage(idx, (r) => {
-                        const val = ($event.target as HTMLInputElement).value
                         if (r.replies.length === 0) {
-                          r.replies.push({ frame_type: 'text', payload: val })
+                          r.replies.push({ frame_type: 'text', payload: $event })
                         } else {
-                          r.replies[0].payload = val
+                          r.replies[0].payload = $event
                         }
                       })
                     "
@@ -1545,15 +1548,13 @@ onBeforeUnmount(() => {
               </label>
               <label class="sm-field">
                 <span class="sm-field-label">{{ t('mock.wsIntervalPayload') }}</span>
-                <input
-                  type="text"
-                  class="sm-input sm-mono compact-input"
-                  :value="selectedStub.ws_rules.interval_push.payload"
-                  @input="
-                    handleUpdateWsIntervalPush(
-                      'payload',
-                      ($event.target as HTMLInputElement).value,
-                    )
+                <VarInput
+                  input-class="sm-input sm-mono compact-input"
+                  :model-value="selectedStub.ws_rules.interval_push.payload"
+                  :api-key="currentApiKey"
+                  mode="mock"
+                  @update:model-value="
+                    handleUpdateWsIntervalPush('payload', $event)
                   "
                 />
               </label>

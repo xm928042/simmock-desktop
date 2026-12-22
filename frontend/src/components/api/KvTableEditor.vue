@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { KeyRound, List, Plus, Rows3, Trash2 } from 'lucide-vue-next'
 import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
 import { parseBulkKvText, serializeBulkKvText } from '../../utils/httpDebugHelpers.ts'
+import type { VarSuggestMode } from '../../utils/varSuggest.ts'
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -17,6 +20,10 @@ const props = withDefaults(
     allowBulkEdit?: boolean
     keySuggestions?: string[]
     valueSuggestions?: string[]
+    valueSuggestionsForKey?: (key: string) => string[]
+    interfaceVars?: string[]
+    apiKey?: string | null
+    mode?: VarSuggestMode
   }>(),
   {
     keyPlaceholder: '',
@@ -28,6 +35,10 @@ const props = withDefaults(
     allowBulkEdit: false,
     keySuggestions: () => [],
     valueSuggestions: () => [],
+    valueSuggestionsForKey: undefined,
+    interfaceVars: () => [],
+    apiKey: null,
+    mode: 'request',
   },
 )
 
@@ -38,9 +49,10 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const bulkMode = ref(false)
 const bulkDraft = ref('')
-const instanceId = `kv-${Math.random().toString(36).slice(2, 8)}`
-const keyListId = computed(() => (props.keySuggestions.length > 0 ? `${instanceId}-keys` : undefined))
-const valListId = computed(() => (props.valueSuggestions.length > 0 ? `${instanceId}-vals` : undefined))
+
+function resolveValueSuggestions(key: string): string[] {
+  return props.valueSuggestionsForKey ? props.valueSuggestionsForKey(key) : props.valueSuggestions
+}
 
 function toggleBulkMode(): void {
   if (props.readonly) return
@@ -105,13 +117,16 @@ function handleClearAll(): void {
     </div>
 
     <div v-if="bulkMode" class="kv-bulk-wrap">
-      <textarea
-        class="sm-input sm-mono kv-bulk-textarea sm-scroll"
-        :value="bulkDraft"
+      <VarTextArea
+        textarea-class="sm-input sm-mono kv-bulk-textarea sm-scroll"
+        :model-value="bulkDraft"
         :placeholder="t('api.bulkEditPlaceholder')"
         :aria-label="t('api.bulkEdit')"
-        rows="8"
-        @input="handleBulkInput(($event.target as HTMLTextAreaElement).value)"
+        :rows="8"
+        :mode="mode"
+        :interface-vars="interfaceVars"
+        :api-key="apiKey"
+        @update:model-value="handleBulkInput"
       />
     </div>
 
@@ -147,27 +162,33 @@ function handleClearAll(): void {
               />
             </td>
             <td class="col-key">
-              <input
-                type="text"
-                class="sm-input sm-mono kv-cell-input"
-                :value="row.key"
-                :list="keyListId"
+              <VarInput
+                input-class="sm-input sm-mono kv-cell-input"
+                :model-value="row.key"
                 :readonly="readonly"
                 :placeholder="keyPlaceholder || t('api.keyPlaceholder')"
                 :aria-label="t('api.keyPlaceholder')"
-                @input="handleUpdateField(idx, 'key', ($event.target as HTMLInputElement).value)"
+                :static-suggestions="keySuggestions"
+                :open-static-on-focus="keySuggestions.length > 0"
+                :template-suggest="true"
+                :interface-vars="interfaceVars"
+                :api-key="apiKey"
+                :mode="mode"
+                @update:model-value="handleUpdateField(idx, 'key', $event)"
               />
             </td>
             <td class="col-val">
-              <input
-                type="text"
-                class="sm-input sm-mono kv-cell-input"
-                :value="row.value"
-                :list="valListId"
+              <VarInput
+                input-class="sm-input sm-mono kv-cell-input"
+                :model-value="row.value"
                 :readonly="readonly"
                 :placeholder="valuePlaceholder || t('api.valuePlaceholder')"
                 :aria-label="t('api.valuePlaceholder')"
-                @input="handleUpdateField(idx, 'value', ($event.target as HTMLInputElement).value)"
+                :static-suggestions="resolveValueSuggestions(row.key)"
+                :interface-vars="interfaceVars"
+                :api-key="apiKey"
+                :mode="mode"
+                @update:model-value="handleUpdateField(idx, 'value', $event)"
               />
             </td>
             <td v-if="showDescription" class="col-desc">
@@ -195,13 +216,6 @@ function handleClearAll(): void {
         </tbody>
       </table>
     </div>
-
-    <datalist v-if="keyListId" :id="keyListId">
-      <option v-for="item in keySuggestions" :key="item" :value="item" />
-    </datalist>
-    <datalist v-if="valListId" :id="valListId">
-      <option v-for="item in valueSuggestions" :key="item" :value="item" />
-    </datalist>
 
     <div v-if="!readonly" class="kv-footer">
       <div class="kv-footer-left">

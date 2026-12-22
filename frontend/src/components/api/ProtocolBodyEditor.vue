@@ -18,6 +18,8 @@ import {
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
   useDebugStore,
@@ -50,6 +52,7 @@ const props = defineProps<{
   workspaceId: string | null
   envSlug: string | null
   theme: 'dark' | 'light'
+  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -557,14 +560,14 @@ onBeforeUnmount(() => {
                   </select>
                 </td>
                 <td class="mp-col-val">
-                  <input
+                  <VarInput
                     v-if="row.field_type === 'text'"
-                    type="text"
-                    class="sm-input sm-mono mp-input"
-                    :value="row.value"
+                    input-class="sm-input sm-mono mp-input"
+                    :model-value="row.value"
                     :placeholder="t('api.valuePlaceholder')"
                     :aria-label="t('api.valuePlaceholder')"
-                    @input="handleUpdateMultipartField(idx, { value: ($event.target as HTMLInputElement).value })"
+                    :interface-vars="interfaceVars"
+                    @update:model-value="handleUpdateMultipartField(idx, { value: $event })"
                   />
                   <div v-else class="mp-file-cell">
                     <button
@@ -590,14 +593,15 @@ onBeforeUnmount(() => {
                   </div>
                 </td>
                 <td class="mp-col-ct">
-                  <input
-                    type="text"
-                    class="sm-input sm-mono mp-input"
-                    list="sm-mp-ct-list"
-                    :value="row.content_type"
+                  <VarInput
+                    input-class="sm-input sm-mono mp-input"
+                    :model-value="row.content_type"
+                    :static-suggestions="COMMON_CONTENT_TYPES"
+                    :open-static-on-focus="true"
+                    :template-suggest="false"
                     :placeholder="t('api.multipartContentTypePlaceholder')"
                     aria-label="Content-Type"
-                    @input="handleUpdateMultipartField(idx, { content_type: ($event.target as HTMLInputElement).value })"
+                    @update:model-value="handleUpdateMultipartField(idx, { content_type: $event })"
                   />
                 </td>
                 <td class="mp-col-desc">
@@ -624,9 +628,6 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
-        <datalist id="sm-mp-ct-list">
-          <option v-for="ct in COMMON_CONTENT_TYPES" :key="ct" :value="ct" />
-        </datalist>
         <div class="mp-footer">
           <button type="button" class="sm-btn sm-btn--sm" @click="handleAddMultipartRow">
             <Plus :size="13" />
@@ -641,6 +642,7 @@ onBeforeUnmount(() => {
         :show-description="true"
         :show-secret-hint="true"
         :allow-bulk-edit="true"
+        :interface-vars="interfaceVars"
         @update:model-value="handleFormRowsUpdate"
       />
 
@@ -923,6 +925,7 @@ onBeforeUnmount(() => {
         <KvTableEditor
           :model-value="state.grpcMetadata"
           :show-secret-hint="true"
+          :interface-vars="interfaceVars"
           @update:model-value="
             (rows) => {
               state.grpcMetadata = rows
@@ -1000,19 +1003,26 @@ onBeforeUnmount(() => {
 
       <div class="gql-pane">
         <div class="pane-label">{{ t('api.wsMessagePayloadLabel') }}</div>
-        <textarea
-          rows="5"
-          class="sm-textarea sm-mono"
-          :value="state.wsSendText"
+        <VarTextArea
+          :rows="5"
+          textarea-class="sm-textarea sm-mono"
+          :model-value="state.wsSendText"
           :placeholder="t('api.wsSendPlaceholder')"
-          @input="
-            ($event) => {
-              state.wsSendText = ($event.target as HTMLTextAreaElement).value
+          :interface-vars="interfaceVars"
+          @update:model-value="
+            (val) => {
+              state.wsSendText = val
               emit('dirty')
             }
           "
-          @keydown.meta.enter.prevent="handleSendWsFrame()"
-          @keydown.ctrl.enter.prevent="handleSendWsFrame()"
+          @keydown="
+            (ev) => {
+              if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+                ev.preventDefault()
+                handleSendWsFrame()
+              }
+            }
+          "
         />
       </div>
 

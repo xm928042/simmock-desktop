@@ -41,6 +41,7 @@ export const COMMON_HEADER_NAMES: string[] = [
   'If-Modified-Since',
   'If-None-Match',
   'Last-Event-ID',
+  'Last-Modified',
   'Origin',
   'Pragma',
   'Range',
@@ -117,6 +118,35 @@ export const COMMON_CONTENT_TYPES: string[] = [
   'image/svg+xml',
   '*/*',
 ]
+
+export const HEADER_VALUE_PRESETS: Record<string, string[]> = {
+  'content-type': COMMON_CONTENT_TYPES,
+  accept: COMMON_CONTENT_TYPES,
+  'cache-control': [
+    'no-cache',
+    'no-store',
+    'max-age=0',
+    'must-revalidate',
+    'public, max-age=3600',
+    'private, no-cache',
+  ],
+  connection: ['keep-alive', 'close', 'Upgrade'],
+  'accept-encoding': ['gzip, deflate, br', 'gzip, deflate', 'br', 'gzip', 'identity'],
+  'accept-language': [
+    'zh-CN,zh;q=0.9,en;q=0.8',
+    'en-US,en;q=0.9',
+    'ja-JP,ja;q=0.9,en;q=0.8',
+  ],
+  authorization: ['Bearer ${vars.API_TOKEN}', 'Basic ${vars.BASIC_AUTH}'],
+  'x-requested-with': ['XMLHttpRequest'],
+  pragma: ['no-cache'],
+}
+
+export function getHeaderValueSuggestions(headerKey: string): string[] {
+  const normalized = (headerKey || '').trim().toLowerCase()
+  if (!normalized) return []
+  return HEADER_VALUE_PRESETS[normalized] ?? []
+}
 
 export const DEFAULT_REQUEST_AUTH: RequestAuthSpec = {
   kind: 'none',

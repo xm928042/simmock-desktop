@@ -718,6 +718,18 @@ export interface ProtoServiceSummary {
 
 export type ProtoInspectResult = ProtoServiceSummary[]
 
+export interface TemplateFunctionMeta {
+  name: string
+  name_en?: string
+  category: string
+  signature: string
+  signature_en?: string
+  returns: string
+  description: string
+  description_en?: string
+  example: string
+}
+
 export interface TemplatePreviewRequest {
   template_source: string
   context?: JsonValue

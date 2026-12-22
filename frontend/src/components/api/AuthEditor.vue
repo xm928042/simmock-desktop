@@ -5,10 +5,12 @@ import { AlertTriangle, KeyRound, ShieldCheck } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import type { ApiKeyLocation, RequestAuthKind, RequestAuthSpec } from '../../types/host.ts'
 import { detectSuspectedPlaintextSecret } from '../../utils/httpDebugHelpers.ts'
+import VarInput from '../common/VarInput.vue'
 
 const props = defineProps<{
   modelValue: RequestAuthSpec
   envSlug: string | null
+  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -87,13 +89,13 @@ async function handleStoreSecretInKeyring(): Promise<void> {
     <template v-else-if="modelValue.kind === 'bearer'">
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-token">{{ t('api.authToken') }}</label>
-        <input
+        <VarInput
           id="sm-auth-token"
-          type="text"
-          class="sm-input sm-mono auth-input"
-          :value="modelValue.token"
+          input-class="sm-input sm-mono auth-input"
+          :model-value="modelValue.token"
           placeholder="${vars.API_TOKEN}"
-          @input="updateAuth({ token: ($event.target as HTMLInputElement).value })"
+          :interface-vars="interfaceVars"
+          @update:model-value="updateAuth({ token: $event })"
         />
       </div>
     </template>
@@ -101,24 +103,25 @@ async function handleStoreSecretInKeyring(): Promise<void> {
     <template v-else-if="modelValue.kind === 'basic'">
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-user">{{ t('api.authUsername') }}</label>
-        <input
+        <VarInput
           id="sm-auth-user"
-          type="text"
-          class="sm-input sm-mono auth-input"
-          :value="modelValue.username"
+          input-class="sm-input sm-mono auth-input"
+          :model-value="modelValue.username"
           placeholder="admin"
-          @input="updateAuth({ username: ($event.target as HTMLInputElement).value })"
+          :interface-vars="interfaceVars"
+          @update:model-value="updateAuth({ username: $event })"
         />
       </div>
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-pass">{{ t('api.authPassword') }}</label>
-        <input
+        <VarInput
           id="sm-auth-pass"
           type="password"
-          class="sm-input sm-mono auth-input"
-          :value="modelValue.password"
+          input-class="sm-input sm-mono auth-input"
+          :model-value="modelValue.password"
           placeholder="${vars.BASIC_PASSWORD}"
-          @input="updateAuth({ password: ($event.target as HTMLInputElement).value })"
+          :interface-vars="interfaceVars"
+          @update:model-value="updateAuth({ password: $event })"
         />
       </div>
     </template>
@@ -137,13 +140,13 @@ async function handleStoreSecretInKeyring(): Promise<void> {
       </div>
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-key-val">{{ t('api.authApiKeyValue') }}</label>
-        <input
+        <VarInput
           id="sm-auth-key-val"
-          type="text"
-          class="sm-input sm-mono auth-input"
-          :value="modelValue.api_key_value"
+          input-class="sm-input sm-mono auth-input"
+          :model-value="modelValue.api_key_value"
           placeholder="${vars.API_KEY}"
-          @input="updateAuth({ api_key_value: ($event.target as HTMLInputElement).value })"
+          :interface-vars="interfaceVars"
+          @update:model-value="updateAuth({ api_key_value: $event })"
         />
       </div>
       <div class="auth-row">

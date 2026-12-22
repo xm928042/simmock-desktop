@@ -65,6 +65,7 @@ import {
   type SseStreamResult,
   type SyncPushOutcome,
   type SyncResolutionRequest,
+  type TemplateFunctionMeta,
   type TemplatePreviewRequest,
   type TemplatePreviewResult,
   type TemplatizeRequest,
@@ -81,7 +82,7 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (57 canonical + 4 secret aliases = 61 in Rust)
+// Canonical IPC Command Registry (67 canonical commands in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
@@ -109,7 +110,7 @@ export const HOST_IPC_COMMANDS = {
   exampleVersionsList: 'example_versions_list',
   exampleVersionSnapshot: 'example_version_snapshot',
   exampleVersionRollback: 'example_version_rollback',
-  // Multi-Protocol Debug & Helpers (15)
+  // Multi-Protocol Debug & Helpers (16)
   debugExecuteHttp: 'debug_execute_http',
   debugCancelRequest: 'debug_cancel_request',
   debugHistoryList: 'debug_history_list',
@@ -125,6 +126,7 @@ export const HOST_IPC_COMMANDS = {
   debugWsDisconnect: 'debug_ws_disconnect',
   debugExecuteGrpc: 'debug_execute_grpc',
   protoInspect: 'proto_inspect',
+  templateListFunctions: 'template_list_functions',
   templatePreview: 'template_preview',
   matcherTemplatize: 'matcher_templatize',
   matcherSchemaDiff: 'matcher_schema_diff',
@@ -2115,6 +2117,273 @@ export function createBrowserDemoTransport(): HostTransport {
         return result
       }
 
+      case HOST_IPC_COMMANDS.templateListFunctions: {
+        const demoFunctions: TemplateFunctionMeta[] = [
+          {
+            name: 'random_int',
+            category: 'random',
+            signature: 'random_int(min, max)',
+            returns: 'any',
+            description: '生成闭区间 [min, max] 内的随机整数',
+            description_en: 'Generates a random integer within the inclusive range [min, max]',
+            example: '${random_int(min, max)}',
+          },
+          {
+            name: 'random_float',
+            category: 'random',
+            signature: 'random_float(min, max)',
+            returns: 'any',
+            description: '生成区间 [min, max] 内的随机浮点数',
+            description_en: 'Generates a random floating-point number within [min, max]',
+            example: '${random_float(min, max)}',
+          },
+          {
+            name: 'random_str',
+            category: 'random',
+            signature: 'random_str(length)',
+            returns: 'any',
+            description: '生成指定长度的字母数字随机字符串',
+            description_en: 'Generates an alphanumeric random string of the specified length',
+            example: '${random_str(length)}',
+          },
+          {
+            name: 'random_bool',
+            category: 'random',
+            signature: 'random_bool()',
+            returns: 'any',
+            description: '随机返回布尔值 true 或 false',
+            description_en: 'Returns a random boolean value (true or false)',
+            example: '${random_bool()}',
+          },
+          {
+            name: 'random_choice',
+            category: 'random',
+            signature: 'random_choice(items)',
+            returns: 'any',
+            description: '从非空数组中随机选取一个元素',
+            description_en: 'Picks one random element from a non-empty array',
+            example: '${random_choice(items)}',
+          },
+          {
+            name: 'uuid',
+            category: 'id',
+            signature: 'uuid()',
+            returns: 'any',
+            description: '生成标准 36 位带连字符的 UUID 字符串',
+            description_en: 'Generates a canonical 36-character hyphenated UUID string',
+            example: '${uuid()}',
+          },
+          {
+            name: 'uuid_short',
+            category: 'id',
+            signature: 'uuid_short()',
+            returns: 'any',
+            description: '生成 32 位无连字符的小写十六进制 UUID 字符串',
+            description_en: 'Generates a compact 32-character lowercase hex UUID string without hyphens',
+            example: '${uuid_short()}',
+          },
+          {
+            name: 'snowflake',
+            category: 'id',
+            signature: 'snowflake()',
+            returns: 'any',
+            description: '生成引擎实例内严格单调递增的 64 位数字 ID 字符串',
+            description_en: 'Generates a strictly monotonic 64-bit numeric ID string',
+            example: '${snowflake()}',
+          },
+          {
+            name: 'now',
+            category: 'time',
+            signature: 'now()',
+            returns: 'any',
+            description: '返回当前 UTC Unix 秒级时间戳',
+            description_en: 'Returns the current Unix epoch timestamp in seconds',
+            example: '${now()}',
+          },
+          {
+            name: 'now_ms',
+            category: 'time',
+            signature: 'now_ms()',
+            returns: 'any',
+            description: '返回当前 UTC Unix 毫秒级时间戳',
+            description_en: 'Returns the current Unix epoch timestamp in milliseconds',
+            example: '${now_ms()}',
+          },
+          {
+            name: 'now_iso',
+            category: 'time',
+            signature: 'now_iso()',
+            returns: 'any',
+            description: '返回当前 UTC RFC3339 / ISO-8601 时间字符串',
+            description_en: 'Returns the current UTC timestamp formatted as RFC3339 / ISO-8601',
+            example: '${now_iso()}',
+          },
+          {
+            name: 'date_format',
+            category: 'time',
+            signature: 'date_format(ts, fmt)',
+            returns: 'any',
+            description: '将 Unix 秒级时间戳按指定 strftime 格式格式化为 UTC 字符串',
+            description_en: 'Formats a Unix epoch timestamp using strftime',
+            example: '${date_format(ts, fmt)}',
+          },
+          {
+            name: 'md5',
+            category: 'encode',
+            signature: 'md5(str)',
+            returns: 'any',
+            description: '计算字符串的小写十六进制 MD5 摘要',
+            description_en: 'Computes the lowercase hexadecimal MD5 digest of a string',
+            example: '${md5(str)}',
+          },
+          {
+            name: 'sha256',
+            category: 'encode',
+            signature: 'sha256(str)',
+            returns: 'any',
+            description: '计算字符串的小写十六进制 SHA-256 摘要',
+            description_en: 'Computes the lowercase hexadecimal SHA-256 digest of a string',
+            example: '${sha256(str)}',
+          },
+          {
+            name: 'base64_encode',
+            category: 'encode',
+            signature: 'base64_encode(str)',
+            returns: 'any',
+            description: '将 UTF-8 字符串编码为标准 Base64 字符串',
+            description_en: 'Encodes a UTF-8 string into standard Base64',
+            example: '${base64_encode(str)}',
+          },
+          {
+            name: 'url_encode',
+            category: 'encode',
+            signature: 'url_encode(str)',
+            returns: 'any',
+            description: '按 RFC 3986 对字符串执行全量百分号编码',
+            description_en: 'Percent-encodes reserved URL characters according to RFC 3986',
+            example: '${url_encode(str)}',
+          },
+          {
+            name: 'default',
+            category: 'utils',
+            signature: 'default(val, fallback)',
+            returns: 'any',
+            description: '当值未定义或为 null 时返回兜底值 fallback',
+            description_en: 'Returns fallback when the value is undefined or null',
+            example: '${default(val, fallback)}',
+          },
+          {
+            name: 'json_dumps',
+            category: 'utils',
+            signature: 'json_dumps(val)',
+            returns: 'any',
+            description: '将任意 JSON 值序列化为紧凑 JSON 字符串',
+            description_en: 'Serializes any value into a compact JSON string',
+            example: '${json_dumps(val)}',
+          },
+          {
+            name: 'faker.name',
+            category: 'faker',
+            signature: 'faker.name()',
+            returns: 'str',
+            description: '按当前语种姓名习惯生成完整姓名',
+            description_en: 'Generate a localized full name following the active locale conventions',
+            example: '${faker.name()}',
+          },
+          {
+            name: 'faker.email',
+            category: 'faker',
+            signature: 'faker.email()',
+            returns: 'str',
+            description: '生成合法的纯 ASCII 小写电子邮箱地址',
+            description_en: 'Generate a valid lowercase ASCII email address',
+            example: '${faker.email()}',
+          },
+          {
+            name: 'faker.phone',
+            category: 'faker',
+            signature: 'faker.phone()',
+            returns: 'str',
+            description: '按当前语种地区号码格式生成电话号码',
+            description_en: 'Generate a localized telephone number formatted for the active locale',
+            example: '${faker.phone()}',
+          },
+          {
+            name: 'faker.mobile',
+            category: 'faker',
+            signature: 'faker.mobile(operator?)',
+            returns: 'str',
+            description: '生成 11 位中国大陆手机号（仅 zh_CN 语种）',
+            description_en: 'Generate an 11-digit mainland China mobile number (zh_CN only)',
+            example: '${faker.mobile(operator?)}',
+          },
+          {
+            name: 'faker.id_card_cn',
+            category: 'faker',
+            signature: 'faker.id_card_cn()',
+            returns: 'str',
+            description: '生成符合 GB11643 校验位的 18 位中国大陆身份证号（仅 zh_CN 语种）',
+            description_en: 'Generate an 18-character mainland China ID card number (zh_CN only)',
+            example: '${faker.id_card_cn()}',
+          },
+          {
+            name: 'faker.bank_card_cn',
+            category: 'faker',
+            signature: 'faker.bank_card_cn(length?)',
+            returns: 'str',
+            description: '生成符合 Luhn 校验位的银联银行卡号（仅 zh_CN 语种）',
+            description_en: 'Generate a UnionPay bank card number passing Luhn checksum (zh_CN only)',
+            example: '${faker.bank_card_cn(length?)}',
+          },
+          {
+            name: 'faker.uuid',
+            category: 'faker',
+            signature: 'faker.uuid()',
+            returns: 'str',
+            description: '生成 36 位小写随机十六进制标准 UUID',
+            description_en: 'Generate a 36-character lowercase standard UUID',
+            example: '${faker.uuid()}',
+          },
+          {
+            name: 'faker.city',
+            category: 'faker',
+            signature: 'faker.city()',
+            returns: 'str',
+            description: '按当前语种生成城市名称',
+            description_en: 'Generate a localized city name',
+            example: '${faker.city()}',
+          },
+          {
+            name: 'faker.address',
+            category: 'faker',
+            signature: 'faker.address()',
+            returns: 'str',
+            description: '按当前语种格式生成街道与门牌完整地址',
+            description_en: 'Generate a localized street address',
+            example: '${faker.address()}',
+          },
+          {
+            name: 'faker.company',
+            category: 'faker',
+            signature: 'faker.company()',
+            returns: 'str',
+            description: '按当前语种生成公司或机构名称',
+            description_en: 'Generate a localized company or organization name',
+            example: '${faker.company()}',
+          },
+          {
+            name: 'faker.ipv4',
+            category: 'faker',
+            signature: 'faker.ipv4()',
+            returns: 'str',
+            description: '生成合法的点分四段 IPv4 地址',
+            description_en: 'Generate a dotted-quad IPv4 address',
+            example: '${faker.ipv4()}',
+          },
+        ]
+        return demoFunctions
+      }
+
       case HOST_IPC_COMMANDS.templatePreview: {
         const req = args.req as TemplatePreviewRequest
         return previewTemplateInMemory(req.template_source, req.context ?? {})
@@ -2987,6 +3256,10 @@ export class HostClient {
       workspaceId: workspaceId ?? null,
       inlineProtoSources: inlineProtoSources ?? null,
     })
+  }
+
+  templateListFunctions(): Promise<TemplateFunctionMeta[]> {
+    return this.invoke<TemplateFunctionMeta[]>(HOST_IPC_COMMANDS.templateListFunctions)
   }
 
   templatePreview(req: TemplatePreviewRequest): Promise<TemplatePreviewResult> {

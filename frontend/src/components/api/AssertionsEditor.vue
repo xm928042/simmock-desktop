@@ -4,9 +4,11 @@ import { CheckSquare, Plus, Trash2 } from 'lucide-vue-next'
 import type { AssertionSpec, JsonValue, MatchOperator } from '../../types/host.ts'
 import { cloneValue, createDefaultAssertion } from '../../utils/apiDraft.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
+import VarInput from '../common/VarInput.vue'
 
 const props = defineProps<{
   modelValue: AssertionSpec[]
+  interfaceVars?: string[]
 }>()
 
 const emit = defineEmits<{
@@ -160,17 +162,17 @@ function handleExpectedChange(index: number, raw: string): void {
               </select>
             </td>
             <td class="col-exp">
-              <input
-                type="text"
-                class="sm-input sm-mono cell-input"
-                :value="isExistenceOp(item.operator) ? '' : formatExpectedValue(item.expected)"
+              <VarInput
+                input-class="sm-input sm-mono cell-input"
+                :model-value="isExistenceOp(item.operator) ? '' : formatExpectedValue(item.expected)"
                 :disabled="isExistenceOp(item.operator)"
                 :placeholder="
                   isExistenceOp(item.operator)
                     ? t('api.assertionDisabledHint')
                     : t('api.assertionExpectedPlaceholder')
                 "
-                @input="handleExpectedChange(idx, ($event.target as HTMLInputElement).value)"
+                :interface-vars="interfaceVars"
+                @update:model-value="handleExpectedChange(idx, $event)"
               />
             </td>
             <td class="col-act">

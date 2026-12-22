@@ -117,11 +117,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 66 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 67 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 66)
+  assert.equal(commands.length, 67)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -130,7 +130,7 @@ test('all 66 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 66 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 67 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -229,6 +229,7 @@ test('HostClient maps all 66 IPC commands, camelCase Tauri arguments, Channels, 
     'ws-1',
   )
   await client.protoInspect('ws-1', { 'demo.proto': 'syntax = "proto3";' })
+  await client.templateListFunctions()
   await client.templatePreview({ template_source: '{"id":"${faker.uuid()}"}', context: {} })
   await client.matcherTemplatize({ input: { email: 'a@b.com' } })
   await client.matcherSchemaDiff({ expected: { a: 1 }, actual: { a: '1' } })
@@ -276,7 +277,7 @@ test('HostClient maps all 66 IPC commands, camelCase Tauri arguments, Channels, 
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
 
-  assert.equal(recorded.length, 66)
+  assert.equal(recorded.length, 67)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)

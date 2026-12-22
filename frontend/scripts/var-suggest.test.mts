@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { setLocale } from '../src/i18n/index.ts'
+import { createBrowserDemoTransport, HostClient } from '../src/services/hostClient.ts'
+import type { SimMockProjectEnvelope } from '../src/types/contracts.ts'
+import {
+  COMMON_HEADER_NAMES,
+  getHeaderValueSuggestions,
+} from '../src/utils/httpDebugHelpers.ts'
+import {
+  LANG_ID,
+  disposeTplCompletion,
+  registerTplCompletion,
+  setCompletionCaptureVars,
+  setCompletionEnvVars,
+  setCompletionWorkspaceVars,
+} from '../src/utils/tplCompletionProvider.ts'
+import {
+  loadTemplateFunctionCatalog,
+  resetTemplateFunctionCatalogCache,
+} from '../src/utils/templateCatalog.ts'
+import { collectWorkspaceVarCatalog } from '../src/utils/varContext.ts'
+import {
+  buildVarSuggestions,
+  insertSuggestion,
+  resolveStaticSuggestions,
+  resolveVarPreview,
+  typedTemplateFragment,
+  type VarSuggestContext,
+} from '../src/utils/varSuggest.ts'
+
+const SAMPLE_FUNCTIONS = [
+  {
+    name: 'uuid',
+    category: 'id',
+    signature: 'uuid()',
+    returns: 'any',
+    description: '生成 UUID',
+    description_en: 'Generate UUID',
+    example: '${uuid()}',
+  },
+  {
+    name: 'random_int',
+    category: 'random',
+    signature: 'random_int(min, max)',
+    returns: 'any',
+    description: '生成随机整数',
+    description_en: 'Generate random integer',
+    example: '${random_int(min, max)}',
+  },
+  {
+    name: 'faker.name',
+    category: 'faker',
+    signature: 'faker.name()',
+    returns: 'str',
+    description: '随机姓名',
+    description_en: 'Random full name',
+    example: '${faker.name()}',
+  },
+  {
+    name: 'faker.id_card_cn',
+    category: 'faker',
+    signature: 'faker.id_card_cn()',
+    returns: 'str',
+    description: '身份证号（仅 zh_CN 语种）',
+    description_en: 'China ID card (zh_CN only)',
+    example: '${faker.id_card_cn()}',
+  },
+]
+
+function makeContext(overrides: Partial<VarSuggestContext> = {}): VarSuggestContext {
+  return {
+    mode: 'request',
+    envVars: [
+      { key: 'BASE_URL', envName: 'Local', valuePreview: 'http://127.0.0.1:9000', isSecret: false },
+      { key: 'API_TOKEN', envName: 'Local', valuePreview: null, isSecret: true },
+    ],
+    globalVars: [
+      { name: 'tenant_id', description: '租户 ID', valuePreview: 't_01', isSecret: false },
+      { name: 'db_secret', description: '数据库密码', valuePreview: null, isSecret: true },
+    ],
+    interfaceVars: [{ name: 'order_id', description: '提取的订单 ID', valuePreview: null, isSecret: false }],
+    functions: SAMPLE_FUNCTIONS,
+    locale: 'zh-CN',
+    ...overrides,
+  }
+}
+
+test('typedTemplateFragment detects unclosed fragments including ${|} and rejects closed spans', () => {
+  assert.equal(typedTemplateFragment('${'), '')
+  assert.equal(typedTemplateFragment('Bearer ${'), '')
+  assert.equal(typedTemplateFragment('${vars.'), 'vars.')
+  assert.equal(typedTemplateFragment('${vars.gl'), 'vars.gl')
+  assert.equal(typedTemplateFragment('${用户_id'), '用户_id')
+  assert.equal(typedTemplateFragment('${vars.a} hello'), null)
+  assert.equal(typedTemplateFragment('plain text'), null)
+  assert.equal(typedTemplateFragment('Bearer ${tok'), 'tok')
+})
+
+test('insertSuggestion consumes adjacent closing brace and handles namespaces and parameterized functions', () => {
+  // Core screenshot case: ${|} must NOT produce ${vars.API_TOKEN}}
+  const insideBraces = insertSuggestion('${}', 2, {
+    insertText: 'vars.API_TOKEN',
+    hasArgs: false,
+    keepOpen: false,
+  })
+  assert.equal(insideBraces.text, '${vars.API_TOKEN}')
+  assert.equal(insideBraces.caret, '${vars.API_TOKEN}'.length)
+  assert.equal(insideBraces.reopenSuggest, false)
+
+  // Normal trailing fragment
+  const trailing = insertSuggestion('Bearer ${tok', 12, {
+    insertText: 'vars.API_TOKEN',
+    hasArgs: false,
+    keepOpen: false,
+  })
+  assert.equal(trailing.text, 'Bearer ${vars.API_TOKEN}')
+  assert.equal(trailing.caret, 'Bearer ${vars.API_TOKEN}'.length)
+
+  // Namespace stays inside braces and requests re-opening suggestions
+  const ns = insertSuggestion('${}', 2, {
+    insertText: 'vars.',
+    hasArgs: false,
+    keepOpen: true,
+  })
+  assert.equal(ns.text, '${vars.}')
+  assert.equal(ns.caret, '${vars.'.length)
+  assert.equal(ns.reopenSuggest, true)
+
+  // Parameterized function places caret inside parentheses
+  const withArgs = insertSuggestion('${}', 2, {
+    insertText: 'random_int()',
+    hasArgs: true,
+    keepOpen: false,
+  })
+  assert.equal(withArgs.text, '${random_int()}')
+  assert.equal(withArgs.caret, '${random_int('.length)
+  assert.equal(withArgs.reopenSuggest, false)
+
+  // Zero-arg function places caret after closing brace
+  const zeroArgs = insertSuggestion('${}', 2, {
+    insertText: 'uuid()',
+    hasArgs: false,
+    keepOpen: false,
+  })
+  assert.equal(zeroArgs.text, '${uuid()}')
+  assert.equal(zeroArgs.caret, '${uuid()}'.length)
+})
+
+test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, masks secrets, and caps at 40', () => {
+  const ctx = makeContext()
+
+  const rootItems = buildVarSuggestions('', ctx)
+  assert.equal(rootItems[0]?.label, 'vars.BASE_URL')
+  assert.equal(rootItems[1]?.label, 'vars.API_TOKEN')
+  assert.equal(rootItems[1]?.isSecret, true)
+  assert.equal(rootItems[2]?.label, 'vars.order_id')
+  assert.equal(rootItems[3]?.label, 'vars.tenant_id')
+
+  // Case-insensitive match on env key
+  const tokItems = buildVarSuggestions('tok', ctx)
+  assert.ok(tokItems.some((item) => item.label === 'vars.API_TOKEN'))
+
+  // Namespace drill-downs
+  const reqItems = buildVarSuggestions('request.', ctx)
+  assert.equal(reqItems.length, 9)
+  assert.ok(reqItems.some((item) => item.label === 'request.path_params'))
+
+  const fakerItems = buildVarSuggestions('faker.id', ctx)
+  assert.equal(fakerItems.length, 1)
+  assert.equal(fakerItems[0]?.label, 'faker.id_card_cn')
+
+  const globalItems = buildVarSuggestions('vars.global.', ctx)
+  assert.equal(globalItems.length, 2)
+  assert.ok(globalItems.every((item) => item.label.startsWith('vars.global.')))
+
+  const ifaceItems = buildVarSuggestions('vars.interface.', ctx)
+  assert.equal(ifaceItems.length, 1)
+  assert.equal(ifaceItems[0]?.label, 'vars.interface.order_id')
+
+  const mockRoot = buildVarSuggestions('', makeContext({ mode: 'mock' }))
+  assert.equal(mockRoot[0]?.label, 'vars.global.tenant_id')
+  assert.equal(mockRoot[2]?.label, 'vars.interface.order_id')
+
+  // Cap at 40 items
+  const manyFunctions = Array.from({ length: 60 }, (_, idx) => ({
+    name: `fn_${idx}`,
+    category: 'utils',
+    signature: `fn_${idx}()`,
+    returns: 'any',
+    description: 'test',
+    description_en: 'test',
+    example: `\${fn_${idx}()}`,
+  }))
+  const capped = buildVarSuggestions('', makeContext({ functions: manyFunctions }))
+  assert.equal(capped.length, 40)
+
+  // Secret hover preview never exposes plaintext
+  const secretPreview = resolveVarPreview('vars.API_TOKEN', ctx)
+  assert.equal(secretPreview.isSecret, true)
+  assert.equal(secretPreview.value, null)
+
+  // Static header preset fallback
+  const presets = resolveStaticSuggestions('json', ['application/json', 'text/plain'])
+  assert.equal(presets[0]?.label, 'application/json')
+  assert.equal(presets[0]?.isPreset, true)
+})
+
+test('collectWorkspaceVarCatalog resolves active env fallback and merges keychain key names only', () => {
+  const project: SimMockProjectEnvelope = {
+    format: 'simmock-project',
+    exported_at: '2026-12-22T00:00:00Z',
+    project: {
+      code: 'demo',
+      name: 'Demo',
+      description: '',
+      faker_locale: 'zh_CN',
+      base_path: '',
+      default_port: 9000,
+      global_headers: {},
+      upstream_proxy: null,
+    },
+    directories: [],
+    environments: [
+      {
+        slug: 'dev',
+        name: 'Dev',
+        scope: 'local',
+        is_default: false,
+        variables: [{ key: 'HOST', default_value: 'http://dev.local', is_secret: false, secret_ref: null }],
+      },
+      {
+        slug: 'prod',
+        name: 'Prod',
+        scope: 'local',
+        is_default: true,
+        variables: [
+          { key: 'HOST', default_value: 'http://prod.local', is_secret: false, secret_ref: null },
+          { key: 'SECRET_TOKEN', default_value: 'SHOULD_NOT_APPEAR', is_secret: true, secret_ref: 'env/prod/SECRET_TOKEN' },
+        ],
+      },
+    ],
+    apis: [],
+    bank: {
+      datasources: [],
+      variables: [
+        {
+          key: 'g_key',
+          name: 'tenant',
+          scope: 'global',
+          api_key: null,
+          value: 'acme',
+          is_secret: false,
+          source: 'manual',
+        },
+      ],
+      operations: [],
+    },
+    scenarios: [],
+    load_plans: [],
+    assets_manifest: [],
+  }
+
+  const catalog = collectWorkspaceVarCatalog(
+    project,
+    null,
+    { 'env/prod': ['KEYCHAIN_ONLY'], bank: ['BANK_SECRET'] },
+    ['extracted_id'],
+  )
+  assert.equal(catalog.activeEnvSlug, 'prod')
+  assert.equal(catalog.envVars.find((v) => v.key === 'HOST')?.valuePreview, 'http://prod.local')
+  assert.equal(catalog.envVars.find((v) => v.key === 'SECRET_TOKEN')?.valuePreview, null)
+  assert.equal(catalog.envVars.find((v) => v.key === 'SECRET_TOKEN')?.isSecret, true)
+  assert.equal(catalog.envVars.find((v) => v.key === 'KEYCHAIN_ONLY')?.isSecret, true)
+  assert.equal(catalog.globalVars.find((v) => v.name === 'BANK_SECRET')?.isSecret, true)
+  assert.equal(catalog.interfaceVars[0]?.name, 'extracted_id')
+
+  const empty = collectWorkspaceVarCatalog(null, null, {})
+  assert.equal(empty.envVars.length, 0)
+  assert.equal(empty.globalVars.length, 0)
+})
+
+test('browser demo transport serves template function catalog and Monaco provider completes faker. and vars.', async () => {
+  resetTemplateFunctionCatalogCache()
+  const demoClient = new HostClient(createBrowserDemoTransport())
+  const catalog = await loadTemplateFunctionCatalog(demoClient)
+  assert.ok(catalog.length >= 20)
+  assert.ok(catalog.some((f) => f.name === 'uuid'))
+  assert.ok(catalog.some((f) => f.name === 'faker.id_card_cn'))
+
+  setLocale('zh-CN')
+  disposeTplCompletion()
+  let providerObj: {
+    provideCompletionItems: (
+      model: { getLineContent: (n: number) => string },
+      pos: { lineNumber: number; column: number },
+    ) => Promise<{ suggestions: Array<{ label: string; insertText: string }> }>
+  } | null = null
+
+  class FakeRange {
+    startLineNumber: number
+    startColumn: number
+    endLineNumber: number
+    endColumn: number
+    constructor(a: number, b: number, c: number, d: number) {
+      this.startLineNumber = a
+      this.startColumn = b
+      this.endLineNumber = c
+      this.endColumn = d
+    }
+  }
+
+  const fakeMonaco = {
+    Range: FakeRange,
+    languages: {
+      CompletionItemKind: { Function: 1, Field: 2, Variable: 3 },
+      CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
+      registerCompletionItemProvider(lang: string, p: typeof providerObj) {
+        assert.equal(lang, LANG_ID)
+        providerObj = p
+        return { dispose() {} }
+      },
+      registerHoverProvider() {
+        return { dispose() {} }
+      },
+    },
+  } as unknown as Parameters<typeof registerTplCompletion>[0]
+
+  registerTplCompletion(fakeMonaco, { loadFunctions: async () => SAMPLE_FUNCTIONS })
+  setCompletionEnvVars([{ key: 'API_TOKEN', envName: 'Local', isSecret: true }])
+  setCompletionWorkspaceVars([{ name: 'tenant', description: 'Tenant' }])
+  setCompletionCaptureVars(['order_id'])
+
+  assert.ok(providerObj)
+  const fakerRes = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"id":"${faker.id"}' },
+    { lineNumber: 1, column: 18 },
+  )
+  assert.equal(fakerRes.suggestions.length, 1)
+  assert.equal(fakerRes.suggestions[0]?.label, 'id_card_cn')
+  assert.equal(fakerRes.suggestions[0]?.insertText, 'faker.id_card_cn($0)')
+
+  const varsRes = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"auth":"${vars.}' },
+    { lineNumber: 1, column: 17 },
+  )
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'API_TOKEN'))
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'global'))
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'interface'))
+
+  disposeTplCompletion()
+  resetTemplateFunctionCatalogCache()
+})
+
+test('header key/value presets work and zero native <datalist> remain in components', () => {
+  // Exact match suppresses redundant 1-item dropdown
+  assert.deepEqual(resolveStaticSuggestions('application/json', ['application/json']), [])
+
+  // Typing "las" ranks Last-Event-ID and Last-Modified at the top
+  const lasMatches = resolveStaticSuggestions('las', COMMON_HEADER_NAMES)
+  assert.ok(lasMatches.length >= 2)
+  assert.ok(lasMatches[0]?.label.toLowerCase().startsWith('las'))
+  assert.ok(lasMatches.some((item) => item.label === 'Last-Event-ID'))
+  assert.ok(lasMatches.some((item) => item.label === 'Last-Modified'))
+
+  // Key-specific header value recommendations
+  assert.ok(getHeaderValueSuggestions('Content-Type').includes('application/json'))
+  assert.ok(getHeaderValueSuggestions('cache-control').includes('no-cache'))
+  assert.ok(getHeaderValueSuggestions('Connection').includes('keep-alive'))
+  assert.ok(getHeaderValueSuggestions('Authorization').includes('Bearer ${vars.API_TOKEN}'))
+  assert.deepEqual(getHeaderValueSuggestions('X-Unknown-Custom-Header'), [])
+
+  // Ensure WKWebView-broken native <datalist> is completely removed from Vue components
+  const componentsDir = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'src',
+    'components',
+  )
+  const walkVue = (dir: string): string[] => {
+    const out: string[] = []
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...walkVue(full))
+      else if (entry.name.endsWith('.vue')) out.push(full)
+    }
+    return out
+  }
+  for (const file of walkVue(componentsDir)) {
+    const src = fs.readFileSync(file, 'utf8')
+    assert.equal(
+      /<datalist\b/i.test(src),
+      false,
+      `Forbidden native <datalist> found in ${path.relative(componentsDir, file)}`,
+    )
+  }
+})

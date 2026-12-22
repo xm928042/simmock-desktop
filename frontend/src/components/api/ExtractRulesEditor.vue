@@ -2,6 +2,16 @@
 import { CheckCircle2, Info, Lock, Plus, Trash2, XCircle } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import type { ExtractedVarOutcome, RequestExtractRuleSpec } from '../../types/host.ts'
+import VarInput from '../common/VarInput.vue'
+
+const EXTRACT_SOURCE_EXAMPLES = [
+  'body:$.data.token',
+  'body:$.data.id',
+  'header:x-request-id',
+  'header:authorization',
+  'cookie:session_id',
+  'status',
+]
 
 const props = withDefaults(
   defineProps<{
@@ -74,15 +84,6 @@ function removeRule(index: number): void {
       </button>
     </div>
 
-    <datalist id="sm-extract-source-examples">
-      <option value="body:$.data.token" />
-      <option value="body:$.data.id" />
-      <option value="header:x-request-id" />
-      <option value="header:authorization" />
-      <option value="cookie:session_id" />
-      <option value="status" />
-    </datalist>
-
     <div v-if="modelValue.length === 0" class="empty-muted extract-empty">
       {{ t('api.extractEmpty') }}
     </div>
@@ -118,13 +119,14 @@ function removeRule(index: number): void {
             />
           </td>
           <td>
-            <input
-              type="text"
-              list="sm-extract-source-examples"
-              class="sm-input sm-mono cell-input"
-              :value="rule.source"
+            <VarInput
+              input-class="sm-input sm-mono cell-input"
+              :model-value="rule.source"
+              :static-suggestions="EXTRACT_SOURCE_EXAMPLES"
+              :open-static-on-focus="true"
+              :template-suggest="false"
               :placeholder="t('api.extractSourcePlaceholder')"
-              @input="updateRule(idx, { source: ($event.target as HTMLInputElement).value })"
+              @update:model-value="updateRule(idx, { source: $event })"
             />
           </td>
           <td class="col-secret">

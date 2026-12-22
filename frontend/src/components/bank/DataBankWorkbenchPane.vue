@@ -19,6 +19,8 @@ import {
   Trash2,
   Variable,
 } from 'lucide-vue-next'
+import VarInput from '../common/VarInput.vue'
+import VarTextArea from '../common/VarTextArea.vue'
 import { useBankStore } from '../../stores/bank.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -2712,16 +2714,16 @@ onBeforeUnmount(() => {
               <!-- SQL Editor -->
               <div v-if="selectedOp.op_type === 'db_query'" class="sm-field">
                 <label class="sm-field-label" for="sm-bank-op-sql">{{ t('bank.opSqlLabel') }}</label>
-                <textarea
+                <VarTextArea
                   id="sm-bank-op-sql"
-                  :value="selectedOp.sql_text ?? ''"
-                  rows="5"
-                  class="sm-textarea sm-mono"
+                  :model-value="selectedOp.sql_text ?? ''"
+                  :rows="5"
+                  textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.opSqlPlaceholder')"
                   data-testid="bank-op-sql-input"
-                  @input="
+                  @update:model-value="
                     updateSelectedOperation((next) => {
-                      next.sql_text = ($event.target as HTMLTextAreaElement).value
+                      next.sql_text = $event
                     })
                   "
                 />
@@ -2777,14 +2779,11 @@ onBeforeUnmount(() => {
                       class="inline-control-row"
                     >
                       <span class="arg-index sm-mono">#{{ idx + 1 }}</span>
-                      <input
-                        :value="arg"
-                        type="text"
-                        class="sm-input sm-mono flex-1"
+                      <VarInput
+                        :model-value="arg"
+                        input-class="sm-input sm-mono flex-1"
                         :placeholder="t('bank.opRedisArgPlaceholder')"
-                        @input="
-                          handleUpdateRedisArg(idx, ($event.target as HTMLInputElement).value)
-                        "
+                        @update:model-value="handleUpdateRedisArg(idx, $event)"
                       />
                       <button
                         type="button"
