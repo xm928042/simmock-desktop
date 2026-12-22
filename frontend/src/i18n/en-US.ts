@@ -665,7 +665,7 @@ export default {
     delayRandom: 'Random Range (random)',
     matchAddRule: 'Add Matcher',
     matchFieldPlaceholder: 'Field / Header / Query Key',
-    matchJsonPathPlaceholder: 'JSONPath, e.g. $.order.status',
+    matchJsonPathPlaceholder: 'JSONPath / form key / XML path / $raw, e.g. $.order.status or requisitionNo',
     matchRulesEmpty: 'No match predicates (matches all)',
     sseEventName: 'Event Name',
     sseEventId: 'Event ID',

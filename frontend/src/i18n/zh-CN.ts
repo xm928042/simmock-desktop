@@ -665,7 +665,7 @@ export default {
     delayRandom: '随机区间 (random)',
     matchAddRule: '新增条件',
     matchFieldPlaceholder: '字段名 / Header / Query',
-    matchJsonPathPlaceholder: 'JSONPath，如 $.order.status',
+    matchJsonPathPlaceholder: 'JSONPath / 表单键 / XML 路径 / $raw，如 $.order.status 或 requisitionNo',
     matchRulesEmpty: '暂无匹配条件（不限制）',
     sseEventName: '事件名 (event)',
     sseEventId: '事件 ID',
