@@ -51,6 +51,9 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const bulkMode = ref(false)
 const bulkDraft = ref('')
+const bulkRows = computed(() =>
+  Math.max(10, Math.min(24, bulkDraft.value.split('\n').length + 2)),
+)
 const tableWrapRef = ref<HTMLElement | null>(null)
 const draftRowId = ref(createKvRow('', '', false).id)
 
@@ -180,11 +183,11 @@ function handleClearAll(): void {
 
     <div v-if="bulkMode" class="kv-bulk-wrap">
       <VarTextArea
-        textarea-class="sm-input sm-mono kv-bulk-textarea sm-scroll"
+        textarea-class="sm-textarea sm-mono kv-bulk-textarea sm-scroll"
         :model-value="bulkDraft"
         :placeholder="t('api.bulkEditPlaceholder')"
         :aria-label="t('api.bulkEdit')"
-        :rows="8"
+        :rows="bulkRows"
         :mode="mode"
         :interface-vars="interfaceVars"
         :api-key="apiKey"
@@ -315,6 +318,7 @@ function handleClearAll(): void {
 .kv-editor {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   gap: 8px;
   min-height: 0;
 }
@@ -427,14 +431,26 @@ function handleClearAll(): void {
 .kv-bulk-wrap {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
-.kv-bulk-textarea {
+.kv-bulk-wrap :deep(.sm-var-textarea-wrap) {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   width: 100%;
-  min-height: 150px;
+}
+
+.kv-bulk-wrap :deep(.kv-bulk-textarea) {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 180px;
   padding: 8px 10px;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
   resize: vertical;
 }
 </style>

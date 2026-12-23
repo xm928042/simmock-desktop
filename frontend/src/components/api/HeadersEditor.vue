@@ -145,6 +145,7 @@ function formatAutoValue(row: AutoHeaderRow): string {
 .headers-editor {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   gap: 8px;
   min-height: 0;
 }
