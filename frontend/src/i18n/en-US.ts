@@ -185,6 +185,7 @@ export default {
     undefinedVar: 'Not defined in current workspace',
     emptyHint: 'No matching suggestions',
     kbdHint: '↑↓ Navigate · Enter/Tab Insert · Esc Close',
+    insertVarTrigger: "Insert variable or function ({'${...}'})",
   },
   codeFormat: {
     empty: 'Content is empty',

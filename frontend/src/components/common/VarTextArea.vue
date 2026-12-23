@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { Lock } from 'lucide-vue-next'
 import { useTemplateVarContext } from '../../composables/useTemplateVarContext.ts'
 import {
+  autoCloseTemplateBrace,
   buildVarSuggestions,
   insertSuggestion,
   resolveVarPreview,
@@ -168,7 +169,19 @@ function refreshSuggestions(text = localText): void {
 
 function handleInput(ev: Event): void {
   const el = ev.target as HTMLTextAreaElement
-  localText = el.value
+  const raw = el.value
+  const caret = el.selectionStart ?? raw.length
+  const closed = autoCloseTemplateBrace(localText, raw, caret)
+  if (closed) {
+    localText = closed.text
+    el.value = closed.text
+    el.setSelectionRange(closed.caret, closed.caret)
+    hideHover()
+    emit('update:modelValue', localText)
+    refreshSuggestions(localText)
+    return
+  }
+  localText = raw
   hideHover()
   emit('update:modelValue', localText)
   refreshSuggestions(localText)

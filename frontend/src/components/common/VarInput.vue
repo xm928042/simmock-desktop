@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { Lock } from 'lucide-vue-next'
 import { useTemplateVarContext } from '../../composables/useTemplateVarContext.ts'
 import {
+  autoCloseTemplateBrace,
   buildVarSuggestions,
   findVarSpanAtOffset,
   insertSuggestion,
@@ -195,10 +196,50 @@ function refreshSuggestions(text = localText, allowStaticOnFocus = false): void 
 
 function handleInput(ev: Event): void {
   const el = ev.target as HTMLInputElement
-  localText = el.value
+  const raw = el.value
+  const caret = el.selectionStart ?? raw.length
+  const closed =
+    props.templateSuggest ? autoCloseTemplateBrace(localText, raw, caret) : null
+  if (closed) {
+    localText = closed.text
+    el.value = closed.text
+    el.setSelectionRange(closed.caret, closed.caret)
+    hideHover()
+    emit('update:modelValue', localText)
+    refreshSuggestions(localText)
+    return
+  }
+  localText = raw
   hideHover()
   emit('update:modelValue', localText)
   refreshSuggestions(localText)
+}
+
+function handleInsertVarTrigger(): void {
+  if (props.readonly || props.disabled || !props.templateSuggest) return
+  const el = inputRef.value
+  const hasDomFocus = el && document.activeElement === el
+  const caret = hasDomFocus ? (el.selectionStart ?? localText.length) : localText.length
+  const selEnd = hasDomFocus ? (el.selectionEnd ?? caret) : caret
+  if (typedTemplateFragment(localText.slice(0, caret)) !== null) {
+    if (el) el.focus()
+    refreshSuggestions(localText)
+    return
+  }
+  const nextText = `${localText.slice(0, caret)}\${}${localText.slice(selEnd)}`
+  const nextCaret = caret + 2
+  localText = nextText
+  lastCaret = nextCaret
+  lastSelEnd = nextCaret
+  hideHover()
+  emit('update:modelValue', nextText)
+  void nextTick(() => {
+    const target = inputRef.value
+    if (!target) return
+    target.focus()
+    target.setSelectionRange(nextCaret, nextCaret)
+    refreshSuggestions(nextText)
+  })
 }
 
 function handleFocus(ev: FocusEvent): void {
@@ -430,7 +471,12 @@ defineExpose({
 </script>
 
 <template>
-  <div class="sm-var-input-wrap" @mousemove="handleMouseMove" @mouseleave="hideHover">
+  <div
+    class="sm-var-input-wrap"
+    :class="{ 'has-var-trigger': templateSuggest && !readonly && !disabled }"
+    @mousemove="handleMouseMove"
+    @mouseleave="hideHover"
+  >
     <input
       :id="id"
       ref="inputRef"
@@ -451,6 +497,15 @@ defineExpose({
       @keyup="handleKeyup"
       @keydown="handleKeydown"
     />
+    <button
+      v-if="templateSuggest && !readonly && !disabled"
+      type="button"
+      class="sm-var-trigger-btn sm-mono"
+      :title="t('varSuggest.insertVarTrigger')"
+      :aria-label="t('varSuggest.insertVarTrigger')"
+      tabindex="-1"
+      @mousedown.prevent="handleInsertVarTrigger"
+    >{x}</button>
 
     <Teleport to="body">
       <div

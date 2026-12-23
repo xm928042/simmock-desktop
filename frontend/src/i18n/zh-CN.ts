@@ -185,6 +185,7 @@ export default {
     undefinedVar: '当前工作区未定义',
     emptyHint: '无匹配候选',
     kbdHint: '↑↓ 选择 · Enter/Tab 补全 · Esc 关闭',
+    insertVarTrigger: "插入变量或函数（{'${...}'}）",
   },
   codeFormat: {
     empty: '内容为空',

@@ -2612,6 +2612,64 @@ html.dark {
   flex: 1 1 auto;
 }
 
+.sm-var-trigger-btn {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-xs);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-secondary);
+  font-size: 10.5px;
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    background-color 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-var-trigger-btn:hover {
+  color: var(--sm-wb-accent);
+  border-color: var(--sm-wb-accent-border);
+  background: var(--sm-wb-accent-soft);
+}
+
+.sm-var-trigger-btn:active {
+  transform: translateY(-50%) scale(0.94);
+}
+
+.sm-var-input-wrap:hover .sm-var-trigger-btn,
+.sm-var-input-wrap:focus-within .sm-var-trigger-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sm-var-input-wrap.has-var-trigger:hover > input,
+.sm-var-input-wrap.has-var-trigger:focus-within > input {
+  padding-right: 30px;
+}
+
+@media (hover: none) {
+  .sm-var-trigger-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .sm-var-input-wrap.has-var-trigger > input {
+    padding-right: 30px;
+  }
+}
+
 .sm-var-textarea-wrap {
   position: relative;
   display: flex;

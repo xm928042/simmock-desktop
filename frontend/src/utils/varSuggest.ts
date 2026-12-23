@@ -71,20 +71,46 @@ export const REQUEST_CONTEXT_PROPS: ReadonlyArray<{ name: string; zh: string; en
 ]
 
 const MAX_SUGGESTIONS = 40
-const FRAGMENT_RE = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u
+const BRACED_FRAGMENT_RE = /\$\{([\p{ID_Start}_$][\p{ID_Continue}$.]*)?$/u
+const BARE_DOLLAR_FRAGMENT_RE = /(^|[^$])\$([\p{ID_Start}_][\p{ID_Continue}$.]*)?$/u
 
 /**
- * Checks whether the caret sits inside an unclosed `${...` fragment.
- * Returns the typed inner fragment (may be empty string right after `${`), or `null`.
+ * Checks whether the caret sits inside an unclosed `${...` fragment or bare `$...` trigger
+ * (excluding escaped `$$`, prices like `$100`, and trailing whitespace like `$ `).
+ * Returns the typed inner fragment (may be empty string right after `$` or `${`), or `null`.
  */
 export function typedTemplateFragment(beforeCaret: string): string | null {
   const src = beforeCaret || ''
-  const lastOpen = src.lastIndexOf('${')
-  if (lastOpen < 0) return null
-  const lastClose = src.lastIndexOf('}')
-  if (lastClose > lastOpen) return null
-  const m = FRAGMENT_RE.exec(src)
-  return m ? (m[1] ?? '') : null
+  const braced = BRACED_FRAGMENT_RE.exec(src)
+  if (braced) return braced[1] ?? ''
+  const bare = BARE_DOLLAR_FRAGMENT_RE.exec(src)
+  if (bare) return bare[2] ?? ''
+  return null
+}
+
+/**
+ * Auto-closes `${` into `${|}` when a single `{` is typed immediately after `$`.
+ * Returns `null` on backspace, deletion, multi-char paste, or when `}` already follows caret.
+ */
+export function autoCloseTemplateBrace(
+  prevText: string,
+  nextText: string,
+  caretAfterInput: number,
+): { text: string; caret: number } | null {
+  const prev = prevText || ''
+  const next = nextText || ''
+  if (next.length !== prev.length + 1) return null
+  if (!Number.isFinite(caretAfterInput) || caretAfterInput < 2 || caretAfterInput > next.length) {
+    return null
+  }
+  if (next[caretAfterInput - 1] !== '{' || next[caretAfterInput - 2] !== '$') return null
+  if (prev.slice(0, caretAfterInput - 1) !== next.slice(0, caretAfterInput - 1)) return null
+  if (prev.slice(caretAfterInput - 1) !== next.slice(caretAfterInput)) return null
+  if (next[caretAfterInput] === '}') return null
+  return {
+    text: next.slice(0, caretAfterInput) + '}' + next.slice(caretAfterInput),
+    caret: caretAfterInput,
+  }
 }
 
 function localizedDoc(zh: string, en: string | undefined, locale: string | undefined): string {
@@ -422,10 +448,10 @@ export function insertSuggestion(
   const hasArgs = typeof item === 'string' ? false : Boolean(item.hasArgs)
   const keepOpen = typeof item === 'string' ? insertText.endsWith('.') : Boolean(item.keepOpen)
 
-  const m = FRAGMENT_RE.exec(before)
-  const hasOpen = Boolean(m)
-  const start = m ? m.index : at
-  const replaceEnd = hasOpen ? findTemplateReplaceEnd(src, start, selEnd) : selEnd
+  const braced = BRACED_FRAGMENT_RE.exec(before)
+  const bare = braced ? null : BARE_DOLLAR_FRAGMENT_RE.exec(before)
+  const start = braced ? braced.index : bare ? bare.index + bare[1].length : at
+  const replaceEnd = braced ? findTemplateReplaceEnd(src, start, selEnd) : selEnd
   const inserted = `\${${insertText}}`
   const nextText = src.slice(0, start) + inserted + src.slice(replaceEnd)
 

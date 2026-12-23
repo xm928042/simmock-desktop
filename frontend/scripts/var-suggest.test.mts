@@ -26,6 +26,7 @@ import {
 } from '../src/utils/templateCatalog.ts'
 import { collectWorkspaceVarCatalog } from '../src/utils/varContext.ts'
 import {
+  autoCloseTemplateBrace,
   buildVarSuggestions,
   insertSuggestion,
   resolveStaticSuggestions,
@@ -100,6 +101,16 @@ test('typedTemplateFragment detects unclosed fragments including ${|} and reject
   assert.equal(typedTemplateFragment('${vars.a} hello'), null)
   assert.equal(typedTemplateFragment('plain text'), null)
   assert.equal(typedTemplateFragment('Bearer ${tok'), 'tok')
+  // Bare $ trigger with guardrails
+  assert.equal(typedTemplateFragment('$'), '')
+  assert.equal(typedTemplateFragment('Bearer $'), '')
+  assert.equal(typedTemplateFragment('$vars.gl'), 'vars.gl')
+  assert.equal(typedTemplateFragment('$用户'), '用户')
+  assert.equal(typedTemplateFragment('$$'), null)
+  assert.equal(typedTemplateFragment('$$foo'), null)
+  assert.equal(typedTemplateFragment('$100'), null)
+  assert.equal(typedTemplateFragment('$ '), null)
+  assert.equal(typedTemplateFragment('$${vars.gl'), 'vars.gl')
 })
 
 test('insertSuggestion consumes adjacent closing brace and handles namespaces and parameterized functions', () => {
@@ -217,6 +228,53 @@ test('insertSuggestion consumes adjacent closing brace and handles namespaces an
     keepOpen: false,
   }, 13)
   assert.equal(jsonMultiline.text, '{\n  "id": "${vars.BASE_URL}"\n}')
+
+  // Bare $ replacement upgrades cleanly into ${...} while preserving args/namespace cursor logic
+  const bareVar = insertSuggestion('$', 1, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 1)
+  assert.equal(bareVar.text, '${vars.BASE_URL}')
+  assert.equal(bareVar.caret, '${vars.BASE_URL}'.length)
+
+  const barePrefixed = insertSuggestion('Bearer $tok', 11, {
+    insertText: 'vars.API_TOKEN',
+    hasArgs: false,
+    keepOpen: false,
+  }, 11)
+  assert.equal(barePrefixed.text, 'Bearer ${vars.API_TOKEN}')
+  assert.equal(barePrefixed.caret, 'Bearer ${vars.API_TOKEN}'.length)
+
+  const bareWithArgs = insertSuggestion('$rand', 5, {
+    insertText: 'random_int()',
+    hasArgs: true,
+    keepOpen: false,
+  }, 5)
+  assert.equal(bareWithArgs.text, '${random_int()}')
+  assert.equal(bareWithArgs.caret, '${random_int('.length)
+
+  const bareKeepOpen = insertSuggestion('$faker', 6, {
+    insertText: 'faker.',
+    hasArgs: false,
+    keepOpen: true,
+  }, 6)
+  assert.equal(bareKeepOpen.text, '${faker.}')
+  assert.equal(bareKeepOpen.caret, '${faker.'.length)
+  assert.equal(bareKeepOpen.reopenSuggest, true)
+
+  const bareBeforeBrace = insertSuggestion('$old}', 4, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 4)
+  assert.equal(bareBeforeBrace.text, '${vars.BASE_URL}}')
+
+  // autoCloseTemplateBrace edge cases
+  assert.deepEqual(autoCloseTemplateBrace('$', '${', 2), { text: '${}', caret: 2 })
+  assert.equal(autoCloseTemplateBrace('${}', '${', 2), null)
+  assert.equal(autoCloseTemplateBrace('', '${', 2), null)
+  assert.equal(autoCloseTemplateBrace('$}', '${}', 2), null)
 })
 
 test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, masks secrets, and caps at 40', () => {
