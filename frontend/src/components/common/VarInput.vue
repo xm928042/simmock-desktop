@@ -77,6 +77,8 @@ const isFocused = ref(false)
 const suggestPos = ref({ left: 0, top: 0, width: 280 })
 
 let localText = props.modelValue ?? ''
+let lastCaret = localText.length
+let lastSelEnd = lastCaret
 let blurTimer: ReturnType<typeof setTimeout> | null = null
 let hoverTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -156,6 +158,9 @@ function refreshSuggestions(text = localText, allowStaticOnFocus = false): void 
   }
   const el = inputRef.value
   const caret = el?.selectionStart ?? text.length
+  const selEnd = el?.selectionEnd ?? caret
+  lastCaret = caret
+  lastSelEnd = selEnd
   const beforeCaret = text.slice(0, caret)
   const fragment = props.templateSuggest ? typedTemplateFragment(beforeCaret) : null
   if (fragment !== null) {
@@ -315,8 +320,10 @@ function pickSuggestion(index: number): void {
   }
 
   const el = inputRef.value
-  const caret = el?.selectionStart ?? localText.length
-  const res = insertSuggestion(localText, caret, item)
+  const hasDomFocus = el && document.activeElement === el
+  const caret = hasDomFocus ? (el.selectionStart ?? lastCaret) : lastCaret
+  const selEnd = hasDomFocus ? (el.selectionEnd ?? lastSelEnd) : lastSelEnd
+  const res = insertSuggestion(localText, caret, item, selEnd)
   localText = res.text
   emit('update:modelValue', res.text)
   closeSuggest()

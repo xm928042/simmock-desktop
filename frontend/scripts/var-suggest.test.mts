@@ -150,6 +150,73 @@ test('insertSuggestion consumes adjacent closing brace and handles namespaces an
   })
   assert.equal(zeroArgs.text, '${uuid()}')
   assert.equal(zeroArgs.caret, '${uuid()}'.length)
+
+  // Screenshot case: selecting old variable inside ${...} and picking a new variable
+  const replaceSelected = insertSuggestion('${vars.bank_varasd}', 2, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 18)
+  assert.equal(replaceSelected.text, '${vars.BASE_URL}')
+  assert.equal(replaceSelected.caret, '${vars.BASE_URL}'.length)
+
+  // Caret at start or middle inside existing ${...} without selection
+  const replaceFromStart = insertSuggestion('${vars.bank_varasd}', 2, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 2)
+  assert.equal(replaceFromStart.text, '${vars.BASE_URL}')
+  assert.equal(replaceFromStart.caret, '${vars.BASE_URL}'.length)
+
+  const replaceFromMiddle = insertSuggestion('${vars.bank_varasd}', 7, {
+    insertText: 'random_int()',
+    hasArgs: true,
+    keepOpen: false,
+  }, 7)
+  assert.equal(replaceFromMiddle.text, '${random_int()}')
+  assert.equal(replaceFromMiddle.caret, '${random_int('.length)
+
+  // Namespace keepOpen replacing an existing variable inside braces
+  const replaceWithNs = insertSuggestion('${vars.bank_varasd}', 2, {
+    insertText: 'faker.',
+    hasArgs: false,
+    keepOpen: true,
+  }, 18)
+  assert.equal(replaceWithNs.text, '${faker.}')
+  assert.equal(replaceWithNs.caret, '${faker.'.length)
+  assert.equal(replaceWithNs.reopenSuggest, true)
+
+  // Multiple placeholders on the same line: replacing first preserves second
+  const multi = insertSuggestion('${vars.a} + ${vars.b}', 2, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 8)
+  assert.equal(multi.text, '${vars.BASE_URL} + ${vars.b}')
+
+  // Stops at next ${ so later placeholder closing brace is preserved
+  const nextOpen = insertSuggestion('${vars.gl ${other}', 9, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 9)
+  assert.equal(nextOpen.text, '${vars.BASE_URL} ${other}')
+
+  // Does not swallow outer JSON closing brace when string quote is unclosed
+  const jsonInline = insertSuggestion('{"a": "${foo", "b": 1}', 12, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 12)
+  assert.equal(jsonInline.text, '{"a": "${vars.BASE_URL}", "b": 1}')
+
+  const jsonMultiline = insertSuggestion('{\n  "id": "${"\n}', 13, {
+    insertText: 'vars.BASE_URL',
+    hasArgs: false,
+    keepOpen: false,
+  }, 13)
+  assert.equal(jsonMultiline.text, '{\n  "id": "${vars.BASE_URL}"\n}')
 })
 
 test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, masks secrets, and caps at 40', () => {

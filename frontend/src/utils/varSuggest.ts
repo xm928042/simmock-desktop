@@ -358,30 +358,76 @@ export function resolveStaticSuggestions(value: string, candidates: string[]): V
   return matched
 }
 
+function hasEvenUnescapedDoubleQuotes(slice: string): boolean {
+  let count = 0
+  let escaped = false
+  for (let i = 0; i < slice.length; i += 1) {
+    const ch = slice[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+      continue
+    }
+    if (ch === '"') count += 1
+  }
+  return count % 2 === 0
+}
+
+function findTemplateReplaceEnd(src: string, openIdx: number, tailStart: number): number {
+  if (src[tailStart] === '}') return tailStart + 1
+  let braceDepth = 0
+  for (let j = tailStart; j < src.length; j += 1) {
+    const ch = src[j]
+    if (ch === '\n' || ch === '\r') break
+    if (ch === '$' && src[j + 1] === '{') break
+    if (ch === '{') {
+      braceDepth += 1
+      continue
+    }
+    if (ch === '}') {
+      if (braceDepth > 0) {
+        braceDepth -= 1
+        continue
+      }
+      if (hasEvenUnescapedDoubleQuotes(src.slice(openIdx + 2, j))) {
+        return j + 1
+      }
+      break
+    }
+  }
+  return tailStart
+}
+
 /**
- * Inserts a selected template suggestion into `text` at `caret`.
- * Automatically consumes an immediately adjacent `}` so `${|}` never becomes `${vars.foo}}`.
+ * Inserts a selected template suggestion into `text` at `[caret, selectionEnd)`.
+ * Replaces the full `${...}` expression (including any trailing old tokens and closing `}`
+ * on the same line before another `${`), while never swallowing an outer JSON `}`.
  */
 export function insertSuggestion(
   text: string,
   caret: number,
   item: Pick<VarSuggestionItem, 'insertText' | 'hasArgs' | 'keepOpen'> | string,
+  selectionEnd?: number,
 ): { text: string; caret: number; reopenSuggest: boolean } {
   const src = text || ''
   const at = Math.max(0, Math.min(Number.isFinite(caret) ? caret : src.length, src.length))
+  const rawEnd = selectionEnd === undefined || !Number.isFinite(selectionEnd) ? at : selectionEnd
+  const selEnd = Math.max(at, Math.min(rawEnd, src.length))
   const before = src.slice(0, at)
-  const afterRaw = src.slice(at)
-  const hasAdjacentClose = afterRaw.startsWith('}')
-  const after = hasAdjacentClose ? afterRaw.slice(1) : afterRaw
 
   const insertText = typeof item === 'string' ? item : item.insertText
   const hasArgs = typeof item === 'string' ? false : Boolean(item.hasArgs)
   const keepOpen = typeof item === 'string' ? insertText.endsWith('.') : Boolean(item.keepOpen)
 
   const m = FRAGMENT_RE.exec(before)
+  const hasOpen = Boolean(m)
   const start = m ? m.index : at
+  const replaceEnd = hasOpen ? findTemplateReplaceEnd(src, start, selEnd) : selEnd
   const inserted = `\${${insertText}}`
-  const nextText = src.slice(0, start) + inserted + after
+  const nextText = src.slice(0, start) + inserted + src.slice(replaceEnd)
 
   if (keepOpen) {
     return {
