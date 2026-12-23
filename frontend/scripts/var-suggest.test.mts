@@ -638,3 +638,96 @@ test('header key/value presets work and zero native <datalist> remain in compone
     )
   }
 })
+
+test('registerTplCompletion disposes stale global HMR disposables before re-registering', () => {
+  disposeTplCompletion()
+  const key = Symbol.for('simmock.desktop.tplCompletionDisposables')
+  const root = globalThis as Record<PropertyKey, unknown>
+
+  const activeCompletion = new Map<string, number>()
+  const activeHover = new Map<string, number>()
+  let staleCompletionDisposed = 0
+  let staleHoverDisposed = 0
+
+  const staleCompletion = TEMPLATE_COMPLETION_LANGUAGES.map((lang) => {
+    activeCompletion.set(lang, (activeCompletion.get(lang) ?? 0) + 1)
+    return {
+      dispose() {
+        staleCompletionDisposed += 1
+        activeCompletion.set(lang, (activeCompletion.get(lang) ?? 0) - 1)
+      },
+    }
+  })
+  const staleHover = TEMPLATE_COMPLETION_LANGUAGES.map((lang) => {
+    activeHover.set(lang, (activeHover.get(lang) ?? 0) + 1)
+    return {
+      dispose() {
+        staleHoverDisposed += 1
+        activeHover.set(lang, (activeHover.get(lang) ?? 0) - 1)
+      },
+    }
+  })
+  root[key] = { completion: staleCompletion, hover: staleHover }
+
+  const fakeMonaco = {
+    languages: {
+      CompletionItemKind: {
+        Variable: 4,
+        Function: 1,
+        Field: 3,
+        Keyword: 17,
+      },
+      CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
+      registerCompletionItemProvider(lang: string) {
+        activeCompletion.set(lang, (activeCompletion.get(lang) ?? 0) + 1)
+        return {
+          dispose() {
+            activeCompletion.set(lang, (activeCompletion.get(lang) ?? 0) - 1)
+          },
+        }
+      },
+      registerHoverProvider(lang: string) {
+        activeHover.set(lang, (activeHover.get(lang) ?? 0) + 1)
+        return {
+          dispose() {
+            activeHover.set(lang, (activeHover.get(lang) ?? 0) - 1)
+          },
+        }
+      },
+    },
+    Range: class {
+      startLineNumber: number
+      startColumn: number
+      endLineNumber: number
+      endColumn: number
+      constructor(
+        startLineNumber: number,
+        startColumn: number,
+        endLineNumber: number,
+        endColumn: number,
+      ) {
+        this.startLineNumber = startLineNumber
+        this.startColumn = startColumn
+        this.endLineNumber = endLineNumber
+        this.endColumn = endColumn
+      }
+    },
+  } as unknown as Parameters<typeof registerTplCompletion>[0]
+
+  registerTplCompletion(fakeMonaco, { loadFunctions: async () => [] })
+  assert.equal(staleCompletionDisposed, TEMPLATE_COMPLETION_LANGUAGES.length)
+  assert.equal(staleHoverDisposed, TEMPLATE_COMPLETION_LANGUAGES.length)
+  for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
+    assert.equal(activeCompletion.get(lang), 1, `Expected 1 active completion provider for ${lang}`)
+    assert.equal(activeHover.get(lang), 1, `Expected 1 active hover provider for ${lang}`)
+  }
+
+  disposeTplCompletion()
+  const slot = root[key] as { completion: unknown[]; hover: unknown[] }
+  assert.equal(slot.completion.length, 0)
+  assert.equal(slot.hover.length, 0)
+  for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
+    assert.equal(activeCompletion.get(lang), 0, `Expected 0 active completion providers for ${lang}`)
+    assert.equal(activeHover.get(lang), 0, `Expected 0 active hover providers for ${lang}`)
+  }
+})

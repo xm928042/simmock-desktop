@@ -257,6 +257,21 @@ let _completionDisposables: MonacoType.IDisposable[] = []
 let _hoverDisposables: MonacoType.IDisposable[] = []
 let _deps: TplCompletionDeps | null = null
 
+interface GlobalTplDisposables {
+  completion: MonacoType.IDisposable[]
+  hover: MonacoType.IDisposable[]
+}
+const GLOBAL_DISPOSABLES_KEY = Symbol.for('simmock.desktop.tplCompletionDisposables')
+function getGlobalDisposables(): GlobalTplDisposables {
+  const root = globalThis as Record<PropertyKey, unknown>
+  let slot = root[GLOBAL_DISPOSABLES_KEY] as GlobalTplDisposables | undefined
+  if (!slot) {
+    slot = { completion: [], hover: [] }
+    root[GLOBAL_DISPOSABLES_KEY] = slot
+  }
+  return slot
+}
+
 let _functionsCache: FunctionMeta[] | null = null
 let _functionsPromise: Promise<FunctionMeta[]> | null = null
 
@@ -344,10 +359,13 @@ export function setCompletionCaptureVars(caps: string[]): void {
 }
 
 export function disposeTplCompletion(): void {
-  for (const d of _completionDisposables) d.dispose()
-  for (const d of _hoverDisposables) d.dispose()
+  const globalSlot = getGlobalDisposables()
+  for (const d of new Set([..._completionDisposables, ...globalSlot.completion])) d.dispose()
+  for (const d of new Set([..._hoverDisposables, ...globalSlot.hover])) d.dispose()
   _completionDisposables = []
   _hoverDisposables = []
+  globalSlot.completion = []
+  globalSlot.hover = []
   _completionRegistered = false
   _hoverRegistered = false
   _functionsCache = null
@@ -365,6 +383,10 @@ export function registerTplCompletion(
   _deps = deps
   if (_completionRegistered) return false
   _completionRegistered = true
+
+  const globalSlot = getGlobalDisposables()
+  for (const d of globalSlot.completion) d.dispose()
+  globalSlot.completion = []
 
   const completionProvider: MonacoType.languages.CompletionItemProvider = {
     triggerCharacters: ['.', '$', '{'],
@@ -530,9 +552,12 @@ export function registerTplCompletion(
   for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
     _completionDisposables.push(m.languages.registerCompletionItemProvider(lang, completionProvider))
   }
+  globalSlot.completion = [..._completionDisposables]
 
   if (!_hoverRegistered) {
     _hoverRegistered = true
+    for (const d of globalSlot.hover) d.dispose()
+    globalSlot.hover = []
     const hoverProvider: MonacoType.languages.HoverProvider = {
       async provideHover(model, position) {
         const word = model.getWordAtPosition(position)
@@ -587,7 +612,14 @@ export function registerTplCompletion(
     for (const lang of TEMPLATE_COMPLETION_LANGUAGES) {
       _hoverDisposables.push(m.languages.registerHoverProvider(lang, hoverProvider))
     }
+    globalSlot.hover = [..._hoverDisposables]
   }
 
   return true
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    disposeTplCompletion()
+  })
 }
