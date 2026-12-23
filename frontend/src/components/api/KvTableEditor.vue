@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { KeyRound, List, Plus, Rows3, Trash2 } from 'lucide-vue-next'
+import { KeyRound, List, Rows3, Trash2 } from 'lucide-vue-next'
 import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
 import { parseBulkKvText, serializeBulkKvText } from '../../utils/httpDebugHelpers.ts'
 import type { VarSuggestMode } from '../../utils/varSuggest.ts'
@@ -51,6 +51,36 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const bulkMode = ref(false)
 const bulkDraft = ref('')
+const tableWrapRef = ref<HTMLElement | null>(null)
+const draftRowId = ref(createKvRow('', '', false).id)
+
+interface DisplayKvRow {
+  row: KvRow
+  index: number
+  isDraft: boolean
+}
+
+const displayRows = computed<DisplayKvRow[]>(() => {
+  const rows: DisplayKvRow[] = props.modelValue.map((row, index) => ({
+    row,
+    index,
+    isDraft: false,
+  }))
+  if (!props.readonly) {
+    rows.push({
+      row: {
+        id: draftRowId.value,
+        key: '',
+        value: '',
+        description: '',
+        enabled: false,
+      },
+      index: props.modelValue.length,
+      isDraft: true,
+    })
+  }
+  return rows
+})
 
 function resolveValueSuggestions(key: string): string[] {
   return props.valueSuggestionsForKey ? props.valueSuggestionsForKey(key) : props.valueSuggestions
@@ -92,10 +122,40 @@ function handleUpdateField(index: number, field: 'key' | 'value' | 'description'
   emit('update:modelValue', next)
 }
 
-function handleAddRow(): void {
-  if (props.readonly) return
-  const next = [...cloneRows(props.modelValue), createKvRow('', '', true)]
-  emit('update:modelValue', next)
+function promoteDraftRow(field: 'key' | 'value' | 'description', val: string): void {
+  if (props.readonly || val.length === 0) return
+  const promoted: KvRow = {
+    id: draftRowId.value,
+    key: '',
+    value: '',
+    description: '',
+    enabled: true,
+    [field]: val,
+  }
+  draftRowId.value = createKvRow('', '', false).id
+  emit('update:modelValue', [...cloneRows(props.modelValue), promoted])
+  void nextTick(() => {
+    const wrap = tableWrapRef.value
+    if (!wrap) return
+    const draftEl = wrap.querySelector<HTMLTableRowElement>('tbody tr.kv-draft-row')
+    if (draftEl) {
+      draftEl.scrollIntoView({ block: 'nearest' })
+    } else {
+      wrap.scrollTop = wrap.scrollHeight
+    }
+  })
+}
+
+function handleCellUpdate(
+  item: DisplayKvRow,
+  field: 'key' | 'value' | 'description',
+  val: string,
+): void {
+  if (item.isDraft) {
+    promoteDraftRow(field, val)
+  } else {
+    handleUpdateField(item.index, field, val)
+  }
 }
 
 function handleRemoveRow(index: number): void {
@@ -132,7 +192,7 @@ function handleClearAll(): void {
       />
     </div>
 
-    <div v-else class="kv-table-wrap sm-scroll">
+    <div v-else ref="tableWrapRef" class="kv-table-wrap sm-scroll">
       <table class="sm-table kv-table">
         <thead>
           <tr>
@@ -145,29 +205,34 @@ function handleClearAll(): void {
         </thead>
         <tbody>
           <slot name="prepend-rows" />
-          <tr v-if="modelValue.length === 0 && !hasPrependedRows">
-            <td :colspan="(showDescription ? 4 : 3) + (readonly ? 0 : 1)" class="kv-empty-cell">
+          <tr v-if="readonly && modelValue.length === 0 && !hasPrependedRows">
+            <td :colspan="showDescription ? 4 : 3" class="kv-empty-cell">
               {{ emptyText || t('api.emptyKvRows') }}
             </td>
           </tr>
           <tr
-            v-for="(row, idx) in modelValue"
-            :key="row.id"
-            :class="{ 'is-disabled': !row.enabled }"
+            v-for="item in displayRows"
+            :key="item.row.id"
+            :class="{
+              'is-disabled': !item.isDraft && !item.row.enabled,
+              'kv-draft-row': item.isDraft,
+            }"
           >
             <td class="col-check">
               <input
                 type="checkbox"
                 class="sm-checkbox"
-                :checked="row.enabled"
-                :disabled="readonly"
-                @change="handleToggle(idx, ($event.target as HTMLInputElement).checked)"
+                :class="{ 'kv-draft-check': item.isDraft }"
+                :checked="!item.isDraft && item.row.enabled"
+                :disabled="readonly || item.isDraft"
+                :aria-label="item.isDraft ? t('api.keyPlaceholder') : item.row.key || t('api.keyPlaceholder')"
+                @change="!item.isDraft && handleToggle(item.index, ($event.target as HTMLInputElement).checked)"
               />
             </td>
             <td class="col-key">
               <VarInput
                 input-class="sm-input sm-mono kv-cell-input"
-                :model-value="row.key"
+                :model-value="item.row.key"
                 :readonly="readonly"
                 :placeholder="keyPlaceholder || t('api.keyPlaceholder')"
                 :aria-label="t('api.keyPlaceholder')"
@@ -177,40 +242,41 @@ function handleClearAll(): void {
                 :interface-vars="interfaceVars"
                 :api-key="apiKey"
                 :mode="mode"
-                @update:model-value="handleUpdateField(idx, 'key', $event)"
+                @update:model-value="handleCellUpdate(item, 'key', $event)"
               />
             </td>
             <td class="col-val">
               <VarInput
                 input-class="sm-input sm-mono kv-cell-input"
-                :model-value="row.value"
+                :model-value="item.row.value"
                 :readonly="readonly"
                 :placeholder="valuePlaceholder || t('api.valuePlaceholder')"
                 :aria-label="t('api.valuePlaceholder')"
-                :static-suggestions="resolveValueSuggestions(row.key)"
+                :static-suggestions="resolveValueSuggestions(item.row.key)"
                 :interface-vars="interfaceVars"
                 :api-key="apiKey"
                 :mode="mode"
-                @update:model-value="handleUpdateField(idx, 'value', $event)"
+                @update:model-value="handleCellUpdate(item, 'value', $event)"
               />
             </td>
             <td v-if="showDescription" class="col-desc">
               <input
                 type="text"
                 class="sm-input kv-cell-input"
-                :value="row.description ?? ''"
+                :value="item.row.description ?? ''"
                 :readonly="readonly"
                 :placeholder="t('api.descPlaceholder')"
-                @input="handleUpdateField(idx, 'description', ($event.target as HTMLInputElement).value)"
+                @input="handleCellUpdate(item, 'description', ($event.target as HTMLInputElement).value)"
               />
             </td>
             <td v-if="!readonly" class="col-act">
               <button
+                v-if="!item.isDraft"
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm kv-del-btn"
                 :title="t('env.delete')"
                 :aria-label="t('env.delete')"
-                @click="handleRemoveRow(idx)"
+                @click="handleRemoveRow(item.index)"
               >
                 <Trash2 :size="13" />
               </button>
@@ -220,12 +286,8 @@ function handleClearAll(): void {
       </table>
     </div>
 
-    <div v-if="!readonly" class="kv-footer">
+    <div v-if="!readonly && (allowBulkEdit || modelValue.length > 0)" class="kv-footer">
       <div class="kv-footer-left">
-        <button v-if="!bulkMode" type="button" class="sm-btn sm-btn--sm" @click="handleAddRow">
-          <Plus :size="13" />
-          <span>{{ t('api.addRow') }}</span>
-        </button>
         <button
           v-if="allowBulkEdit"
           type="button"
@@ -287,6 +349,25 @@ function handleClearAll(): void {
 
 .kv-table tr.is-disabled td {
   opacity: 0.55;
+}
+
+.kv-draft-check {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.kv-draft-row :deep(.kv-cell-input),
+.kv-draft-row .kv-cell-input {
+  background: transparent;
+  border-color: var(--sm-wb-border-subtle);
+}
+
+.kv-draft-row:hover :deep(.kv-cell-input),
+.kv-draft-row:hover .kv-cell-input,
+.kv-draft-row:focus-within :deep(.kv-cell-input),
+.kv-draft-row:focus-within .kv-cell-input {
+  background: var(--sm-wb-input-bg);
+  border-color: var(--sm-wb-border);
 }
 
 .col-check {
