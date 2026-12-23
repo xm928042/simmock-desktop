@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-vue-next'
+import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-vue-next'
 import KvTableEditor from './KvTableEditor.vue'
 import type { KvRow } from '../../utils/apiDraft.ts'
 import {
@@ -23,7 +23,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const showAutoHeaders = ref(true)
+const showAutoHeaders = ref(false)
 
 function formatAutoValue(row: AutoHeaderRow): string {
   if (row.calculatedKind === 'generated') {
@@ -39,7 +39,13 @@ function formatAutoValue(row: AutoHeaderRow): string {
 <template>
   <div class="headers-editor">
     <div class="headers-toolbar">
-      <span class="headers-title">{{ t('api.headersListTitle') }}</span>
+      <div class="headers-toolbar-lead">
+        <span class="headers-title">{{ t('api.headersListTitle') }}</span>
+        <span class="headers-secret-inline">
+          <KeyRound :size="12" class="headers-secret-icon" aria-hidden="true" />
+          <span>{{ t('api.secretVarHint') }}</span>
+        </span>
+      </div>
       <button
         type="button"
         class="sm-btn sm-btn--ghost sm-btn--sm"
@@ -59,71 +65,79 @@ function formatAutoValue(row: AutoHeaderRow): string {
       </button>
     </div>
 
-    <div v-if="showAutoHeaders && autoHeaders.length > 0" class="auto-headers-wrap sm-scroll">
-      <table class="sm-table auto-headers-table">
-        <tbody>
-          <tr
-            v-for="row in autoHeaders"
-            :key="row.key"
-            v-memo="[row.enabled, row.value, row.overriddenByCustom]"
-            :class="{
-              'is-disabled': !row.enabled,
-              'is-overridden': row.overriddenByCustom,
-            }"
-          >
-            <td class="col-check">
-              <input
-                type="checkbox"
-                class="sm-checkbox"
-                :checked="row.enabled"
-                :disabled="!row.toggleable"
-                :aria-label="row.key"
-                @change="emit('toggle-auto-header', row.key.toLowerCase(), ($event.target as HTMLInputElement).checked)"
-              />
-            </td>
-            <td class="col-key sm-mono">
-              <span class="auto-key-cell">
-                <span>{{ row.key }}</span>
-                <Lock :size="11" class="auto-lock-icon" aria-hidden="true" />
-              </span>
-            </td>
-            <td class="col-val sm-mono">
-              <span
-                class="auto-val-text"
-                :class="{ 'is-placeholder': row.calculatedKind === 'generated' || row.calculatedKind === 'calculated' }"
-              >
-                {{ formatAutoValue(row) }}
-              </span>
-            </td>
-            <td class="col-meta">
-              <span v-if="row.overriddenByCustom" class="override-badge">
-                {{ t('api.autoHeaderOverridden') }}
-              </span>
-              <button
-                v-else-if="row.calculatedKind === 'auth'"
-                type="button"
-                class="auth-link-btn"
-                @click="emit('jump-to-auth')"
-              >
-                <ShieldCheck :size="11" />
-                <span>{{ t('api.autoHeaderAuthLink') }}</span>
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
     <KvTableEditor
       :model-value="modelValue"
       :show-description="true"
-      :show-secret-hint="true"
+      :show-secret-hint="false"
+      :has-prepended-rows="showAutoHeaders && autoHeaders.length > 0"
       :allow-bulk-edit="true"
       :key-suggestions="COMMON_HEADER_NAMES"
       :value-suggestions-for-key="getHeaderValueSuggestions"
       :interface-vars="interfaceVars"
       @update:model-value="emit('update:modelValue', $event)"
-    />
+    >
+      <template v-if="showAutoHeaders && autoHeaders.length > 0" #prepend-rows>
+        <tr
+          v-for="row in autoHeaders"
+          :key="`auto-${row.key}`"
+          v-memo="[row.enabled, row.value, row.overriddenByCustom]"
+          class="auto-header-row"
+          :class="{
+            'is-disabled': !row.enabled,
+            'is-overridden': row.overriddenByCustom,
+          }"
+        >
+          <td class="col-check">
+            <input
+              type="checkbox"
+              class="sm-checkbox"
+              :checked="row.enabled"
+              :disabled="!row.toggleable"
+              :aria-label="row.key"
+              @change="
+                emit(
+                  'toggle-auto-header',
+                  row.key.toLowerCase(),
+                  ($event.target as HTMLInputElement).checked,
+                )
+              "
+            />
+          </td>
+          <td class="col-key sm-mono">
+            <span class="auto-key-cell">
+              <span>{{ row.key }}</span>
+              <Lock :size="11" class="auto-lock-icon" aria-hidden="true" />
+            </span>
+          </td>
+          <td class="col-val sm-mono">
+            <span
+              class="auto-val-text"
+              :class="{
+                'is-placeholder':
+                  row.calculatedKind === 'generated' || row.calculatedKind === 'calculated',
+              }"
+            >
+              {{ formatAutoValue(row) }}
+            </span>
+          </td>
+          <td class="col-desc">
+            <span v-if="row.overriddenByCustom" class="override-badge">
+              {{ t('api.autoHeaderOverridden') }}
+            </span>
+            <button
+              v-else-if="row.calculatedKind === 'auth'"
+              type="button"
+              class="auth-link-btn"
+              @click="emit('jump-to-auth')"
+            >
+              <ShieldCheck :size="11" />
+              <span>{{ t('api.autoHeaderAuthLink') }}</span>
+            </button>
+          </td>
+          <td class="col-act" />
+        </tr>
+      </template>
+    </KvTableEditor>
   </div>
 </template>
 
@@ -137,37 +151,69 @@ function formatAutoValue(row: AutoHeaderRow): string {
 
 .headers-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.headers-toolbar-lead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .headers-title {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--sm-wb-text-secondary);
+  white-space: nowrap;
 }
 
-.auto-headers-wrap {
-  border: 1px solid var(--sm-wb-border);
-  border-radius: var(--sm-wb-radius-md);
+.headers-secret-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-accent-border);
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.headers-secret-icon {
+  flex-shrink: 0;
+}
+
+.auto-header-row {
   background: var(--sm-wb-panel-alt);
-  overflow: auto;
 }
 
-.auto-headers-table td {
-  padding: 4px 8px;
+.auto-header-row:hover {
+  background: var(--sm-wb-hover);
+}
+
+.auto-header-row > td {
+  padding: 5px 8px;
   font-size: 11.5px;
   color: var(--sm-wb-text-secondary);
 }
 
-.auto-headers-table tr.is-disabled td,
-.auto-headers-table tr.is-overridden td {
-  opacity: 0.55;
+.auto-header-row > td:first-child {
+  box-shadow: inset 2px 0 0 var(--sm-wb-accent-border);
 }
 
-.auto-headers-table tr.is-overridden .auto-key-cell,
-.auto-headers-table tr.is-overridden .auto-val-text {
+.auto-header-row.is-disabled > td,
+.auto-header-row.is-overridden > td {
+  opacity: 0.58;
+}
+
+.auto-header-row.is-overridden .auto-key-cell,
+.auto-header-row.is-overridden .auto-val-text {
   text-decoration: line-through;
 }
 
@@ -177,18 +223,21 @@ function formatAutoValue(row: AutoHeaderRow): string {
 }
 
 .col-key {
-  width: 30%;
+  width: 34%;
   white-space: nowrap;
 }
 
 .col-val {
-  width: 46%;
+  width: 44%;
 }
 
-.col-meta {
-  width: 24%;
-  text-align: right;
+.col-desc {
+  width: 22%;
   white-space: nowrap;
+}
+
+.col-act {
+  width: 36px;
 }
 
 .auto-key-cell {
@@ -209,7 +258,7 @@ function formatAutoValue(row: AutoHeaderRow): string {
 }
 
 .override-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--sm-wb-warning);
 }
 
@@ -222,10 +271,17 @@ function formatAutoValue(row: AutoHeaderRow): string {
   border-radius: var(--sm-wb-radius-sm);
   background: var(--sm-wb-accent-soft);
   color: var(--sm-wb-accent);
-  font-size: 10.5px;
+  font-size: 11px;
+  transition:
+    background var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .auth-link-btn:hover {
   background: var(--sm-wb-hover);
+}
+
+.auth-link-btn:active {
+  transform: scale(0.97);
 }
 </style>

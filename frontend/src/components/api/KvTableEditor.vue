@@ -15,6 +15,7 @@ const props = withDefaults(
     valuePlaceholder?: string
     showDescription?: boolean
     showSecretHint?: boolean
+    hasPrependedRows?: boolean
     readonly?: boolean
     emptyText?: string
     allowBulkEdit?: boolean
@@ -30,6 +31,7 @@ const props = withDefaults(
     valuePlaceholder: '',
     showDescription: false,
     showSecretHint: false,
+    hasPrependedRows: false,
     readonly: false,
     emptyText: '',
     allowBulkEdit: false,
@@ -142,7 +144,8 @@ function handleClearAll(): void {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="modelValue.length === 0">
+          <slot name="prepend-rows" />
+          <tr v-if="modelValue.length === 0 && !hasPrependedRows">
             <td :colspan="(showDescription ? 4 : 3) + (readonly ? 0 : 1)" class="kv-empty-cell">
               {{ emptyText || t('api.emptyKvRows') }}
             </td>
