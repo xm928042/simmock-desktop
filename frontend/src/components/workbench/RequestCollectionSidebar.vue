@@ -2441,9 +2441,17 @@ onBeforeUnmount(() => {
   user-select: text;
 }
 
-.search-input:focus {
+.search-input:focus-visible {
   outline: none;
   border-color: var(--sm-wb-accent);
+  box-shadow: 0 0 0 2px var(--sm-wb-accent-soft);
+}
+
+@media (forced-colors: active) {
+  .search-input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
 }
 
 .search-clear {

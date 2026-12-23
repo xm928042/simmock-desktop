@@ -368,8 +368,8 @@ onBeforeUnmount(() => {
 }
 
 .tab-close-btn {
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -382,8 +382,15 @@ onBeforeUnmount(() => {
 }
 
 .tab-item:hover .tab-close-btn,
-.tab-item.is-active .tab-close-btn {
+.tab-item.is-active .tab-close-btn,
+.tab-close-btn:focus-visible {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .tab-close-btn {
+    opacity: 1;
+  }
 }
 
 .tab-close-btn:hover {

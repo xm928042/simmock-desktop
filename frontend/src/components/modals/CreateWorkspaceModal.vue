@@ -184,8 +184,9 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="workbench.createWorkspaceModalOpen"
+    <Transition name="sm-modal">
+      <div
+        v-if="workbench.createWorkspaceModalOpen"
       class="sm-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -310,6 +311,7 @@ onBeforeUnmount(() => {
         </form>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

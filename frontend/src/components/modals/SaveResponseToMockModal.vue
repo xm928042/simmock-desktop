@@ -393,8 +393,9 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="open"
+    <Transition name="sm-modal">
+      <div
+        v-if="open"
       class="sm-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -691,6 +692,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

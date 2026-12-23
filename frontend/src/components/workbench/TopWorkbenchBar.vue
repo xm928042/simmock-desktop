@@ -333,7 +333,8 @@ function handleOpenEnvManager(): void {
           <ChevronDown :size="14" class="ws-chevron" />
         </button>
 
-        <div v-if="wsMenuOpen" class="popover-menu popover-menu--ws sm-scroll" role="menu" data-tauri-drag-region="false">
+        <Transition name="sm-popover">
+          <div v-if="wsMenuOpen" class="popover-menu popover-menu--ws sm-scroll" role="menu" data-tauri-drag-region="false">
           <div v-if="workspace.workspaces.length === 0" class="popover-empty">
             {{ t('workbench.noRegisteredWorkspaces') }}
           </div>
@@ -375,7 +376,8 @@ function handleOpenEnvManager(): void {
               <X :size="13" />
             </button>
           </div>
-        </div>
+          </div>
+        </Transition>
       </div>
 
       <button
@@ -430,7 +432,8 @@ function handleOpenEnvManager(): void {
           :{{ displayMockPort }}
         </button>
 
-        <div v-if="portPopoverOpen" class="popover-menu popover-menu--port" data-tauri-drag-region="false">
+        <Transition name="sm-popover">
+          <div v-if="portPopoverOpen" class="popover-menu popover-menu--port" data-tauri-drag-region="false">
           <div class="popover-section-label">{{ t('mock.portOverrideTitle') }}</div>
           <p class="popover-hint">{{ t('mock.portOverrideHint') }}</p>
           <div class="port-edit-row">
@@ -460,7 +463,8 @@ function handleOpenEnvManager(): void {
               {{ t('mock.portOverrideReset') }}
             </button>
           </div>
-        </div>
+          </div>
+        </Transition>
       </div>
     </div>
 
@@ -501,7 +505,8 @@ function handleOpenEnvManager(): void {
           <ChevronDown :size="13" class="ws-chevron" />
         </button>
 
-        <div v-if="envMenuOpen" class="popover-menu popover-menu--env sm-scroll" role="menu" data-tauri-drag-region="false">
+        <Transition name="sm-popover">
+          <div v-if="envMenuOpen" class="popover-menu popover-menu--env sm-scroll" role="menu" data-tauri-drag-region="false">
           <div
             class="popover-item"
             :class="{ 'is-selected': workspace.activeEnvSlug === null }"
@@ -561,7 +566,8 @@ function handleOpenEnvManager(): void {
               <span>{{ t('envManager.manageAction') }}</span>
             </button>
           </div>
-        </div>
+          </div>
+        </Transition>
       </div>
 
       <button
@@ -709,12 +715,19 @@ function handleOpenEnvManager(): void {
   color: var(--sm-wb-text);
   font-size: 12.5px;
   font-weight: 600;
-  transition: border-color var(--sm-wb-ease), background var(--sm-wb-ease);
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .ws-trigger:hover {
   border-color: var(--sm-wb-border-strong);
   background: var(--sm-wb-hover);
+}
+
+.ws-trigger:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .ws-trigger-name {
@@ -750,12 +763,19 @@ function handleOpenEnvManager(): void {
   color: var(--sm-wb-text-regular);
   font-size: 12px;
   font-weight: 500;
-  transition: background var(--sm-wb-ease), color var(--sm-wb-ease);
+  transition:
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .mock-toggle-btn:hover:not(:disabled) {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.mock-toggle-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .mock-toggle-btn.is-running {
@@ -773,12 +793,19 @@ function handleOpenEnvManager(): void {
   color: var(--sm-wb-text-secondary);
   font-size: 11.5px;
   font-weight: 600;
-  transition: background var(--sm-wb-ease), color var(--sm-wb-ease);
+  transition:
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .mock-port-btn:hover:not(:disabled) {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.mock-port-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .mock-port-btn.is-running {
@@ -799,13 +826,20 @@ function handleOpenEnvManager(): void {
   background: var(--sm-wb-input-bg);
   color: var(--sm-wb-text-muted);
   font-size: 12px;
-  transition: border-color var(--sm-wb-ease), background var(--sm-wb-ease);
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .command-trigger:hover {
   border-color: var(--sm-wb-border-strong);
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text-secondary);
+}
+
+.command-trigger:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .command-trigger-icon {
@@ -831,13 +865,20 @@ function handleOpenEnvManager(): void {
   color: var(--sm-wb-text-regular);
   font-size: 12px;
   font-weight: 500;
-  transition: border-color var(--sm-wb-ease), background var(--sm-wb-ease);
+  transition:
+    border-color var(--sm-wb-ease),
+    background var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .env-trigger:hover:not(:disabled) {
   border-color: var(--sm-wb-border-strong);
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.env-trigger:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .env-trigger-name {
@@ -857,17 +898,20 @@ function handleOpenEnvManager(): void {
   border: 1px solid var(--sm-wb-border);
   background: var(--sm-wb-elevated);
   box-shadow: var(--sm-wb-shadow-popover);
+  transform-origin: top left;
 }
 
 .popover-menu--env {
   left: auto;
   right: 0;
   min-width: 260px;
+  transform-origin: top right;
 }
 
 .popover-menu--port {
   min-width: 260px;
   padding: 10px;
+  transform-origin: top left;
 }
 
 .popover-footer {
@@ -898,13 +942,18 @@ function handleOpenEnvManager(): void {
   transition:
     border-color var(--sm-wb-ease),
     background var(--sm-wb-ease),
-    color var(--sm-wb-ease);
+    color var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .sync-status-pill:hover {
   border-color: var(--sm-wb-border-strong);
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.sync-status-pill:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .sync-status-pill.is-active {
@@ -1010,8 +1059,8 @@ function handleOpenEnvManager(): void {
 }
 
 .item-close-btn {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;

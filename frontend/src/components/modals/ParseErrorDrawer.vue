@@ -60,8 +60,9 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="workbench.parseErrorDrawerOpen"
+    <Transition name="sm-drawer">
+      <div
+        v-if="workbench.parseErrorDrawerOpen"
       class="sm-drawer-backdrop"
       role="dialog"
       aria-modal="true"
@@ -163,6 +164,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

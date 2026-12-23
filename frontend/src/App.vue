@@ -309,6 +309,18 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
   if (!isMod) return
 
   const key = event.key.toLowerCase()
+  if (key === ',') {
+    event.preventDefault()
+    workbench.setSettingsModalOpen(!workbench.settingsModalOpen)
+    return
+  }
+
+  if (key === '\\') {
+    event.preventDefault()
+    workbench.toggleSidebar()
+    return
+  }
+
   if (key === 'k') {
     event.preventDefault()
     workbench.setCommandPaletteOpen(!workbench.commandPaletteOpen)
@@ -321,12 +333,56 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
     return
   }
 
+  if (key === 'n') {
+    if (hasBlockingModalOpen()) return
+    event.preventDefault()
+    handleQuickCreateRequest('http')
+    return
+  }
+
   if (key === 'w') {
     if (hasBlockingModalOpen()) return
     const active = tabs.activeTab
     if (!active || active.pinned) return
     event.preventDefault()
     tabs.closeTab(active.id)
+  }
+}
+
+async function handleMenuAction(action: string): Promise<void> {
+  switch (action) {
+    case 'settings':
+      workbench.setSettingsModalOpen(true)
+      break
+    case 'new_request':
+      if (!hasBlockingModalOpen()) handleQuickCreateRequest('http')
+      break
+    case 'open_folder':
+      await handleOpenLocalFolder()
+      break
+    case 'import_export':
+      workbench.setImportExportModalOpen(true)
+      break
+    case 'command_palette':
+      workbench.setCommandPaletteOpen(true)
+      break
+    case 'toggle_sidebar':
+      workbench.toggleSidebar()
+      break
+    case 'toggle_traffic':
+      workbench.toggleTrafficDrawer()
+      break
+    case 'toggle_mock': {
+      if (!workspace.activeWorkspaceId) break
+      if (workspace.activeMockStatus?.running) {
+        await workspace.stopMock()
+      } else {
+        await workspace.startMock()
+      }
+      break
+    }
+    default:
+      break
   }
 }
 
@@ -352,6 +408,19 @@ async function registerHostListeners(): Promise<void> {
       unlistenChanged()
     } else {
       unlistenFns.push(unlistenChanged)
+    }
+  } catch {
+    // Non-fatal outside Tauri runtime.
+  }
+
+  try {
+    const unlistenMenu = await hostClient.onMenuAction((evt) => {
+      void handleMenuAction(evt.action)
+    })
+    if (unmounted) {
+      unlistenMenu()
+    } else {
+      unlistenFns.push(unlistenMenu)
     }
   } catch {
     // Non-fatal outside Tauri runtime.
@@ -422,6 +491,33 @@ function badgeForRequest(req: SavedRequestSpec) {
   <div class="sm-workbench-shell" data-testid="workbench-shell">
     <!-- Zone 1: Top Workbench Bar -->
     <TopWorkbenchBar />
+
+    <!-- Non-blocking Workspace Parse Error Banner (surfaces critical errors above bottom status bar) -->
+    <div
+      v-if="workspace.parseErrors.length > 0"
+      class="parse-error-banner"
+      role="alert"
+      data-testid="parse-error-banner"
+    >
+      <div class="conflict-copy">
+        <AlertTriangle :size="15" class="conflict-icon" />
+        <div class="conflict-text">
+          <strong class="conflict-title">
+            {{ t('workbench.parseErrorBannerTitle', { n: workspace.parseErrors.length }) }}
+          </strong>
+        </div>
+      </div>
+      <div class="conflict-actions">
+        <button
+          type="button"
+          class="sm-btn sm-btn--sm sm-btn--danger"
+          data-testid="parse-error-banner-open"
+          @click="workbench.setParseErrorDrawerOpen(true)"
+        >
+          <span>{{ t('workbench.parseErrorBannerAction') }}</span>
+        </button>
+      </div>
+    </div>
 
     <!-- Non-blocking External Disk Change Draft Conflict Banner -->
     <div
@@ -669,6 +765,18 @@ function badgeForRequest(req: SavedRequestSpec) {
 </template>
 
 <style scoped>
+.parse-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 14px;
+  background: var(--sm-wb-danger-soft);
+  border-bottom: 1px solid var(--sm-wb-danger-border);
+  color: var(--sm-wb-danger);
+  flex-shrink: 0;
+}
+
 .external-conflict-banner {
   display: flex;
   align-items: center;

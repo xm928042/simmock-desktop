@@ -5,6 +5,7 @@ pub mod error;
 pub mod host_runtime;
 pub mod keyring;
 pub mod load_worker;
+pub mod menu;
 pub mod runtime_db;
 pub mod tray;
 pub mod watcher;
@@ -499,6 +500,7 @@ pub fn run() {
             let tray = handle.state::<TrayState>().inner().clone();
             let guard = handle.state::<HostShutdownGuard>().inner().clone();
             let _ = tray.build_tray(&handle);
+            let _ = menu::install_app_menu(&handle);
             if let Some(win) = handle.get_webview_window("main") {
                 restore_and_sanitize_main_window(&win);
             }

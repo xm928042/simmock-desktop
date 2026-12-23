@@ -26,7 +26,7 @@ interface RailModuleItem {
 
 type TooltipKey = ActivityModule | 'sidebar' | 'theme' | 'locale' | 'settings'
 
-const TOOLTIP_INITIAL_DELAY_MS = 80
+const TOOLTIP_INITIAL_DELAY_MS = 300
 const TOOLTIP_SWITCH_GRACE_MS = 180
 
 const { t } = useI18n()
@@ -52,6 +52,7 @@ const sidebarTooltip = computed(() =>
 )
 
 const visibleTooltipKey = ref<TooltipKey | null>(null)
+const tooltipInstant = ref(false)
 const tooltipPos = ref({ top: 0, left: 0 })
 
 let showTimer: ReturnType<typeof setTimeout> | null = null
@@ -85,6 +86,7 @@ function clearGraceTimer(): void {
 function clearAllTooltips(): void {
   clearShowTimer()
   clearGraceTimer()
+  tooltipInstant.value = false
   visibleTooltipKey.value = null
 }
 
@@ -102,10 +104,12 @@ function showTooltip(key: TooltipKey, event: Event): void {
   clearGraceTimer()
 
   if (instant) {
+    tooltipInstant.value = true
     visibleTooltipKey.value = key
     return
   }
 
+  tooltipInstant.value = false
   showTimer = setTimeout(() => {
     showTimer = null
     visibleTooltipKey.value = key
@@ -237,6 +241,7 @@ onBeforeUnmount(() => {
           v-if="visibleTooltipText"
           class="rail-tooltip"
           role="tooltip"
+          :data-instant="tooltipInstant ? 'true' : undefined"
           :style="{ top: `${tooltipPos.top}px`, left: `${tooltipPos.left}px` }"
         >
           {{ visibleTooltipText }}
@@ -287,12 +292,17 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-muted);
   transition:
     background var(--sm-wb-ease),
-    color var(--sm-wb-ease);
+    color var(--sm-wb-ease),
+    transform var(--sm-wb-ease);
 }
 
 .rail-btn:hover {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.rail-btn:active {
+  transform: scale(0.95);
 }
 
 .rail-btn.is-active {
@@ -355,8 +365,12 @@ onBeforeUnmount(() => {
 .rail-tooltip-enter-active,
 .rail-tooltip-leave-active {
   transition:
-    opacity 90ms ease-out,
-    transform 90ms ease-out;
+    opacity 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.rail-tooltip[data-instant='true'] {
+  transition-duration: 0ms !important;
 }
 
 .rail-tooltip-enter-from,

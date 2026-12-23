@@ -93,6 +93,11 @@ export type {
 
 export const EVENT_MOCK_TRAFFIC = 'mock:traffic' as const
 export const EVENT_WORKSPACE_CHANGED = 'workspace:changed' as const
+export const EVENT_MENU_ACTION = 'desktop:menu-action' as const
+
+export interface MenuActionEvent {
+  action: string
+}
 
 export type UnlistenFn = () => void
 

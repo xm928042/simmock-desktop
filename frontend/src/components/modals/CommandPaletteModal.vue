@@ -555,6 +555,11 @@ onBeforeUnmount(() => {
   gap: 10px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--sm-wb-border);
+  transition: box-shadow var(--sm-wb-ease);
+}
+
+.palette-input-row:focus-within {
+  box-shadow: inset 0 -2px 0 var(--sm-wb-accent);
 }
 
 .palette-search-icon {
@@ -569,6 +574,13 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
   font-size: 13.5px;
   outline: none;
+}
+
+@media (forced-colors: active) {
+  .palette-input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .palette-input::placeholder {

@@ -55,7 +55,7 @@
 | `--sm-text-primary` | `#0f172a` | `#e9e7e2` | 标题与核心正文（Light 17.9:1 / Dark 13.7:1） |
 | `--sm-text-regular` | `#334155` | `#d8d5cf` | 表单标签、树节点、常规正文（10.6:1 / 11.6:1） |
 | `--sm-text-secondary` | `#5f6b7a` | `#a7a6a2` | 副标题、次级说明、表头文字（5.4:1 / 6.9:1） |
-| `--sm-text-muted` | `#64748b` | `#8b949e` | 占位符、分组微标、弱提示（4.76:1 / 4.6:1） |
+| `--sm-text-muted` | `#526071` | `#919ba8` | 占位符、分组微标、弱提示（Light ≥ 5.4:1 / Dark ≥ 5.1:1 across panels & elevated） |
 | `--sm-primary` | `#2f6690` | `#8fb3d9` | 主按钮、激活态、焦点环、链接 |
 | `--sm-primary-hover` | `#255578` | `#a8c6e6` | 主按钮与链接悬停态 |
 | `--sm-primary-active` | `#1e465f` | `#6f96bd` | 主按钮按下态 |
@@ -84,7 +84,8 @@
 | `POST` | `#1d4ed8` / `#dbeafe` | `#a8c6e6` / `rgba(168, 198, 230, 0.14)` |
 | `PUT` | `#a16207` / `#fef9c3` | `#e3b341` / `rgba(227, 179, 65, 0.14)` |
 | `DELETE` | `#b91c1c` / `#fee2e2` | `#ff7b72` / `rgba(255, 123, 114, 0.14)` |
-| `PATCH` / `HEAD` / `OPTIONS` | `#475569` / `#f1f5f9` | `#c9d1d9` / `rgba(201, 209, 217, 0.12)` |
+| `PATCH` | `#6d28d9` / `#ede9fe` | `#b8a0f0` / `rgba(184, 160, 240, 0.16)` |
+| `HEAD` / `OPTIONS` | `#475569` / `#f1f5f9` | `#c9d1d9` / `rgba(201, 209, 217, 0.12)` |
 
 ### 2.4 阴影、圆角与间距 Token
 
@@ -93,7 +94,8 @@
   - `--sm-shadow-modal`: Light `0 12px 32px rgba(15, 23, 42, 0.12)` / Dark `0 12px 32px rgba(0, 0, 0, 0.56)`
 - **圆角**：`--sm-radius-sm: 4px`（芯片/输入内元素/小按钮）、`--sm-radius-md: 6px`（标准按钮/输入/菜单项）、`--sm-radius-lg: 8px`（面板卡片/Popover）、`--sm-radius-modal: 10px`（弹窗/命令面板）、`--sm-radius-pill: 999px`（状态胶囊）。
 - **间距节奏（4px 基数）**：`--sm-space-1: 4px`、`--sm-space-2: 8px`、`--sm-space-3: 12px`、`--sm-space-4: 16px`、`--sm-space-5: 20px`、`--sm-space-6: 24px`。
-- **控件密度**：标准输入框/下拉/主按钮高 `30px`；紧凑工具栏按钮/顶栏胶囊高 `26px`；树节点/表格紧凑行高 `28px`；图标按钮最小点击区 `28×28px`。
+- **控件密度**：标准输入框/下拉/主按钮高 `30px`；紧凑工具栏按钮/顶栏胶囊高 `26px`；树节点/表格紧凑行高 `28px`；图标按钮最小点击区 `28×28px`；顶栏统一 `--sm-topbar-h: 44px`。
+- **动效与按压反馈**：统一 `--sm-ease-out: cubic-bezier(0.23, 1, 0.32, 1)`、`--sm-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1)`；按钮 `:active` 提供 `scale(0.97)` 微回弹；非高频弹窗/抽屉/Popover 均用合成层 `transform + opacity`（入场慢于退场），高频键盘触发 `CommandPaletteModal` 严格保持 `0ms` 瞬开；运行脉冲点使用 `::after` 合成层动画。
 
 ---
 

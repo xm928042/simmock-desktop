@@ -13,7 +13,7 @@ html.dark {
   --sm-text-primary: #e9e7e2;
   --sm-text-regular: #d8d5cf;
   --sm-text-secondary: #a7a6a2;
-  --sm-text-muted: #8b949e;
+  --sm-text-muted: #919ba8;
 
   --sm-primary: #8fb3d9;
   --sm-primary-hover: #a8c6e6;
@@ -47,6 +47,8 @@ html.dark {
   --sm-method-put-bg: rgba(227, 179, 65, 0.14);
   --sm-method-delete-fg: #ff7b72;
   --sm-method-delete-bg: rgba(255, 123, 114, 0.14);
+  --sm-method-patch-fg: #b8a0f0;
+  --sm-method-patch-bg: rgba(184, 160, 240, 0.16);
   --sm-method-other-fg: #c9d1d9;
   --sm-method-other-bg: rgba(201, 209, 217, 0.12);
 

@@ -78,6 +78,9 @@ const shortcuts = computed(() => [
   { label: t('settings.shortcutSave'), keys: formatShortcut('S') },
   { label: t('settings.shortcutSend'), keys: formatShortcut('Enter') },
   { label: t('settings.shortcutCommandPalette'), keys: formatShortcut('K') },
+  { label: t('settings.shortcutNewRequest'), keys: formatShortcut('N') },
+  { label: t('settings.shortcutToggleSidebar'), keys: formatShortcut('\\') },
+  { label: t('settings.shortcutSettings'), keys: formatShortcut(',') },
   { label: t('settings.shortcutCloseTab'), keys: formatShortcut('W') },
   { label: t('settings.shortcutTrafficDrawer'), keys: formatShortcut('J') },
 ])
@@ -235,8 +238,9 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="workbench.settingsModalOpen"
+    <Transition name="sm-modal">
+      <div
+        v-if="workbench.settingsModalOpen"
       class="sm-modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -509,6 +513,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 

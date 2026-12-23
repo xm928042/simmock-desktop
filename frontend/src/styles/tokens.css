@@ -34,7 +34,7 @@
   --sm-text-primary: #0f172a;
   --sm-text-regular: #334155;
   --sm-text-secondary: #5f6b7a;
-  --sm-text-muted: #64748b;
+  --sm-text-muted: #526071;
 
   /* Single Brand Signal */
   --sm-primary: #2f6690;
@@ -72,6 +72,8 @@
   --sm-method-put-bg: #fef9c3;
   --sm-method-delete-fg: #b91c1c;
   --sm-method-delete-bg: #fee2e2;
+  --sm-method-patch-fg: #6d28d9;
+  --sm-method-patch-bg: #ede9fe;
   --sm-method-other-fg: #475569;
   --sm-method-other-bg: #f1f5f9;
 
@@ -102,7 +104,12 @@
   --sm-icon-sm: 14px;
   --sm-icon-md: 16px;
   --sm-icon-lg: 18px;
-  --sm-topbar-h: 40px;
+  --sm-topbar-h: 44px;
+
+  /* Motion Curves */
+  --sm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --sm-ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --sm-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* Z-index Ladder */
   --sm-z-base: 1;
@@ -173,6 +180,22 @@ button:disabled {
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-property: opacity, color, background-color, border-color !important;
+    transition-duration: 120ms !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :focus-visible {
+    outline: 2px solid var(--sm-primary);
+    outline-offset: 2px;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }

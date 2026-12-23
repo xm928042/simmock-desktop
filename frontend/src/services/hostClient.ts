@@ -13,8 +13,10 @@ import {
   type SyncPlan,
 } from '../types/contracts.ts'
 import {
+  EVENT_MENU_ACTION,
   EVENT_MOCK_TRAFFIC,
   EVENT_WORKSPACE_CHANGED,
+  type MenuActionEvent,
   type ActiveLoadRunSummary,
   type BankOperationExecuteRequest,
   type BankOperationResult,
@@ -3486,6 +3488,16 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<WorkspaceReloadNotification>(EVENT_WORKSPACE_CHANGED, handler)
+  }
+
+  async onMenuAction(
+    handler: (event: MenuActionEvent) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<MenuActionEvent>(EVENT_MENU_ACTION, handler)
   }
 }
 

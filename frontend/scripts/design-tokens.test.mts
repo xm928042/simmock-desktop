@@ -113,6 +113,60 @@ test('Light and Dark MASTER.md tokens satisfy WCAG >= 4.5:1 across text and meth
     const ratio = contrastRatio(dark[fgKey], dark[bgKey], darkSurface)
     assert.ok(ratio >= 4.5, `Dark contrast too low for ${fgKey} on ${bgKey}: ${ratio.toFixed(2)}`)
   }
+
+  // Also enforce WCAG >= 4.5:1 across workbench.css (--sm-wb-*) dark & light blocks.
+  const workbenchCss = fs.readFileSync(path.join(stylesDir, 'workbench.css'), 'utf8')
+  const wbDarkBlock = /:root,\s*:root\[data-theme='dark'\],\s*html\.dark\s*\{([\s\S]*?)\n\}/.exec(workbenchCss)?.[1] ?? ''
+  const wbLightBlock = /:root\[data-theme='light'\]\s*\{([\s\S]*?)\n\}/.exec(workbenchCss)?.[1] ?? ''
+  assert.ok(wbDarkBlock.length > 0, 'Missing dark block in workbench.css')
+  assert.ok(wbLightBlock.length > 0, 'Missing light block in workbench.css')
+
+  const wbDark = extractVars(wbDarkBlock)
+  const wbLight = extractVars(wbLightBlock)
+
+  const wbPairs: Array<[string, string]> = [
+    ['--sm-wb-text', '--sm-wb-panel'],
+    ['--sm-wb-text-regular', '--sm-wb-panel'],
+    ['--sm-wb-text-secondary', '--sm-wb-panel'],
+    ['--sm-wb-text-muted', '--sm-wb-panel'],
+    ['--sm-wb-text-muted', '--sm-wb-panel-alt'],
+    ['--sm-wb-text-muted', '--sm-wb-elevated'],
+    ['--sm-wb-text-muted', '--sm-wb-hover'],
+    ['--sm-wb-on-accent', '--sm-wb-accent'],
+    ['--sm-badge-get-fg', '--sm-badge-get-bg'],
+    ['--sm-badge-post-fg', '--sm-badge-post-bg'],
+    ['--sm-badge-put-fg', '--sm-badge-put-bg'],
+    ['--sm-badge-patch-fg', '--sm-badge-patch-bg'],
+    ['--sm-badge-delete-fg', '--sm-badge-delete-bg'],
+  ]
+
+  const wbDarkBase = parseColor(wbDark['--sm-wb-panel'], [23, 24, 27])
+  for (const [fgKey, bgKey] of wbPairs) {
+    assert.ok(wbDark[fgKey], `Missing wb dark token ${fgKey}`)
+    assert.ok(wbDark[bgKey], `Missing wb dark token ${bgKey}`)
+    const ratio = contrastRatio(wbDark[fgKey], wbDark[bgKey], wbDarkBase)
+    assert.ok(ratio >= 4.5, `WB Dark contrast too low for ${fgKey} on ${bgKey}: ${ratio.toFixed(2)}`)
+  }
+
+  for (const [fgKey, bgKey] of wbPairs) {
+    assert.ok(wbLight[fgKey], `Missing wb light token ${fgKey}`)
+    assert.ok(wbLight[bgKey], `Missing wb light token ${bgKey}`)
+    const ratio = contrastRatio(wbLight[fgKey], wbLight[bgKey], lightSurface)
+    assert.ok(ratio >= 4.5, `WB Light contrast too low for ${fgKey} on ${bgKey}: ${ratio.toFixed(2)}`)
+  }
+
+  // Ensure POST method badge remains aligned with blue family (matching tokens.css & simmock-server).
+  const [lr, lg, lb] = parseColor(wbLight['--sm-badge-post-fg'], lightSurface)
+  assert.ok(lb > lr && lb > lg, `Expected light POST badge fg to be blue, got ${wbLight['--sm-badge-post-fg']}`)
+  const [dr, dg, db] = parseColor(wbDark['--sm-badge-post-fg'], wbDarkBase)
+  assert.ok(db > dr && db > dg, `Expected dark POST badge fg to be blue, got ${wbDark['--sm-badge-post-fg']}`)
+
+  // Ensure CommandPaletteModal stays instant (0ms keyboard action rule).
+  const paletteVue = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'modals', 'CommandPaletteModal.vue'),
+    'utf8',
+  )
+  assert.equal(/<Transition\b/.test(paletteVue), false, 'CommandPaletteModal must not animate open/close')
 })
 
 test('formatShortcut adapts to macOS vs Windows/Linux', () => {
