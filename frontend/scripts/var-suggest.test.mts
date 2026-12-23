@@ -424,7 +424,16 @@ test('browser demo transport serves template function catalog and Monaco provide
     provideCompletionItems: (
       model: { getLineContent: (n: number) => string },
       pos: { lineNumber: number; column: number },
-    ) => Promise<{ suggestions: Array<{ label: string; insertText: string }> }>
+    ) => Promise<{
+      suggestions: Array<{
+        label: string
+        insertText: string
+        filterText?: string
+        sortText?: string
+        insertTextRules?: number
+        range?: { startColumn: number; endColumn: number }
+      }>
+    }>
   } | null = null
 
   class FakeRange {
@@ -444,7 +453,7 @@ test('browser demo transport serves template function catalog and Monaco provide
   const fakeMonaco = {
     Range: FakeRange,
     languages: {
-      CompletionItemKind: { Function: 1, Field: 2, Variable: 3 },
+      CompletionItemKind: { Function: 1, Field: 2, Variable: 3, Keyword: 17 },
       CompletionItemInsertTextRule: { InsertAsSnippet: 4 },
       registerCompletionItemProvider(lang: string, p: typeof providerObj) {
         registeredLangs.push(lang)
@@ -503,6 +512,77 @@ test('browser demo transport serves template function catalog and Monaco provide
   assert.equal(varsRes.suggestions.find((s) => s.label === 'tenant')?.insertText, 'tenant')
   assert.ok(varsRes.suggestions.some((s) => s.label === 'global'))
   assert.ok(varsRes.suggestions.some((s) => s.label === 'interface'))
+
+  // Bare $ in JSON key position prioritizes SimMock directives ($if / $raw / ...)
+  const keyBare = await providerObj.provideCompletionItems(
+    { getLineContent: () => '"$": "${x}"' },
+    { lineNumber: 1, column: 3 },
+  )
+  const ifItem = keyBare.suggestions.find((s) => s.label === '$if')
+  assert.equal(ifItem?.insertText, '$if')
+  assert.equal(ifItem?.sortText, '00_$if')
+  assert.deepEqual(
+    ifItem?.range ? { s: ifItem.range.startColumn, e: ifItem.range.endColumn } : null,
+    { s: 2, e: 3 },
+  )
+  assert.equal(
+    keyBare.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText,
+    '${vars.API_TOKEN}',
+  )
+  assert.equal(
+    keyBare.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.filterText,
+    '$vars.API_TOKEN',
+  )
+
+  // Bare $ in JSON value position wraps variables/functions and excludes directives
+  const valBare = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"id":"$"}' },
+    { lineNumber: 1, column: 9 },
+  )
+  assert.equal(valBare.suggestions.some((s) => s.label === '$if'), false)
+  assert.equal(
+    valBare.suggestions.find((s) => s.label === 'random_int')?.insertText,
+    '\\${random_int($0)}',
+  )
+  assert.equal(
+    valBare.suggestions.find((s) => s.label === 'random_int')?.insertTextRules,
+    4,
+  )
+
+  // Drill-down on bare $vars., $faker., and $request.
+  const bareVars = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"a":"$vars."}' },
+    { lineNumber: 1, column: 13 },
+  )
+  assert.equal(bareVars.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, '${vars.API_TOKEN}')
+  assert.equal(bareVars.suggestions.find((s) => s.label === 'global')?.insertText, '\\${vars.global.$0}')
+
+  const bareFaker = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"a":"$faker.id"}' },
+    { lineNumber: 1, column: 16 },
+  )
+  assert.equal(bareFaker.suggestions[0]?.insertText, '\\${faker.id_card_cn($0)}')
+
+  const bareReq = await providerObj.provideCompletionItems(
+    { getLineContent: () => '{"a":"$request."}' },
+    { lineNumber: 1, column: 16 },
+  )
+  assert.equal(bareReq.suggestions.find((s) => s.label === 'method')?.insertText, '${request.method}')
+
+  // Guardrails against false positives
+  for (const [line, col] of [
+    ['"$$"', 4],
+    ['"$$foo"', 7],
+    ['"$100"', 6],
+    ['"$ "', 4],
+    ['"hello"', 7],
+  ] as const) {
+    const emptyRes = await providerObj.provideCompletionItems(
+      { getLineContent: () => line },
+      { lineNumber: 1, column: col },
+    )
+    assert.equal(emptyRes.suggestions.length, 0, `Expected no completions for ${line}`)
+  }
 
   const monacoSrc = fs.readFileSync(
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'components', 'MonacoTemplateEditor.vue'),

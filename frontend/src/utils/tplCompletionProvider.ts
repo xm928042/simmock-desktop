@@ -32,6 +32,223 @@ export const TEMPLATE_COMPLETION_LANGUAGES = [
   LANG_ID,
 ] as const
 const INSERTABLE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/
+const BARE_DOLLAR_RE = /(^|[^$])\$([\p{ID_Start}_][\p{ID_Continue}$.]*)?$/u
+
+function isJsonDirectiveKeyPos(prefix: string, afterCursor: string): boolean {
+  if (!/"\$[\p{ID_Start}_]*$/u.test(prefix)) return false
+  return /^"\s*:/.test(afterCursor) || /^\s*(?:[{,]\s*)?"\$[\p{ID_Start}_]*$/u.test(prefix)
+}
+
+async function provideBareDollarCompletions(
+  prefix: string,
+  afterCursor: string,
+  position: MonacoType.IPosition,
+): Promise<MonacoType.languages.CompletionList> {
+  const m = BARE_DOLLAR_RE.exec(prefix)
+  if (!m) return { suggestions: [] }
+
+  const bareTyped = m[2] ?? ''
+  const bareRange = new monacoRef!.Range(
+    position.lineNumber,
+    Math.max(1, position.column - (1 + bareTyped.length)),
+    position.lineNumber,
+    position.column,
+  )
+  const suggestions: MonacoType.languages.CompletionItem[] = []
+
+  // JSON key position (e.g. `"$": ...`) prioritizes SimMock directive keywords ($if, $set, ...)
+  if (isJsonDirectiveKeyPos(prefix, afterCursor)) {
+    const qLower = bareTyped.toLowerCase()
+    for (const [key, doc] of Object.entries(DIRECTIVE_DOCS)) {
+      if (qLower && !key.slice(1).toLowerCase().startsWith(qLower)) continue
+      suggestions.push({
+        label: key,
+        kind: monacoRef!.languages.CompletionItemKind.Keyword,
+        insertText: key,
+        filterText: key,
+        detail: tr(doc.descriptionKey),
+        documentation: { value: '```\n' + doc.signature + '\n```\n\n' + tr(doc.descriptionKey) },
+        sortText: `00_${key}`,
+        range: bareRange,
+      })
+    }
+  }
+
+  if (bareTyped.startsWith('request.')) {
+    const reqItems: MonacoType.languages.CompletionItem[] = REQUEST_PROPS.map((p) => {
+      const fullExpr = `request.${p.label}`
+      return {
+        label: p.label,
+        kind: monacoRef!.languages.CompletionItemKind.Field,
+        insertText: `\${${fullExpr}}`,
+        filterText: `$${fullExpr}`,
+        detail: tr(p.detailKey),
+        range: bareRange,
+      }
+    })
+    return { incomplete: true, suggestions: [...suggestions, ...reqItems] }
+  }
+
+  if (bareTyped.startsWith('faker.')) {
+    const functions = await ensureFunctions()
+    const typedFaker = bareTyped.slice('faker.'.length).toLowerCase()
+    const fakerItems: MonacoType.languages.CompletionItem[] = functions
+      .filter((f) => f.name.startsWith('faker.'))
+      .filter((f) => !typedFaker || f.name.slice('faker.'.length).toLowerCase().includes(typedFaker))
+      .map((f) => {
+        const shortName = f.name.slice('faker.'.length)
+        const insertable = INSERTABLE.test(f.name)
+        const hasParens = insertable && f.signature.includes('(')
+        return {
+          label: shortName,
+          kind: monacoRef!.languages.CompletionItemKind.Function,
+          insertText: hasParens
+            ? `\\\${${f.name}($0)}`
+            : insertable
+              ? `\${${f.name}}`
+              : fnNameOf(f),
+          ...(hasParens
+            ? { insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet }
+            : {}),
+          filterText: `$${f.name}`,
+          detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+          documentation: {
+            value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+          },
+          range: bareRange,
+        }
+      })
+    return { incomplete: true, suggestions: [...suggestions, ...fakerItems] }
+  }
+
+  const varsMatch = matchVarsPrefix(bareTyped)
+  if (varsMatch) {
+    const envKeys = new Set(envVars.map((v) => v.key))
+    const seeds =
+      varsMatch.level === 'members'
+        ? varsMatch.ns === 'interface'
+          ? buildInterfaceVarSeeds(interfaceCaps, varsMatch.typed)
+          : buildGlobalVarSeeds(workspaceVars, varsMatch.typed)
+        : [
+            ...buildVarsNamespaceSeeds(bareTyped),
+            ...buildEnvVarSeeds(envVars, bareTyped === 'vars' ? '' : varsMatch.typed, bareTyped),
+            ...buildDirectGlobalVarSeeds(
+              workspaceVars,
+              bareTyped === 'vars' ? '' : varsMatch.typed,
+              bareTyped,
+              envKeys,
+            ),
+          ]
+    const varsItems: MonacoType.languages.CompletionItem[] = seeds.map((s) => {
+      if (varsMatch.level === 'members') {
+        const fullExpr = `vars.${varsMatch.ns}.${s.insertText}`
+        return {
+          ...s,
+          kind: seedKindToMonaco(s.kind),
+          insertText: `\${${fullExpr}}`,
+          filterText: `$${fullExpr}`,
+          range: bareRange,
+        }
+      }
+      if (s.kind === 'Field') {
+        const fullNs = `vars.${s.label}`
+        return {
+          ...s,
+          kind: seedKindToMonaco(s.kind),
+          insertText: `\\\${${fullNs}.$0}`,
+          insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' },
+          filterText: `$${fullNs}`,
+          range: bareRange,
+        }
+      }
+      const fullVar = `vars.${s.label}`
+      return {
+        ...s,
+        kind: seedKindToMonaco(s.kind),
+        insertText: `\${${fullVar}}`,
+        filterText: `$${fullVar}`,
+        range: bareRange,
+      }
+    })
+    return { incomplete: true, suggestions: [...suggestions, ...varsItems] }
+  }
+
+  const rootVarItems: MonacoType.languages.CompletionItem[] = buildRootTemplateVarSeeds(
+    envVars,
+    workspaceVars,
+    interfaceCaps,
+    bareTyped,
+  ).map((s) => ({
+    ...s,
+    kind: seedKindToMonaco(s.kind),
+    insertText: `\${${s.insertText}}`,
+    filterText: `$${s.insertText}`,
+    range: bareRange,
+  }))
+
+  const varItems: MonacoType.languages.CompletionItem[] = CTX_VARS.map((v) =>
+    v.triggerSuggest
+      ? {
+          label: v.label,
+          kind: monacoRef!.languages.CompletionItemKind.Variable,
+          insertText: `\\\${${v.insertText}$0}`,
+          insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          filterText: `$${v.insertText}`,
+          detail: tr(v.detailKey),
+          sortText: v.sortText,
+          command: { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' },
+          range: bareRange,
+        }
+      : {
+          label: v.label,
+          kind: monacoRef!.languages.CompletionItemKind.Variable,
+          insertText: `\${${v.insertText}}`,
+          filterText: `$${v.insertText}`,
+          detail: tr(v.detailKey),
+          sortText: v.sortText,
+          range: bareRange,
+        },
+  )
+
+  const functions = await ensureFunctions()
+  const toFnItem = (f: FunctionMeta, prefixSort: string): MonacoType.languages.CompletionItem => {
+    const insertable = INSERTABLE.test(f.name)
+    const hasParens = insertable && f.signature.includes('(')
+    const displayName = fnNameOf(f)
+    return {
+      label: displayName,
+      kind: monacoRef!.languages.CompletionItemKind.Function,
+      insertText: hasParens
+        ? `\\\${${f.name}($0)}`
+        : insertable
+          ? `\${${f.name}}`
+          : displayName,
+      ...(hasParens
+        ? { insertTextRules: monacoRef!.languages.CompletionItemInsertTextRule.InsertAsSnippet }
+        : {}),
+      filterText: `$${insertable ? f.name : displayName}`,
+      detail: `${fnSignatureOf(f)} -> ${f.returns}`,
+      documentation: {
+        value: fnDescriptionOf(f) + '\n\n' + tr('tplProvider.examplePrefix') + f.example + '`',
+      },
+      sortText: `${prefixSort}_${f.name}`,
+      range: bareRange,
+    }
+  }
+
+  const builtinFnItems = functions
+    .filter((f) => !f.name.startsWith('faker.'))
+    .map((f) => toFnItem(f, '20'))
+  const fakerFnItems = functions
+    .filter((f) => f.name.startsWith('faker.'))
+    .map((f) => toFnItem(f, '30'))
+
+  return {
+    incomplete: true,
+    suggestions: [...suggestions, ...rootVarItems, ...varItems, ...builtinFnItems, ...fakerFnItems],
+  }
+}
 
 let monacoRef: typeof MonacoType | null = null
 let _completionRegistered = false
@@ -156,7 +373,9 @@ export function registerTplCompletion(
       const prefix = line.slice(0, position.column - 1)
       const lastOpen = prefix.lastIndexOf('${')
       const lastClose = prefix.lastIndexOf('}')
-      if (lastOpen < 0 || lastOpen < lastClose) return { suggestions: [] }
+      if (lastOpen < 0 || lastOpen < lastClose) {
+        return provideBareDollarCompletions(prefix, line.slice(position.column - 1), position)
+      }
 
       const inner = prefix.slice(lastOpen + 2)
       const expr = memberExprAt(inner)
