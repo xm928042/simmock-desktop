@@ -1,4 +1,5 @@
 import type {
+  MultipartFieldKind,
   MultipartFieldSpec,
   RequestAuthSpec,
   RequestBodyMode,
@@ -11,6 +12,44 @@ export interface BodyModeOption {
   labelKey: string
   monacoLanguage: string | null
   defaultContentType: string | null
+}
+
+export type HttpBodyCategory = 'none' | 'multipart' | 'urlencoded' | 'raw' | 'binary'
+export type HttpRawBodyFormat = 'json' | 'text' | 'xml' | 'html'
+
+export const HTTP_BODY_CATEGORY_OPTIONS: ReadonlyArray<{
+  category: HttpBodyCategory
+  labelKey: string
+}> = [
+  { category: 'none', labelKey: 'api.bodyNone' },
+  { category: 'multipart', labelKey: 'api.bodyMultipart' },
+  { category: 'urlencoded', labelKey: 'api.bodyUrlencoded' },
+  { category: 'raw', labelKey: 'api.bodyRaw' },
+  { category: 'binary', labelKey: 'api.bodyBinary' },
+]
+
+export const HTTP_RAW_FORMAT_OPTIONS: ReadonlyArray<{
+  mode: HttpRawBodyFormat
+  labelKey: string
+}> = [
+  { mode: 'json', labelKey: 'api.bodyJson' },
+  { mode: 'text', labelKey: 'api.bodyText' },
+  { mode: 'xml', labelKey: 'api.bodyXml' },
+  { mode: 'html', labelKey: 'api.bodyHtml' },
+]
+
+export function bodyModeToCategory(mode: RequestBodyMode): HttpBodyCategory {
+  if (mode === 'none' || mode === 'multipart' || mode === 'urlencoded' || mode === 'binary') {
+    return mode
+  }
+  return 'raw'
+}
+
+export function bodyModeToRawFormat(mode: RequestBodyMode): HttpRawBodyFormat {
+  if (mode === 'json' || mode === 'text' || mode === 'xml' || mode === 'html') {
+    return mode
+  }
+  return 'text'
 }
 
 export const HTTP_BODY_MODE_OPTIONS: BodyModeOption[] = [
@@ -238,6 +277,79 @@ export function inferMimeFromFilePath(filePath: string): string {
   }
 }
 
+export function inferMimeFromTextValue(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    const parseCandidate = (candidate: string): boolean => {
+      try {
+        const parsed: unknown = JSON.parse(candidate)
+        return typeof parsed === 'object' && parsed !== null
+      } catch {
+        return false
+      }
+    }
+    if (
+      parseCandidate(trimmed) ||
+      (trimmed.includes('${') && parseCandidate(trimmed.replace(/\$\{[^}]+\}/g, '0')))
+    ) {
+      return 'application/json'
+    }
+  }
+  if (/^<!doctype\s+html\b/i.test(trimmed) || /^<html(?:\s[^>]*)?>/i.test(trimmed)) {
+    return 'text/html; charset=utf-8'
+  }
+  if (
+    /^<\?xml\b/i.test(trimmed) ||
+    /^<[A-Za-z_][\w:.-]*(?:\s+[^<>]*)?\/>$/.test(trimmed)
+  ) {
+    return 'application/xml'
+  }
+  const openTag = trimmed.match(/^<([A-Za-z_][\w:.-]*)(?:\s[^<>]*)?>/)
+  const closeTag = trimmed.match(/<\/([A-Za-z_][\w:.-]*)\s*>$/)
+  if (openTag && closeTag && openTag[1] === closeTag[1]) {
+    return 'application/xml'
+  }
+  return 'text/plain'
+}
+
+export function inferMultipartFieldMime(
+  fieldType: MultipartFieldKind,
+  value: string,
+  filePath: string,
+): string {
+  if (fieldType === 'file') {
+    return filePath.trim() ? inferMimeFromFilePath(filePath) : ''
+  }
+  return inferMimeFromTextValue(value)
+}
+
+export function resolveAutoBackfillContentType(params: {
+  currentContentType: string
+  lastAutoContentType?: string
+  prevInferred: string
+  nextInferred: string
+}): { contentType: string; autoManaged: boolean } {
+  const current = params.currentContentType.trim()
+  const isAutoManaged =
+    !current ||
+    (params.lastAutoContentType !== undefined && current === params.lastAutoContentType) ||
+    (Boolean(params.prevInferred) && current === params.prevInferred)
+  if (isAutoManaged) {
+    return {
+      contentType: params.nextInferred,
+      autoManaged: params.nextInferred.length > 0,
+    }
+  }
+  return {
+    contentType: params.currentContentType,
+    autoManaged: false,
+  }
+}
+
 export function defaultContentTypeForBodyMode(
   mode: RequestBodyMode,
   binaryFilePath?: string,
@@ -445,18 +557,23 @@ export function parseBulkKvText(raw: string): KvRow[] {
 
     const colonIdx = line.indexOf(':')
     const eqIdx = line.indexOf('=')
+    let sepIdx = -1
+    if (colonIdx >= 0 && eqIdx >= 0) {
+      sepIdx = Math.min(colonIdx, eqIdx)
+    } else if (colonIdx >= 0) {
+      sepIdx = colonIdx
+    } else if (eqIdx >= 0) {
+      sepIdx = eqIdx
+    }
     let key = ''
     let value = ''
-    if (colonIdx > 0) {
-      key = line.slice(0, colonIdx).trim()
-      value = line.slice(colonIdx + 1).trim()
-    } else if (eqIdx > 0) {
-      key = line.slice(0, eqIdx).trim()
-      value = line.slice(eqIdx + 1).trim()
+    if (sepIdx >= 0) {
+      key = line.slice(0, sepIdx).trim()
+      value = line.slice(sepIdx + 1).trim()
     } else {
       key = line
     }
-    if (key) {
+    if (key.length > 0 || value.length > 0) {
       rows.push(createKvRow(key, value, enabled))
     }
   }
@@ -623,11 +740,11 @@ export function buildDebugCurlCommand(params: {
   if (params.bodyMode === 'multipart') {
     for (const f of params.multipartFields) {
       if (!f.enabled || !f.key.trim()) continue
+      const mimeSuffix = f.content_type.trim() ? `;type=${f.content_type.trim()}` : ''
       if (f.field_type === 'file') {
-        const mimeSuffix = f.content_type.trim() ? `;type=${f.content_type.trim()}` : ''
         parts.push('-F', shellEscapeSingle(`${f.key.trim()}=@${f.file_path.trim()}${mimeSuffix}`))
       } else {
-        parts.push('-F', shellEscapeSingle(`${f.key.trim()}=${f.value}`))
+        parts.push('-F', shellEscapeSingle(`${f.key.trim()}=${f.value}${mimeSuffix}`))
       }
     }
   } else if (params.bodyMode === 'urlencoded') {

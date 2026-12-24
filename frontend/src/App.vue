@@ -44,6 +44,7 @@ import { useScenariosStore } from './stores/scenarios.ts'
 import { useSyncStore } from './stores/sync.ts'
 import { useTabsStore } from './stores/tabs.ts'
 import { useTrafficStore } from './stores/traffic.ts'
+import { useUndoHistoryStore } from './stores/undoHistory.ts'
 import { useWorkbenchStore } from './stores/workbench.ts'
 import { useWorkspaceStore } from './stores/workspace.ts'
 import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts'
@@ -51,6 +52,12 @@ import { protocolDisplayBadge } from './utils/apiDraft.ts'
 import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
 import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
+import {
+  isEditableTextElement,
+  isInsideCollectionSidebar,
+  isInsideMonacoElement,
+  shouldHandleGlobalUndoShortcut,
+} from './utils/undoStack.ts'
 import {
   setCompletionCaptureVars,
   setCompletionEnvVars,
@@ -69,6 +76,36 @@ const bank = useBankStore()
 const scenarios = useScenariosStore()
 const load = useLoadStore()
 const traffic = useTrafficStore()
+const undoHistory = useUndoHistoryStore()
+
+let activeInputEl: EventTarget | null = null
+let activeInputHasLocalEdits = false
+
+function handleDocumentFocusIn(event: FocusEvent): void {
+  activeInputEl = event.target
+  activeInputHasLocalEdits = false
+}
+
+function handleDocumentInput(event: Event): void {
+  if (event.target === activeInputEl && isEditableTextElement(event.target)) {
+    activeInputHasLocalEdits = true
+  }
+}
+
+function handleDocumentFocusOut(event: FocusEvent): void {
+  if (event.target === activeInputEl) {
+    undoHistory.sealCoalesce(tabs.activeTab?.id)
+    activeInputEl = null
+    activeInputHasLocalEdits = false
+  }
+}
+
+watch(
+  () => workspace.activeWorkspaceId,
+  () => {
+    undoHistory.clearAll()
+  },
+)
 
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
@@ -236,8 +273,15 @@ function handleQuickCreateRequest(protocol: ProtocolKind): void {
   if (draft.url.includes('127.0.0.1:9000')) {
     draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const created = requests.upsertRequest(draft)
   if (created) {
+    undoHistory.recordTreeMutation(
+      wsId,
+      beforeTree,
+      requests.captureTreeSnapshot(),
+      'undo.createRequest',
+    )
     workbench.setActiveModule('api_caller')
     const opened = tabs.openRequestTab(wsId, created)
     tabs.markTabDirty(opened.id, true)
@@ -247,8 +291,15 @@ function handleQuickCreateRequest(protocol: ProtocolKind): void {
 function handleCopyFromMockInEmptyState(): void {
   const wsId = workspace.activeWorkspaceId
   if (!wsId || workspace.activeApis.length === 0) return
+  const beforeTree = requests.captureTreeSnapshot()
   const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
   if (copied.length > 0) {
+    undoHistory.recordTreeMutation(
+      wsId,
+      beforeTree,
+      requests.captureTreeSnapshot(),
+      'undo.copyFromMockRoutes',
+    )
     const firstTab = tabs.openRequestTab(wsId, copied[0])
     tabs.markTabDirty(firstTab.id, true)
   }
@@ -295,6 +346,7 @@ async function handleAcceptExternalReload(): Promise<void> {
   reloadingExternal.value = true
   try {
     await workspace.acceptExternalReload()
+    undoHistory.clearTreeHistory()
   } finally {
     reloadingExternal.value = false
   }
@@ -305,6 +357,39 @@ function handleDismissExternalReload(): void {
 }
 
 function handleGlobalKeyDown(event: KeyboardEvent): void {
+  if (workbench.activeModule === 'api_caller') {
+    const undoDir = shouldHandleGlobalUndoShortcut({
+      key: event.key,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      shiftKey: event.shiftKey,
+      altKey: event.altKey,
+      isComposing: event.isComposing,
+      hasBlockingModal: hasBlockingModalOpen(),
+      inMonaco: isInsideMonacoElement(event.target),
+      inEditableTextControl: isEditableTextElement(event.target),
+      activeInputHasLocalEdits:
+        event.target === activeInputEl && activeInputHasLocalEdits,
+    })
+    if (undoDir) {
+      const opts = {
+        activeTabId: tabs.activeTab?.id ?? null,
+        focusInSidebar: isInsideCollectionSidebar(event.target),
+        translate: (k: string, params?: Record<string, string | number>) =>
+          params ? t(k, params) : t(k),
+      }
+      if (undoHistory.getNextAction(undoDir, opts)) {
+        event.preventDefault()
+        if (undoDir === 'undo') {
+          void undoHistory.executeUndo(opts)
+        } else {
+          void undoHistory.executeRedo(opts)
+        }
+      }
+      return
+    }
+  }
+
   const isMod = event.metaKey || event.ctrlKey
   if (!isMod) return
 
@@ -432,10 +517,14 @@ onMounted(async () => {
     document.documentElement.dataset.platform = detectClientPlatform()
   }
   window.addEventListener('keydown', handleGlobalKeyDown)
+  document.addEventListener('focusin', handleDocumentFocusIn, true)
+  document.addEventListener('input', handleDocumentInput, true)
+  document.addEventListener('focusout', handleDocumentFocusOut, true)
   offContextMenuGuard = installGlobalContextMenuGuard(window)
   offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
     for (const tabId of closedTabIds) {
       debug.disposeTabState(tabId)
+      undoHistory.disposeTab(tabId)
     }
   })
   workbench.onLocaleChange((nextLocale) => {
@@ -467,6 +556,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   window.removeEventListener('keydown', handleGlobalKeyDown)
+  document.removeEventListener('focusin', handleDocumentFocusIn, true)
+  document.removeEventListener('input', handleDocumentInput, true)
+  document.removeEventListener('focusout', handleDocumentFocusOut, true)
   offContextMenuGuard?.()
   offContextMenuGuard = null
   offTabsClosed?.()
@@ -761,6 +853,17 @@ function badgeForRequest(req: SavedRequestSpec) {
     <ImportExportModal />
     <EnvironmentManagerModal />
     <LoadNonLoopbackConfirmModal />
+
+    <div
+      v-if="undoHistory.toast"
+      class="undo-toast"
+      :class="`undo-toast--${undoHistory.toast.tone}`"
+      role="status"
+      aria-live="polite"
+      data-testid="undo-toast"
+    >
+      {{ undoHistory.toast.text }}
+    </div>
   </div>
 </template>
 
@@ -1022,5 +1125,29 @@ function badgeForRequest(req: SavedRequestSpec) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.undo-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 40px;
+  transform: translateX(-50%);
+  z-index: var(--sm-wb-z-toast);
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 6px 14px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border-strong);
+  background: var(--sm-wb-elevated);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-popover);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.undo-toast--danger {
+  border-color: var(--sm-wb-danger-border);
+  background: var(--sm-wb-danger-soft);
+  color: var(--sm-wb-danger);
 }
 </style>

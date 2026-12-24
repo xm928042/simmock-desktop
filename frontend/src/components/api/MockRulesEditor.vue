@@ -19,6 +19,7 @@ import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
+import SmSelect from '../common/SmSelect.vue'
 import { hostClient } from '../../services/hostClient.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -41,7 +42,8 @@ import {
   cloneValue,
   computeApiKey,
   createDefaultExampleStub,
-  createKvRow,
+  headersRecordFromKvRows,
+  reconcileHeaderKvRows,
   type KvRow,
 } from '../../utils/apiDraft.ts'
 import { formatCodeText } from '../../utils/codeFormat.ts'
@@ -54,6 +56,7 @@ import {
 } from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -100,6 +103,44 @@ const ALL_OPERATORS: Array<{ value: MatchOperator; labelKey: string }> =
     value: item.value as MatchOperator,
     labelKey: item.labelKey,
   }))
+
+const delayStrategyOptions = computed<SmSelectOption[]>(() => [
+  { value: 'fixed', label: t('mock.delayFixed') },
+  { value: 'random', label: t('mock.delayRandom') },
+])
+
+const matchModeOptions = computed<SmSelectOption[]>(() => [
+  { value: 'all', label: t('mock.matchModeAll') },
+  { value: 'any', label: t('mock.matchModeAny') },
+])
+
+const responseFormatOptions: readonly SmSelectOption[] = [
+  { value: 'json', label: 'json' },
+  { value: 'text', label: 'text' },
+  { value: 'xml', label: 'xml' },
+  { value: 'html', label: 'html' },
+]
+
+const operatorOptions = computed<SmSelectOption[]>(() =>
+  ALL_OPERATORS.map((opt) => ({
+    value: opt.value,
+    label: t(opt.labelKey),
+  })),
+)
+
+const wsFrameTypeOptions: readonly SmSelectOption[] = [
+  { value: 'text', label: 'text' },
+  { value: 'binary', label: 'binary' },
+]
+
+const upstreamEnvOptions = computed<SmSelectOption[]>(() =>
+  workspace.activeEnvironments.length === 0
+    ? [{ value: '', label: t('mock.upstreamProxyNoEnv') }]
+    : workspace.activeEnvironments.map((env) => ({
+        value: env.slug,
+        label: `${env.name} (${env.slug} · ${env.scope.toUpperCase()})`,
+      })),
+)
 
 const selectedStubIndex = ref(0)
 const showResponseHeaders = ref(false)
@@ -189,11 +230,19 @@ const currentContentType = computed<string>(() => {
   return ''
 })
 
-const responseHeaderRows = computed<KvRow[]>(() => {
-  const stub = selectedStub.value
-  if (!stub) return []
-  return Object.entries(stub.response_headers ?? {}).map(([k, v]) => createKvRow(k, v, true))
-})
+const responseHeaderRows = ref<KvRow[]>([])
+let lastResponseHeaderStubKey = ''
+
+watch(
+  [currentApiKey, selectedStubIndex, () => selectedStub.value?.response_headers],
+  ([apiKey, stubIdx, headers]) => {
+    const stubKey = `${apiKey}::${stubIdx}`
+    const reset = stubKey !== lastResponseHeaderStubKey
+    lastResponseHeaderStubKey = stubKey
+    responseHeaderRows.value = reconcileHeaderKvRows(responseHeaderRows.value, headers, reset)
+  },
+  { immediate: true, deep: true },
+)
 
 function isExistenceOp(op: MatchOperator): boolean {
   return op === 'exists' || op === 'absent'
@@ -391,15 +440,9 @@ function handleContentTypeChange(val: string): void {
 }
 
 function handleResponseHeadersUpdate(rows: KvRow[]): void {
+  responseHeaderRows.value = rows
   mutateSelectedStub((stub) => {
-    const nextHeaders: Record<string, string> = {}
-    for (const row of rows) {
-      if (!row.enabled) continue
-      const k = row.key.trim()
-      if (!k) continue
-      nextHeaders[k] = row.value
-    }
-    stub.response_headers = nextHeaders
+    stub.response_headers = headersRecordFromKvRows(rows)
   })
 }
 
@@ -987,6 +1030,7 @@ onBeforeUnmount(() => {
                 :open-static-on-focus="true"
                 :api-key="currentApiKey"
                 mode="mock"
+                scene="mock_text"
                 placeholder="application/json"
                 @update:model-value="handleContentTypeChange($event)"
               />
@@ -994,18 +1038,16 @@ onBeforeUnmount(() => {
 
             <label class="sm-field">
               <span class="sm-field-label">{{ t('mock.delayStrategyLabel') }}</span>
-              <select
-                class="sm-select compact-input"
-                :value="selectedStub.delay_strategy || 'fixed'"
+              <SmSelect
+                class="compact-input"
+                :model-value="selectedStub.delay_strategy || 'fixed'"
+                :options="delayStrategyOptions"
                 @change="
                   mutateSelectedStub((s) => {
-                    s.delay_strategy = ($event.target as HTMLSelectElement).value
+                    s.delay_strategy = $event
                   })
                 "
-              >
-                <option value="fixed">{{ t('mock.delayFixed') }}</option>
-                <option value="random">{{ t('mock.delayRandom') }}</option>
-              </select>
+              />
             </label>
 
             <label v-if="(selectedStub.delay_strategy || 'fixed') === 'fixed'" class="sm-field">
@@ -1059,36 +1101,30 @@ onBeforeUnmount(() => {
 
             <label class="sm-field">
               <span class="sm-field-label">{{ t('mock.matchModeLabel') }}</span>
-              <select
-                class="sm-select compact-input"
-                :value="selectedStub.match_mode"
+              <SmSelect
+                class="compact-input"
+                :model-value="selectedStub.match_mode"
+                :options="matchModeOptions"
                 @change="
                   mutateSelectedStub((s) => {
-                    s.match_mode = ($event.target as HTMLSelectElement).value as MatchMode
+                    s.match_mode = $event as MatchMode
                   })
                 "
-              >
-                <option value="all">{{ t('mock.matchModeAll') }}</option>
-                <option value="any">{{ t('mock.matchModeAny') }}</option>
-              </select>
+              />
             </label>
 
             <label class="sm-field">
               <span class="sm-field-label">{{ t('mock.responseFormatLabel') }}</span>
-              <select
-                class="sm-select compact-input"
-                :value="selectedStub.response_format || 'json'"
+              <SmSelect
+                class="compact-input"
+                :model-value="selectedStub.response_format || 'json'"
+                :options="responseFormatOptions"
                 @change="
                   mutateSelectedStub((s) => {
-                    s.response_format = ($event.target as HTMLSelectElement).value
+                    s.response_format = $event
                   })
                 "
-              >
-                <option value="json">json</option>
-                <option value="text">text</option>
-                <option value="xml">xml</option>
-                <option value="html">html</option>
-              </select>
+              />
             </label>
           </div>
 
@@ -1111,6 +1147,7 @@ onBeforeUnmount(() => {
                 :value-suggestions-for-key="getHeaderValueSuggestions"
                 :api-key="currentApiKey"
                 mode="mock"
+                scene="mock_text"
                 @update:model-value="handleResponseHeadersUpdate"
               />
             </div>
@@ -1189,19 +1226,17 @@ onBeforeUnmount(() => {
                     })
                   "
                 />
-                <select
-                  class="sm-select compact-input"
-                  :value="row.operator"
+                <SmSelect
+                  class="compact-input"
+                  :model-value="row.operator"
+                  :options="operatorOptions"
+                  :menu-min-width="180"
                   @change="
                     handleUpdateMatchRule(bucket, rIdx, {
-                      operator: ($event.target as HTMLSelectElement).value as MatchOperator,
+                      operator: $event as MatchOperator,
                     })
                   "
-                >
-                  <option v-for="opt in ALL_OPERATORS" :key="opt.value" :value="opt.value">
-                    {{ t(opt.labelKey) }}
-                  </option>
-                </select>
+                />
                 <VarInput
                   input-class="sm-input sm-mono compact-input"
                   :model-value="isExistenceOp(row.operator) ? '' : row.expected"
@@ -1213,6 +1248,7 @@ onBeforeUnmount(() => {
                   "
                   :api-key="currentApiKey"
                   mode="mock"
+                  scene="match_condition"
                   @update:model-value="
                     handleUpdateMatchRule(bucket, rIdx, {
                       expected: $event,
@@ -1260,6 +1296,7 @@ onBeforeUnmount(() => {
           <MonacoTemplateEditor
             :model-value="selectedStub.response_body"
             :language="selectedStub.response_format === 'json' ? 'json' : 'plaintext'"
+            :scene="selectedStub.response_format === 'json' ? 'mock_body' : 'mock_text'"
             :theme="theme"
             :min-height="200"
             @update:model-value="
@@ -1349,6 +1386,7 @@ onBeforeUnmount(() => {
                   :placeholder="t('mock.sseEventData')"
                   :api-key="currentApiKey"
                   mode="mock"
+                  scene="mock_text"
                   @update:model-value="handleUpdateSseEvent(idx, { data: $event })"
                 />
                 <button
@@ -1390,23 +1428,22 @@ onBeforeUnmount(() => {
                 :key="idx"
                 class="ws-connect-row"
               >
-                <select
-                  class="sm-select compact-input"
-                  :value="frame.frame_type"
+                <SmSelect
+                  class="compact-input"
+                  :model-value="frame.frame_type"
+                  :options="wsFrameTypeOptions"
                   @change="
                     handleUpdateWsOnConnect(idx, {
-                      frame_type: ($event.target as HTMLSelectElement).value as WsFrameType,
+                      frame_type: $event as WsFrameType,
                     })
                   "
-                >
-                  <option value="text">text</option>
-                  <option value="binary">binary</option>
-                </select>
+                />
                 <VarInput
                   input-class="sm-input sm-mono compact-input"
                   :model-value="frame.payload"
                   :api-key="currentApiKey"
                   mode="mock"
+                  scene="mock_text"
                   @update:model-value="
                     handleUpdateWsOnConnect(idx, {
                       payload: $event,
@@ -1448,19 +1485,17 @@ onBeforeUnmount(() => {
                 <div class="sm-field-grid">
                   <label class="sm-field">
                     <span class="sm-field-label">{{ t('mock.wsMatchOp') }}</span>
-                    <select
-                      class="sm-select compact-input"
-                      :value="rule.match_operator"
+                    <SmSelect
+                      class="compact-input"
+                      :model-value="rule.match_operator"
+                      :options="operatorOptions"
+                      :menu-min-width="180"
                       @change="
                         handleUpdateWsOnMessage(idx, (r) => {
-                          r.match_operator = ($event.target as HTMLSelectElement).value as MatchOperator
+                          r.match_operator = $event as MatchOperator
                         })
                       "
-                    >
-                      <option v-for="opt in ALL_OPERATORS" :key="opt.value" :value="opt.value">
-                        {{ t(opt.labelKey) }}
-                      </option>
-                    </select>
+                    />
                   </label>
                   <label class="sm-field">
                     <span class="sm-field-label">{{ t('mock.wsMatchVal') }}</span>
@@ -1469,6 +1504,7 @@ onBeforeUnmount(() => {
                       :model-value="rule.match_value"
                       :api-key="currentApiKey"
                       mode="mock"
+                      scene="match_condition"
                       @update:model-value="
                         handleUpdateWsOnMessage(idx, (r) => {
                           r.match_value = $event
@@ -1501,6 +1537,7 @@ onBeforeUnmount(() => {
                     :placeholder="t('mock.wsReplyPayload')"
                     :api-key="currentApiKey"
                     mode="mock"
+                    scene="mock_text"
                     @update:model-value="
                       handleUpdateWsOnMessage(idx, (r) => {
                         if (r.replies.length === 0) {
@@ -1557,6 +1594,7 @@ onBeforeUnmount(() => {
                   :model-value="selectedStub.ws_rules.interval_push.payload"
                   :api-key="currentApiKey"
                   mode="mock"
+                  scene="mock_text"
                   @update:model-value="
                     handleUpdateWsIntervalPush('payload', $event)
                   "
@@ -1614,27 +1652,19 @@ onBeforeUnmount(() => {
 
             <label class="sm-field">
               <span class="sm-field-label">{{ t('mock.upstreamProxyTargetEnv') }}</span>
-              <select
-                class="sm-select compact-input"
-                :value="upstreamProxy.target_env_slug"
+              <SmSelect
+                class="compact-input"
+                :model-value="upstreamProxy.target_env_slug"
+                :options="upstreamEnvOptions"
                 :disabled="!upstreamProxy.enabled"
+                :placeholder="t('mock.upstreamProxyNoEnv')"
+                :menu-min-width="200"
                 @change="
                   updateUpstreamProxy({
-                    target_env_slug: ($event.target as HTMLSelectElement).value,
+                    target_env_slug: $event,
                   })
                 "
-              >
-                <option v-if="workspace.activeEnvironments.length === 0" value="">
-                  {{ t('mock.upstreamProxyNoEnv') }}
-                </option>
-                <option
-                  v-for="env in workspace.activeEnvironments"
-                  :key="env.slug"
-                  :value="env.slug"
-                >
-                  {{ env.name }} ({{ env.slug }} · {{ env.scope.toUpperCase() }})
-                </option>
-              </select>
+              />
             </label>
             <span class="hint-text">{{ t('mock.upstreamProxySaveHint') }}</span>
           </div>

@@ -4,6 +4,7 @@ import type * as MonacoType from 'monaco-editor'
 import { useWorkbenchStore } from '../stores/workbench.ts'
 import { LANG_ID, registerTplCompletion } from '../utils/tplCompletionProvider.ts'
 import { loadTemplateFunctionCatalog } from '../utils/templateCatalog.ts'
+import type { VarSuggestScene } from '../utils/varSuggest.ts'
 import VarTextArea from './common/VarTextArea.vue'
 
 const props = withDefaults(
@@ -15,6 +16,7 @@ const props = withDefaults(
     theme?: 'dark' | 'light'
     minHeight?: number
     wordWrap?: 'on' | 'off'
+    scene?: VarSuggestScene
   }>(),
   {
     language: 'json',
@@ -23,8 +25,19 @@ const props = withDefaults(
     theme: undefined,
     minHeight: 240,
     wordWrap: 'on',
+    scene: undefined,
   },
 )
+
+function resolvedScene(): VarSuggestScene {
+  if (props.scene) return props.scene
+  return props.language === 'json' ? 'mock_body' : 'mock_text'
+}
+
+function applySceneToModel(model: MonacoType.editor.ITextModel | null | undefined): void {
+  if (!model) return
+  ;(model as unknown as Record<string, unknown>).__simmockScene = resolvedScene()
+}
 
 const emit = defineEmits<{
   (e: 'update:modelValue', val: string): void
@@ -37,6 +50,69 @@ const monacoFailed = ref(false)
 let editor: MonacoType.editor.IStandaloneCodeEditor | null = null
 let monacoMod: typeof MonacoType | null = null
 let suppressingChange = false
+let varDecoIds: string[] = []
+let varDecoTimer: ReturnType<typeof setTimeout> | null = null
+
+function refreshVarDecorations(): void {
+  if (!editor || !monacoMod) return
+  const model = editor.getModel()
+  if (!model) return
+  const text = model.getValue()
+  const decorations: MonacoType.editor.IModelDeltaDecoration[] = []
+  let i = 0
+  while (i < text.length) {
+    const open = text.indexOf('${', i)
+    if (open < 0) break
+    if (open > 0 && text[open - 1] === '$') {
+      i = open + 2
+      continue
+    }
+    let j = open + 2
+    let depth = 1
+    let inS = false
+    let inD = false
+    while (j < text.length && depth > 0) {
+      const ch = text[j]
+      if (inS) {
+        if (ch === '\\') j += 1
+        else if (ch === "'") inS = false
+      } else if (inD) {
+        if (ch === '\\') j += 1
+        else if (ch === '"') inD = false
+      } else if (ch === "'") inS = true
+      else if (ch === '"') inD = true
+      else if (ch === '$' && text[j + 1] === '{') {
+        depth += 1
+        j += 1
+      } else if (ch === '}') {
+        depth -= 1
+      }
+      j += 1
+    }
+    if (depth === 0) {
+      decorations.push({
+        range: monacoMod.Range.fromPositions(model.getPositionAt(open), model.getPositionAt(j)),
+        options: { inlineClassName: 'mpt-var-pill' },
+      })
+      i = j
+    } else {
+      decorations.push({
+        range: monacoMod.Range.fromPositions(
+          model.getPositionAt(open),
+          model.getPositionAt(text.length),
+        ),
+        options: { inlineClassName: 'mpt-var-pill mpt-var-unclosed' },
+      })
+      break
+    }
+  }
+  varDecoIds = editor.deltaDecorations(varDecoIds, decorations)
+}
+
+function scheduleVarDecorations(): void {
+  if (varDecoTimer) clearTimeout(varDecoTimer)
+  varDecoTimer = setTimeout(refreshVarDecorations, 250)
+}
 
 function defineThemes(m: typeof MonacoType): void {
   m.editor.defineTheme('simmock-light', {
@@ -55,6 +131,17 @@ function defineThemes(m: typeof MonacoType): void {
       'editor.foreground': '#24292f',
       'editorLineNumber.foreground': '#64748b',
       'editor.lineHighlightBackground': '#f1f5f9',
+      'editorWidget.background': '#ffffff',
+      'editorWidget.border': '#cbd5e1',
+      'editorSuggestWidget.background': '#ffffff',
+      'editorSuggestWidget.border': '#cbd5e1',
+      'editorSuggestWidget.foreground': '#0f172a',
+      'editorSuggestWidget.selectedBackground': '#e8eef3',
+      'editorSuggestWidget.selectedForeground': '#0f172a',
+      'editorSuggestWidget.selectedIconForeground': '#2f6690',
+      'editorSuggestWidget.highlightForeground': '#2f6690',
+      'editorSuggestWidget.focusHighlightForeground': '#1e465f',
+      'editorSuggestWidgetStatus.foreground': '#5f6b7a',
     },
   })
   m.editor.defineTheme('simmock-dark', {
@@ -73,6 +160,17 @@ function defineThemes(m: typeof MonacoType): void {
       'editor.foreground': '#d4d4d4',
       'editorLineNumber.foreground': '#8b949e',
       'editor.lineHighlightBackground': '#1d1e22',
+      'editorWidget.background': '#2a2d34',
+      'editorWidget.border': '#3a3d45',
+      'editorSuggestWidget.background': '#2a2d34',
+      'editorSuggestWidget.border': '#3a3d45',
+      'editorSuggestWidget.foreground': '#e9e7e2',
+      'editorSuggestWidget.selectedBackground': '#374252',
+      'editorSuggestWidget.selectedForeground': '#e9e7e2',
+      'editorSuggestWidget.selectedIconForeground': '#8fb3d9',
+      'editorSuggestWidget.highlightForeground': '#8fb3d9',
+      'editorSuggestWidget.focusHighlightForeground': '#a8c6e6',
+      'editorSuggestWidgetStatus.foreground': '#a7a6a2',
     },
   })
 }
@@ -96,7 +194,7 @@ function registerTemplateTokenizer(m: typeof MonacoType): void {
         [/'([^'\\]|\\.)*'/, 'attribute.value'],
         [/-?\d+(\.\d+)?([eE][-+]?\d+)?/, 'number'],
         [/\b(true|false|null)\b/, 'keyword'],
-        [/"(\$if|\$then|\$else|\$set|\$switch|\$raw)"/, 'type.identifier'],
+        [/"(\$if|\$then|\$else|\$set|\$switch|\$default|\$raw)"/, 'type.identifier'],
         [/"([^"\\]|\\.)*"(?=\s*:)/, 'key'],
         [/"/, { token: 'string.quote', next: '@string' }],
         [/[{}[\],:]/, 'delimiter'],
@@ -194,6 +292,7 @@ onMounted(async () => {
       lineHeight: 20,
       tabSize: 2,
       scrollBeyondLastLine: false,
+      scrollbar: { alwaysConsumeMouseWheel: false },
       folding: true,
       renderLineHighlight: isEditorReadOnly() ? 'none' : 'line',
       wordWrap: props.wordWrap,
@@ -201,13 +300,16 @@ onMounted(async () => {
       suggestOnTriggerCharacters: true,
       acceptSuggestionOnEnter: 'on',
       wordBasedSuggestions: 'off',
-      suggest: { showWords: false },
+      suggest: { showWords: false, showStatusBar: true, showInlineDetails: true },
     })
+    applySceneToModel(editor.getModel())
 
     editor.onDidChangeModelContent(() => {
+      scheduleVarDecorations()
       if (suppressingChange || !editor) return
       emit('update:modelValue', editor.getValue())
     })
+    refreshVarDecorations()
   } catch {
     monacoFailed.value = true
   }
@@ -251,16 +353,21 @@ watch(
 )
 
 watch(
-  () => props.language,
+  () => [props.language, props.scene],
   () => {
     const model = editor?.getModel()
     if (monacoMod && model) {
       monacoMod.editor.setModelLanguage(model, effectiveLanguage())
+      applySceneToModel(model)
     }
   },
 )
 
 onBeforeUnmount(() => {
+  if (varDecoTimer) {
+    clearTimeout(varDecoTimer)
+    varDecoTimer = null
+  }
   editor?.dispose()
   editor = null
 })
@@ -275,6 +382,7 @@ onBeforeUnmount(() => {
       :model-value="modelValue"
       :readonly="isEditorReadOnly()"
       :rows="10"
+      :scene="resolvedScene()"
       @update:model-value="emit('update:modelValue', $event)"
     />
   </div>
@@ -309,5 +417,18 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   resize: none;
   outline: none;
+}
+
+/* SimMock variable pills: orange pill for closed `${...}`, dashed red for unclosed */
+:deep(.mpt-var-pill) {
+  background: var(--sm-code-var-pill-bg);
+  border-radius: 4px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+:deep(.mpt-var-unclosed) {
+  background: var(--sm-code-var-unclosed-bg);
+  border-bottom: 1px dashed var(--sm-code-var-unclosed-border);
 }
 </style>

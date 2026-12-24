@@ -296,6 +296,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     } catch {
       // Non-fatal in browser preview or headless test environments.
     }
+    try {
+      await client.setAppLocale(locale.value)
+    } catch {
+      // Non-fatal in browser preview or headless test environments.
+    }
   }
 
   async function setTheme(nextTheme: WorkbenchTheme): Promise<void> {
@@ -317,6 +322,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     locale.value = nextLocale
     persist()
     localeListener?.(nextLocale)
+    void client.setAppLocale(nextLocale).catch(() => {
+      // Non-fatal in browser preview or headless test environments.
+    })
   }
 
   function pushTrafficEvent(notif: WorkspaceTrafficNotification): void {

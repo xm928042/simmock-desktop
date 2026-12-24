@@ -11,11 +11,18 @@ export interface WorkbenchTab {
   workspaceId: string | null
   apiKey: string | null
   requestId?: string | null
+  historyId?: string | null
   protocol: ProtocolKind
   method: string
   title: string
+  tooltip?: string | null
   dirty: boolean
   pinned?: boolean
+}
+
+export interface OpenHistoryTabResult {
+  tab: WorkbenchTab
+  hydratedNeeded: boolean
 }
 
 export type TabsClosedListener = (closedTabIds: string[]) => void
@@ -149,6 +156,67 @@ export const useTabsStore = defineStore('tabs', () => {
     return tab
   }
 
+  function openHistoryTab(
+    historyId: string,
+    protocol: ProtocolKind = 'http',
+    options?: {
+      title?: string
+      tooltip?: string | null
+      method?: string
+      workspaceId?: string | null
+    },
+  ): OpenHistoryTabResult {
+    const existing = tabs.value.find(
+      (t) => t.kind === 'quick_request' && t.historyId === historyId,
+    )
+    if (existing) {
+      if (options?.tooltip && !existing.tooltip) {
+        existing.tooltip = options.tooltip
+      }
+      activeTabId.value = existing.id
+      return { tab: existing, hydratedNeeded: false }
+    }
+
+    const method = (options?.method?.trim() || defaultMethodForProtocol(protocol)).toUpperCase()
+    const badge = protocolDisplayBadge(protocol, method)
+    const title = options?.title?.trim() || `Quick ${badge.label}`
+    const isReusableHistoryTab = (t: WorkbenchTab): boolean =>
+      t.kind === 'quick_request' && Boolean(t.historyId) && !t.dirty && !t.pinned
+    const reusable =
+      activeTab.value && isReusableHistoryTab(activeTab.value)
+        ? activeTab.value
+        : tabs.value.find(isReusableHistoryTab)
+
+    if (reusable) {
+      reusable.historyId = historyId
+      reusable.workspaceId = options?.workspaceId ?? null
+      reusable.protocol = protocol
+      reusable.method = method
+      reusable.title = title
+      reusable.tooltip = options?.tooltip ?? null
+      reusable.dirty = false
+      activeTabId.value = reusable.id
+      return { tab: reusable, hydratedNeeded: true }
+    }
+
+    const tab: WorkbenchTab = {
+      id: `tab-hist-${tabSeq++}`,
+      kind: 'quick_request',
+      workspaceId: options?.workspaceId ?? null,
+      apiKey: null,
+      historyId,
+      protocol,
+      method,
+      title,
+      tooltip: options?.tooltip ?? null,
+      dirty: false,
+      pinned: false,
+    }
+    tabs.value.push(tab)
+    activeTabId.value = tab.id
+    return { tab, hydratedNeeded: true }
+  }
+
   function setActiveTab(tabId: string): void {
     if (tabs.value.some((t) => t.id === tabId)) {
       activeTabId.value = tabId
@@ -211,6 +279,12 @@ export const useTabsStore = defineStore('tabs', () => {
     const tab = tabs.value.find((t) => t.id === tabId)
     if (!tab) return
     tab.pinned = !tab.pinned
+  }
+
+  function pinTab(tabId: string): void {
+    const tab = tabs.value.find((t) => t.id === tabId)
+    if (!tab) return
+    tab.pinned = true
   }
 
   function syncTabFromRequest(
@@ -383,11 +457,13 @@ export const useTabsStore = defineStore('tabs', () => {
     openRequestTab,
     openApiTab,
     openQuickRequestTab,
+    openHistoryTab,
     setActiveTab,
     closeTab,
     closeOtherTabs,
     closeAllTabs,
     togglePinTab,
+    pinTab,
     syncTabFromRequest,
     syncTabFromApi,
     markTabDirty,

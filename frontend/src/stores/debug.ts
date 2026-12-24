@@ -6,6 +6,7 @@ import type {
   AssertionSpec,
   DebugGraphQlResult,
   DebugGrpcResult,
+  DebugHistoryRecord,
   DebugHttpResult,
   DebugWsConnectResponse,
   DesktopHostError,
@@ -49,6 +50,11 @@ import {
   createDefaultSettingsSpec,
   normalizeBodyMode,
 } from '../utils/httpDebugHelpers.ts'
+import {
+  inferBodyModeFromContentType,
+  isMaskedSecretPlaceholder,
+  parseHistorySnapshot,
+} from '../utils/historyHelpers.ts'
 
 export const MAX_STREAM_ITEMS = 500
 export const MAX_CONSOLE_ITEMS = 200
@@ -102,6 +108,92 @@ export interface SseStreamEntry {
   event: string
   id: string | null
   data: string
+}
+
+export interface EditableDebugFields {
+  url: string
+  method: string
+  protocol: ProtocolKind
+  params: KvRow[]
+  pathParams: KvRow[]
+  headers: KvRow[]
+  disabledAutoHeaders: string[]
+  bodyMode: DebugBodyMode
+  bodyText: string
+  multipartFields: MultipartFieldSpec[]
+  binaryFilePath: string
+  auth: RequestAuthSpec
+  extractRules: RequestExtractRuleSpec[]
+  settings: RequestSettingsSpec
+  graphqlQuery: string
+  graphqlVariables: string
+  graphqlOperationName: string
+  grpcService: string
+  grpcMethod: string
+  grpcCallType: GrpcCallType
+  grpcMessageJson: string
+  grpcMetadata: KvRow[]
+  wsSendText: string
+  wsFrameType: WsFrameType
+}
+
+export function extractEditableDebugFields(state: TabDebugState): EditableDebugFields {
+  return {
+    url: state.url,
+    method: state.method,
+    protocol: state.protocol,
+    params: cloneValue(state.params),
+    pathParams: cloneValue(state.pathParams),
+    headers: cloneValue(state.headers),
+    disabledAutoHeaders: [...state.disabledAutoHeaders],
+    bodyMode: state.bodyMode,
+    bodyText: state.bodyText,
+    multipartFields: cloneValue(state.multipartFields),
+    binaryFilePath: state.binaryFilePath,
+    auth: cloneValue(state.auth),
+    extractRules: cloneValue(state.extractRules),
+    settings: cloneValue(state.settings),
+    graphqlQuery: state.graphqlQuery,
+    graphqlVariables: state.graphqlVariables,
+    graphqlOperationName: state.graphqlOperationName,
+    grpcService: state.grpcService,
+    grpcMethod: state.grpcMethod,
+    grpcCallType: state.grpcCallType,
+    grpcMessageJson: state.grpcMessageJson,
+    grpcMetadata: cloneValue(state.grpcMetadata),
+    wsSendText: state.wsSendText,
+    wsFrameType: state.wsFrameType,
+  }
+}
+
+export function applyEditableDebugFields(
+  state: TabDebugState,
+  fields: EditableDebugFields,
+): void {
+  state.url = fields.url
+  state.method = fields.method
+  state.protocol = fields.protocol
+  state.params = cloneValue(fields.params)
+  state.pathParams = cloneValue(fields.pathParams)
+  state.headers = cloneValue(fields.headers)
+  state.disabledAutoHeaders = [...fields.disabledAutoHeaders]
+  state.bodyMode = fields.bodyMode
+  state.bodyText = fields.bodyText
+  state.multipartFields = cloneValue(fields.multipartFields)
+  state.binaryFilePath = fields.binaryFilePath
+  state.auth = cloneValue(fields.auth)
+  state.extractRules = cloneValue(fields.extractRules)
+  state.settings = cloneValue(fields.settings)
+  state.graphqlQuery = fields.graphqlQuery
+  state.graphqlVariables = fields.graphqlVariables
+  state.graphqlOperationName = fields.graphqlOperationName
+  state.grpcService = fields.grpcService
+  state.grpcMethod = fields.grpcMethod
+  state.grpcCallType = fields.grpcCallType
+  state.grpcMessageJson = fields.grpcMessageJson
+  state.grpcMetadata = cloneValue(fields.grpcMetadata)
+  state.wsSendText = fields.wsSendText
+  state.wsFrameType = fields.wsFrameType
 }
 
 export interface TabDebugState {
@@ -520,6 +612,31 @@ export const useDebugStore = defineStore('debug', () => {
     mockPort: number,
   ): TabDebugState {
     return applyHydratedDebugRequest(tabId, buildDebugRequestFromTrafficItem(item, mockPort))
+  }
+
+  function hydrateFromHistory(tabId: string, rec: DebugHistoryRecord): TabDebugState {
+    const existing = tabStates.value[tabId]
+    if (existing?.running && existing.activeRequestId) {
+      void cancelActiveRequest(tabId)
+    }
+
+    const snap = parseHistorySnapshot(rec)
+    const hasBody = Boolean(snap.bodyPreview && !isMaskedSecretPlaceholder(snap.bodyPreview))
+    const next = createDefaultTabDebugState({
+      protocol: 'http',
+      method: (rec.method || 'GET').toUpperCase(),
+      url: rec.url,
+      params: parseQueryParamsFromUrl(rec.url),
+      headers: snap.headers.map(([k, v]) => createKvRow(k, v, true)),
+      bodyMode: hasBody ? normalizeBodyMode(inferBodyModeFromContentType(snap.contentType)) : 'none',
+      bodyText: hasBody ? snap.bodyPreview : '',
+      activeResponseTab: 'body',
+      responseExpanded: false,
+    })
+
+    bumpRequestSeq(tabId)
+    tabStates.value[tabId] = next
+    return tabStates.value[tabId]
   }
 
   function syncUrlFromParams(tabId: string): void {
@@ -1259,6 +1376,7 @@ export const useDebugStore = defineStore('debug', () => {
     hydrateFromSavedRequest,
     hydrateFromMockRoute,
     hydrateFromTrafficItem,
+    hydrateFromHistory,
     cloneTabState,
     syncUrlFromParams,
     syncParamsFromUrl,

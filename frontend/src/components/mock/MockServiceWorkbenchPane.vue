@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next'
 import MockRulesEditor from '../api/MockRulesEditor.vue'
 import StepPipelineEditor from '../api/StepPipelineEditor.vue'
+import SmSelect from '../common/SmSelect.vue'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -38,6 +39,7 @@ import {
 import { formatHostError } from '../../utils/hostError.ts'
 import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -59,6 +61,23 @@ let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
 const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
+
+const httpMethodOptions = computed<SmSelectOption[]>(() =>
+  HTTP_METHODS.map((m) => ({ value: m, label: m, tone: httpMethodTone(m) })),
+)
+
+const matchTypeOptions = computed<SmSelectOption[]>(() =>
+  MATCH_TYPES.map((mt) => ({ value: mt, label: mt })),
+)
+
+const upstreamEnvOptions = computed<SmSelectOption[]>(() =>
+  workspace.activeEnvironments.length === 0
+    ? [{ value: '', label: t('mock.upstreamProxyNoEnv') }]
+    : workspace.activeEnvironments.map((env) => ({
+        value: env.slug,
+        label: `${env.name} (${env.slug} · ${env.scope.toUpperCase()})`,
+      })),
+)
 
 const quickCreateProtocols: Array<{
   protocol: ProtocolKind
@@ -509,27 +528,15 @@ onBeforeUnmount(() => {
 
         <label class="proxy-env-pair">
           <span class="meta-label">{{ t('mock.upstreamProxyTargetEnv') }}</span>
-          <select
-            class="sm-select meta-select"
-            :value="upstreamProxy.target_env_slug"
+          <SmSelect
+            class="meta-select"
+            :model-value="upstreamProxy.target_env_slug"
+            :options="upstreamEnvOptions"
             :disabled="!upstreamProxy.enabled"
-            @change="
-              updateUpstreamProxy({
-                target_env_slug: ($event.target as HTMLSelectElement).value,
-              })
-            "
-          >
-            <option v-if="workspace.activeEnvironments.length === 0" value="">
-              {{ t('mock.upstreamProxyNoEnv') }}
-            </option>
-            <option
-              v-for="env in workspace.activeEnvironments"
-              :key="env.slug"
-              :value="env.slug"
-            >
-              {{ env.name }} ({{ env.slug }} · {{ env.scope.toUpperCase() }})
-            </option>
-          </select>
+            :placeholder="t('mock.upstreamProxyNoEnv')"
+            :menu-min-width="200"
+            @change="updateUpstreamProxy({ target_env_slug: $event })"
+          />
         </label>
 
         <span class="proxy-hint">{{ t('mock.upstreamProxySaveHint') }}</span>
@@ -582,18 +589,18 @@ onBeforeUnmount(() => {
           {{ protocolDisplayBadge(selectedApi.protocol, selectedApi.method).label }}
         </span>
 
-        <select
+        <SmSelect
           v-if="selectedApi.protocol === 'http' || selectedApi.protocol === 'sse'"
-          class="sm-select meta-select sm-mono"
-          :value="selectedApi.method.toUpperCase()"
+          class="meta-select sm-mono"
+          :model-value="selectedApi.method.toUpperCase()"
+          :options="httpMethodOptions"
+          :menu-min-width="108"
           @change="
             updateSelectedApi((d) => {
-              d.method = ($event.target as HTMLSelectElement).value.toUpperCase()
+              d.method = $event.toUpperCase()
             })
           "
-        >
-          <option v-for="m in HTTP_METHODS" :key="m" :value="m">{{ m }}</option>
-        </select>
+        />
 
         <input
           type="text"
@@ -623,17 +630,16 @@ onBeforeUnmount(() => {
 
         <div class="meta-pair">
           <span class="meta-label">{{ t('mock.apiMatchTypeLabel') }}</span>
-          <select
-            class="sm-select meta-select"
-            :value="selectedApi.match_type"
+          <SmSelect
+            class="meta-select"
+            :model-value="selectedApi.match_type"
+            :options="matchTypeOptions"
             @change="
               updateSelectedApi((d) => {
-                d.match_type = ($event.target as HTMLSelectElement).value as MatchType
+                d.match_type = $event as MatchType
               })
             "
-          >
-            <option v-for="mt in MATCH_TYPES" :key="mt" :value="mt">{{ mt }}</option>
-          </select>
+          />
         </div>
 
         <div class="meta-pair">
@@ -689,7 +695,6 @@ onBeforeUnmount(() => {
             :title="t('api.preStepsTitle')"
             :available-api-keys="availableApiKeys"
             :available-bank-ops="availableBankOps"
-            :show-no-js-banner="true"
             @update:model-value="handleUpdatePreSteps"
           />
           <StepPipelineEditor

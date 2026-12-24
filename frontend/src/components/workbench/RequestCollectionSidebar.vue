@@ -16,7 +16,6 @@ import {
   MoreHorizontal,
   Pencil,
   Plus,
-  RefreshCw,
   Save,
   Search,
   Trash2,
@@ -27,17 +26,39 @@ import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
+import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { DebugHistoryRecord, ProtocolKind, SavedRequestSpec } from '../../types/host.ts'
 import {
-  createKvRow,
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
+import { computeFloatingMenuPosition } from '../../utils/contextMenu.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import {
+  buildHistoryTabTitle,
+  buildHistoryTooltip,
+  formatHistoryFullTime,
+  formatHistoryShortId,
+  formatHistoryTime,
+  inferBodyModeFromContentType,
+  isMaskedSecretPlaceholder,
+  parseHistorySnapshot,
+  type HistoryDayGroupKey,
+} from '../../utils/historyHelpers.ts'
+import {
+  buildCollectionHoverSummary,
+  formatCompactBytes,
+  parseHistoryErrorSummary,
+  type SidebarHoverCardPayload,
+  type SidebarHoverRect,
+} from '../../utils/sidebarHoverCard.ts'
 import { normalizeBodyMode } from '../../utils/httpDebugHelpers.ts'
+import { httpMethodTone, protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
+import SidebarItemHoverCard from './SidebarItemHoverCard.vue'
 import {
   buildRequestCollectionTree,
   flattenRequestTree,
@@ -52,10 +73,20 @@ import {
 type ProtocolFilter = 'all' | ProtocolKind
 type SidebarView = 'collections' | 'history'
 
+interface HistoryListItem {
+  rec: DebugHistoryRecord
+  urlLabel: string
+  timeLabel: string
+  fullTime: string
+  shortId: string
+  requestId: string | null
+  tooltip: string
+}
+
 interface HistoryDayGroup {
-  key: 'today' | 'yesterday' | 'earlier'
+  key: HistoryDayGroupKey
   label: string
-  items: DebugHistoryRecord[]
+  items: HistoryListItem[]
 }
 
 interface TreeDragPayload {
@@ -100,6 +131,8 @@ const AUTO_SCROLL_EDGE_PX = 24
 const AUTO_SCROLL_STEP_PX = 8
 const BODY_DRAGGING_CLASS = 'sm-tree-dragging-active'
 const DIR_MENU_WIDTH_PX = 160
+const DIR_MENU_EST_HEIGHT_PX = 184
+const REQ_MENU_EST_HEIGHT_PX = 120
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -107,6 +140,20 @@ const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const undoHistory = useUndoHistoryStore()
+
+function recordTreeChange(
+  before: ReturnType<typeof requests.captureTreeSnapshot>,
+  labelKey: string,
+): void {
+  if (!workspace.activeWorkspaceId) return
+  undoHistory.recordTreeMutation(
+    workspace.activeWorkspaceId,
+    before,
+    requests.captureTreeSnapshot(),
+    labelKey,
+  )
+}
 
 const sidebarView = ref<SidebarView>('collections')
 const historyRecords = ref<DebugHistoryRecord[]>([])
@@ -114,6 +161,14 @@ const historyLoading = ref(false)
 const historySearch = ref('')
 const historyMethodFilter = ref<string>('ALL')
 const HISTORY_METHODS = ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
+
+const historyMethodOptions = computed<SmSelectOption[]>(() =>
+  HISTORY_METHODS.map((m) => ({
+    value: m,
+    label: m === 'ALL' ? t('workbench.allProtocolsShort') : m,
+    tone: m === 'ALL' ? undefined : httpMethodTone(m),
+  })),
+)
 let historySeq = 0
 let historyDebounceTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -137,7 +192,136 @@ const sidebarError = ref('')
 const createMenuRef = ref<HTMLElement | null>(null)
 const dirActionMenuRef = ref<HTMLElement | null>(null)
 const requestActionMenuRef = ref<HTMLElement | null>(null)
+const sidebarRootRef = ref<HTMLElement | null>(null)
 const sidebarTreeRef = ref<HTMLElement | null>(null)
+const hoverCardPayload = ref<SidebarHoverCardPayload | null>(null)
+const hoverCardAnchorRect = ref<SidebarHoverRect | null>(null)
+const hoverCardSidebarRight = ref(0)
+let hoverShowTimer: ReturnType<typeof setTimeout> | null = null
+let hoverHideTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearHoverTimers(): void {
+  if (hoverShowTimer) {
+    clearTimeout(hoverShowTimer)
+    hoverShowTimer = null
+  }
+  if (hoverHideTimer) {
+    clearTimeout(hoverHideTimer)
+    hoverHideTimer = null
+  }
+}
+
+function hideHoverCard(): void {
+  clearHoverTimers()
+  hoverCardPayload.value = null
+  hoverCardAnchorRect.value = null
+}
+
+function scheduleHideHoverCard(): void {
+  if (hoverShowTimer) {
+    clearTimeout(hoverShowTimer)
+    hoverShowTimer = null
+  }
+  if (hoverHideTimer) clearTimeout(hoverHideTimer)
+  hoverHideTimer = setTimeout(() => {
+    hoverHideTimer = null
+    hoverCardPayload.value = null
+    hoverCardAnchorRect.value = null
+  }, 80)
+}
+
+function scheduleHoverCard(payload: SidebarHoverCardPayload, event: MouseEvent): void {
+  if (
+    isDraggingActive.value ||
+    dirActionMenu.value ||
+    requestActionMenu.value ||
+    createMenuOpen.value
+  ) {
+    return
+  }
+  const target = event.currentTarget
+  if (!(target instanceof HTMLElement)) return
+  clearHoverTimers()
+  const rect = target.getBoundingClientRect()
+  const sidebarRight = sidebarRootRef.value?.getBoundingClientRect().right ?? rect.right
+  const delay = hoverCardPayload.value ? 30 : 240
+  hoverShowTimer = setTimeout(() => {
+    hoverShowTimer = null
+    if (
+      isDraggingActive.value ||
+      dirActionMenu.value ||
+      requestActionMenu.value ||
+      createMenuOpen.value
+    ) {
+      return
+    }
+    hoverCardPayload.value = payload
+    hoverCardAnchorRect.value = {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+    }
+    hoverCardSidebarRight.value = sidebarRight
+  }, delay)
+}
+
+function scheduleHistoryHover(item: HistoryListItem, event: MouseEvent): void {
+  scheduleHoverCard(
+    {
+      kind: 'history',
+      method: item.rec.method,
+      url: item.rec.url,
+      statusCode: item.rec.status_code ?? null,
+      statusTone: historyStatusTone(item.rec.status_code),
+      latencyText:
+        item.rec.latency_ms !== null && item.rec.latency_ms !== undefined
+          ? formatDurationMs(item.rec.latency_ms)
+          : null,
+      sizeText: formatCompactBytes(item.rec.response_size_bytes),
+      fullTime: item.fullTime,
+      requestId: item.requestId || item.rec.id,
+      errorSummary: parseHistoryErrorSummary(item.rec.error_json, workbench.locale),
+    },
+    event,
+  )
+}
+
+function scheduleCollectionHover(req: SavedRequestSpec, event: MouseEvent): void {
+  const badge = protocolDisplayBadge(req.protocol, req.method)
+  const summary = buildCollectionHoverSummary(req, {
+    params: t('api.tabParams'),
+    headers: t('api.tabHeaders'),
+    body: t('api.tabBody'),
+    auth: t('api.tabAuth'),
+    assertions: t('api.tabAssertions'),
+  })
+  const protocolLabelKey =
+    req.protocol === 'http'
+      ? 'api.protocolHttp'
+      : req.protocol === 'graphql'
+        ? 'api.protocolGraphql'
+        : req.protocol === 'sse'
+          ? 'api.protocolSse'
+          : req.protocol === 'websocket'
+            ? 'api.protocolWebsocket'
+            : 'api.protocolGrpc'
+  scheduleHoverCard(
+    {
+      kind: 'collection',
+      protocol: req.protocol,
+      method: req.method,
+      badgeLabel: badge.label,
+      badgeTone: badge.tone,
+      name: req.name || req.url || req.id,
+      urlText: summary.urlText,
+      directoryPath: req.directory_path,
+      protocolLabel: t(protocolLabelKey),
+      configChips: summary.configChips,
+    },
+    event,
+  )
+}
 const renameDirInputRef = ref<HTMLInputElement | null>(null)
 const renameRequestInputRef = ref<HTMLInputElement | null>(null)
 
@@ -168,6 +352,19 @@ const protocolFilters: Array<{ id: ProtocolFilter; label: string }> = [
   { id: 'websocket', label: 'WS' },
   { id: 'grpc', label: 'gRPC' },
 ]
+
+const protocolFilterOptions = computed<SmSelectOption[]>(() =>
+  protocolFilters.map((pill) => ({
+    value: pill.id,
+    label: pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label,
+    tone:
+      pill.id === 'all'
+        ? undefined
+        : pill.id === 'http'
+          ? 'accent'
+          : protocolTone(pill.id),
+  })),
+)
 
 const protocolCreateOptions: Array<{ protocol: ProtocolKind; labelKey: string; badge: string }> = [
   { protocol: 'http', labelKey: 'api.protocolHttp', badge: 'GET' },
@@ -374,6 +571,7 @@ function isRequestActive(req: SavedRequestSpec): boolean {
 }
 
 function handleSelectRequest(req: SavedRequestSpec): void {
+  hideHoverCard()
   if (suppressNextClick) return
   if (!workspace.activeWorkspaceId) return
   workbench.setActiveModule('api_caller')
@@ -404,6 +602,7 @@ function closeRequestActionMenu(): void {
 }
 
 function closeAllRowMenus(): void {
+  hideHoverCard()
   closeDirActionMenu()
   closeRequestActionMenu()
 }
@@ -428,17 +627,39 @@ function toggleDirActionMenu(dirPath: string, isRoot: boolean, event: MouseEvent
   const triggerEl = event.currentTarget as HTMLElement | null
   if (!triggerEl) return
   const rect = triggerEl.getBoundingClientRect()
-  const estHeight = 184
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - DIR_MENU_WIDTH_PX - 12))
-  const top =
-    rect.bottom + 4 + estHeight > window.innerHeight
-      ? Math.max(8, rect.top - estHeight - 4)
-      : rect.bottom + 4
+  const { top, left } = computeFloatingMenuPosition(
+    { left: rect.left, top: rect.top, bottom: rect.bottom },
+    {
+      menuWidth: DIR_MENU_WIDTH_PX,
+      menuHeight: DIR_MENU_EST_HEIGHT_PX,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      gap: 4,
+    },
+  )
+  dirActionSubmenuOpen.value = false
+  dirActionMenu.value = { dirPath, isRoot, top, left }
+}
+
+function openDirContextMenu(dirPath: string, isRoot: boolean, event: MouseEvent): void {
+  if (isDraggingActive.value) return
+  closeCreateMenu()
+  closeRequestActionMenu()
+  const { top, left } = computeFloatingMenuPosition(
+    { left: event.clientX, top: event.clientY, bottom: event.clientY },
+    {
+      menuWidth: DIR_MENU_WIDTH_PX,
+      menuHeight: DIR_MENU_EST_HEIGHT_PX,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    },
+  )
   dirActionSubmenuOpen.value = false
   dirActionMenu.value = { dirPath, isRoot, top, left }
 }
 
 function toggleRequestActionMenu(req: SavedRequestSpec, event: MouseEvent): void {
+  hideHoverCard()
   closeCreateMenu()
   closeDirActionMenu()
   if (isRequestMenuOpen(req.id)) {
@@ -448,12 +669,33 @@ function toggleRequestActionMenu(req: SavedRequestSpec, event: MouseEvent): void
   const triggerEl = event.currentTarget as HTMLElement | null
   if (!triggerEl) return
   const rect = triggerEl.getBoundingClientRect()
-  const estHeight = 120
-  const left = Math.max(8, Math.min(rect.left, window.innerWidth - DIR_MENU_WIDTH_PX - 12))
-  const top =
-    rect.bottom + 4 + estHeight > window.innerHeight
-      ? Math.max(8, rect.top - estHeight - 4)
-      : rect.bottom + 4
+  const { top, left } = computeFloatingMenuPosition(
+    { left: rect.left, top: rect.top, bottom: rect.bottom },
+    {
+      menuWidth: DIR_MENU_WIDTH_PX,
+      menuHeight: REQ_MENU_EST_HEIGHT_PX,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      gap: 4,
+    },
+  )
+  requestActionMenu.value = { request: req, top, left }
+}
+
+function openRequestContextMenu(req: SavedRequestSpec, event: MouseEvent): void {
+  hideHoverCard()
+  if (isDraggingActive.value) return
+  closeCreateMenu()
+  closeDirActionMenu()
+  const { top, left } = computeFloatingMenuPosition(
+    { left: event.clientX, top: event.clientY, bottom: event.clientY },
+    {
+      menuWidth: DIR_MENU_WIDTH_PX,
+      menuHeight: REQ_MENU_EST_HEIGHT_PX,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    },
+  )
   requestActionMenu.value = { request: req, top, left }
 }
 
@@ -479,8 +721,10 @@ function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
   if (draft.url.includes('127.0.0.1:9000')) {
     draft.url = draft.url.replace('127.0.0.1:9000', `127.0.0.1:${port}`)
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const inserted = requests.upsertRequest(draft, { markContentDirty: false })
   if (inserted) {
+    recordTreeChange(beforeTree, 'undo.createRequest')
     if (normalizedDir) {
       expandDirAndAncestors(normalizedDir)
     } else {
@@ -504,7 +748,10 @@ function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
   }
 }
 
-function handleCreateDirectory(parentPath = ''): void {
+function handleCreateDirectory(
+  parentPath = '',
+  preSnapshot?: ReturnType<typeof requests.captureTreeSnapshot>,
+): void {
   closeCreateMenu()
   closeAllRowMenus()
   if (!workspace.activeWorkspaceId) return
@@ -514,8 +761,10 @@ function handleCreateDirectory(parentPath = ''): void {
     parentPath,
     t('workbench.defaultFolderName'),
   )
+  const beforeTree = preSnapshot ?? requests.captureTreeSnapshot()
   const added = requests.addDirectory(nextPath)
   if (added) {
+    recordTreeChange(beforeTree, 'undo.createDirectory')
     expandDirAndAncestors(nextPath)
     if (protocolFilter.value !== 'all') {
       protocolFilter.value = 'all'
@@ -536,8 +785,10 @@ function handleCreateDirectory(parentPath = ''): void {
 function handleDuplicateRequest(req: SavedRequestSpec): void {
   closeRequestActionMenu()
   if (!workspace.activeWorkspaceId) return
+  const beforeTree = requests.captureTreeSnapshot()
   const copy = requests.duplicateRequest(req.id)
   if (copy) {
+    recordTreeChange(beforeTree, 'undo.duplicateRequest')
     workbench.setActiveModule('api_caller')
     tabs.openRequestTab(workspace.activeWorkspaceId, copy)
     void autoSaveTree()
@@ -546,8 +797,10 @@ function handleDuplicateRequest(req: SavedRequestSpec): void {
 
 function handleDeleteRequest(req: SavedRequestSpec): void {
   closeRequestActionMenu()
+  const beforeTree = requests.captureTreeSnapshot()
   const deleted = requests.deleteRequest(req.id)
   if (deleted) {
+    recordTreeChange(beforeTree, 'undo.deleteRequest')
     const matching = tabs.tabs.filter(
       (tab) =>
         tab.kind === 'saved_request' &&
@@ -578,8 +831,10 @@ function cancelRenameRequest(): void {
 }
 
 function commitRenameRequest(reqId: string): void {
+  const beforeTree = requests.captureTreeSnapshot()
   const updated = requests.renameRequest(reqId, renameRequestInput.value)
   if (updated && workspace.activeWorkspaceId) {
+    recordTreeChange(beforeTree, 'undo.renameRequest')
     tabs.syncTabFromRequest(updated.id, updated, workspace.activeWorkspaceId)
     void autoSaveTree()
   }
@@ -588,6 +843,7 @@ function commitRenameRequest(reqId: string): void {
 
 function handleDuplicateDirRow(dirPath: string, isRoot: boolean): void {
   closeDirActionMenu()
+  const beforeTree = requests.captureTreeSnapshot()
   const res = isRoot
     ? requests.duplicateRootDirectory(
         t('workbench.ungroupedRequests'),
@@ -595,6 +851,7 @@ function handleDuplicateDirRow(dirPath: string, isRoot: boolean): void {
       )
     : requests.duplicateDirectory(dirPath, t('workbench.folderCopySuffix'))
   if (res.ok && res.newDirPath) {
+    recordTreeChange(beforeTree, 'undo.duplicateDirectory')
     expandDirAndAncestors(res.newDirPath)
     clearSidebarError()
     void autoSaveTree()
@@ -605,6 +862,7 @@ function handleCreateSubdirInRoot(): void {
   closeCreateMenu()
   closeAllRowMenus()
   if (!workspace.activeWorkspaceId) return
+  const beforeTree = requests.captureTreeSnapshot()
   const mat = requests.materializeRootDirectory(t('workbench.ungroupedRequests'), {
     autoDeduplicate: true,
   })
@@ -614,7 +872,7 @@ function handleCreateSubdirInRoot(): void {
   }
   collapsedDirs[mat.dirPath] = Boolean(collapsedDirs['__root__'])
   delete collapsedDirs['__root__']
-  handleCreateDirectory(mat.dirPath)
+  handleCreateDirectory(mat.dirPath, beforeTree)
 }
 
 function closeTabsForRequestIds(removedIds: string[]): void {
@@ -651,8 +909,10 @@ function commitRenameRootDir(): void {
     showSidebarError(t('workbench.dirConflictError'))
     return
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const res = requests.materializeRootDirectory(rawNextLeaf)
   if (res.ok && res.dirPath) {
+    recordTreeChange(beforeTree, 'undo.renameDirectory')
     collapsedDirs[res.dirPath] = false
     delete collapsedDirs['__root__']
     clearSidebarError()
@@ -695,8 +955,10 @@ function commitRenameDir(oldDirPath: string): void {
     cancelRenameDir()
     return
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const renamed = requests.renameDirectory(oldDirPath, nextPath)
   if (renamed) {
+    recordTreeChange(beforeTree, 'undo.renameDirectory')
     migrateCollapsedDirKeys(oldDirPath, nextPath)
     collapsedDirs[nextPath] = false
     clearSidebarError()
@@ -721,9 +983,11 @@ function handleDeleteDirRow(dirPath: string, isRoot: boolean): void {
   ) {
     return
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const removedIds = isRoot
     ? requests.deleteRootRequests()
     : requests.deleteDirectoryWithRequests(dirPath)
+  recordTreeChange(beforeTree, isRoot ? 'undo.deleteRootRequests' : 'undo.deleteDirectory')
   closeTabsForRequestIds(removedIds)
   if (isRoot) {
     delete collapsedDirs['__root__']
@@ -740,8 +1004,10 @@ function handleDeleteDirRow(dirPath: string, isRoot: boolean): void {
 function handleCopyFromMockApis(): void {
   const wsId = workspace.activeWorkspaceId
   if (!wsId || workspace.activeApis.length === 0) return
+  const beforeTree = requests.captureTreeSnapshot()
   const copied = requests.copyFromMockApis(workspace.activeApis, workspace.activeBaseUrl)
   if (copied.length > 0) {
+    recordTreeChange(beforeTree, 'undo.copyFromMockRoutes')
     const firstTab = tabs.openRequestTab(wsId, copied[0])
     tabs.markTabDirty(firstTab.id, true)
   }
@@ -841,6 +1107,7 @@ function preventRowSelection(event: MouseEvent): void {
 function startRowPointerDrag(row: FlattenedTreeRow, event: PointerEvent): void {
   if (
     event.button !== 0 ||
+    event.ctrlKey ||
     isFiltering.value ||
     renamingDirPath.value !== null ||
     renamingRequestId.value !== null
@@ -852,6 +1119,7 @@ function startRowPointerDrag(row: FlattenedTreeRow, event: PointerEvent): void {
 
   event.preventDefault()
   window.getSelection()?.removeAllRanges()
+  hideHoverCard()
   closeCreateMenu()
   closeAllRowMenus()
   clearHoverExpandTimer()
@@ -1055,15 +1323,18 @@ function onTreePointerUp(): void {
   }
 
   if (state.kind === 'request') {
+    const beforeTree = requests.captureTreeSnapshot()
     if (target.kind === 'root' || target.kind === 'root_group') {
       const moved = requests.moveRequest(state.requestId, '')
       if (moved) {
+        recordTreeChange(beforeTree, 'undo.moveRequest')
         collapsedDirs['__root__'] = false
         void autoSaveTree()
       }
     } else if (target.kind === 'dir') {
       const moved = requests.moveRequest(state.requestId, target.dirPath)
       if (moved) {
+        recordTreeChange(beforeTree, 'undo.moveRequest')
         expandDirAndAncestors(target.dirPath)
         void autoSaveTree()
       }
@@ -1074,6 +1345,7 @@ function onTreePointerUp(): void {
         position: pos,
       })
       if (moved) {
+        recordTreeChange(beforeTree, 'undo.moveRequest')
         if (target.dirPath) {
           expandDirAndAncestors(target.dirPath)
         } else {
@@ -1097,12 +1369,14 @@ function onTreePointerUp(): void {
           target.position === 'inside'
             ? undefined
             : { dirPath: target.dirPath, position: target.position }
+        const beforeTree = requests.captureTreeSnapshot()
         const res = requests.moveRootDirectory(
           t('workbench.ungroupedRequests'),
           destParent,
           anchor,
         )
         if (res.ok && res.newPath) {
+          recordTreeChange(beforeTree, 'undo.moveDirectory')
           collapsedDirs[res.newPath] = Boolean(collapsedDirs['__root__'])
           delete collapsedDirs['__root__']
           if (destParent) {
@@ -1118,6 +1392,7 @@ function onTreePointerUp(): void {
     }
 
     if (target.kind === 'root_group') {
+      const beforeTree = requests.captureTreeSnapshot()
       const mat = requests.materializeRootDirectory(t('workbench.ungroupedRequests'), {
         autoDeduplicate: true,
       })
@@ -1146,6 +1421,7 @@ function onTreePointerUp(): void {
       } else if (res.reason === 'conflict') {
         showSidebarError(t('workbench.dirConflictError'))
       }
+      recordTreeChange(beforeTree, 'undo.moveDirectory')
       void autoSaveTree()
       return
     }
@@ -1163,9 +1439,11 @@ function onTreePointerUp(): void {
       }
     }
 
+    const beforeTree = requests.captureTreeSnapshot()
     const res = requests.moveDirectory(state.dirPath, destParent, anchor)
     if (res.ok && res.newPath) {
       if (res.reason !== 'noop') {
+        recordTreeChange(beforeTree, 'undo.moveDirectory')
         migrateCollapsedDirKeys(state.dirPath, res.newPath)
         if (destParent) {
           expandDirAndAncestors(destParent)
@@ -1287,55 +1565,6 @@ onMounted(() => {
   document.addEventListener('keydown', handleDocumentKeydown)
 })
 
-const AUTO_HEADER_SKIP = new Set(['host', 'content-length', 'simmock-request-id'])
-
-function isMaskedSecretPlaceholder(val: string): boolean {
-  const trimmed = val.trim()
-  return (
-    trimmed === '[REDACTED]' ||
-    trimmed === '***' ||
-    trimmed === '••••••' ||
-    trimmed.includes('[REDACTED]')
-  )
-}
-
-function parseHistorySnapshot(rec: DebugHistoryRecord): {
-  headers: Array<[string, string]>
-  bodyPreview: string
-  contentType: string
-} {
-  try {
-    const parsed = JSON.parse(rec.request_snapshot_json) as Record<string, unknown>
-    const rawHeaders =
-      parsed && typeof parsed.headers === 'object' && parsed.headers && !Array.isArray(parsed.headers)
-        ? (parsed.headers as Record<string, unknown>)
-        : {}
-    let contentType = ''
-    const headers: Array<[string, string]> = []
-    for (const [k, v] of Object.entries(rawHeaders)) {
-      const val = typeof v === 'string' ? v : String(v ?? '')
-      const lower = k.toLowerCase()
-      if (lower === 'content-type') contentType = val.toLowerCase()
-      if (AUTO_HEADER_SKIP.has(lower)) continue
-      if (isMaskedSecretPlaceholder(val)) continue
-      if (val.trim().length === 0) continue
-      headers.push([k, val])
-    }
-    const bodyPreview = typeof parsed.body_preview === 'string' ? parsed.body_preview : ''
-    return { headers, bodyPreview, contentType }
-  } catch {
-    return { headers: [], bodyPreview: '', contentType: '' }
-  }
-}
-
-function inferBodyModeFromContentType(ct: string): 'json' | 'xml' | 'html' | 'text' | 'raw' {
-  if (ct.includes('json')) return 'json'
-  if (ct.includes('xml')) return 'xml'
-  if (ct.includes('html')) return 'html'
-  if (ct.includes('text/plain')) return 'text'
-  return 'raw'
-}
-
 async function loadHistory(): Promise<void> {
   const seq = ++historySeq
   historyLoading.value = true
@@ -1356,6 +1585,7 @@ async function loadHistory(): Promise<void> {
 }
 
 watch(sidebarView, (view) => {
+  hideHoverCard()
   if (view === 'history') {
     closeCreateMenu()
     closeAllRowMenus()
@@ -1403,18 +1633,49 @@ const historyGroups = computed<HistoryDayGroup[]>(() => {
     else buckets.earlier.push(rec)
   }
 
+  const toListItems = (recs: DebugHistoryRecord[], groupKey: HistoryDayGroupKey): HistoryListItem[] =>
+    recs.map((rec) => {
+      const snap = parseHistorySnapshot(rec)
+      return {
+        rec,
+        urlLabel: rec.url || t('workbench.hoverCardEmptyUrl'),
+        timeLabel: formatHistoryTime(rec.created_at_utc, groupKey),
+        fullTime: formatHistoryFullTime(rec.created_at_utc),
+        shortId: formatHistoryShortId(rec, snap.requestId),
+        requestId: snap.requestId,
+        tooltip: buildHistoryTooltip(rec, snap.requestId, formatDurationMs),
+      }
+    })
+
   const out: HistoryDayGroup[] = []
   if (buckets.today.length > 0) {
-    out.push({ key: 'today', label: t('workbench.historyToday'), items: buckets.today })
+    out.push({
+      key: 'today',
+      label: t('workbench.historyToday'),
+      items: toListItems(buckets.today, 'today'),
+    })
   }
   if (buckets.yesterday.length > 0) {
-    out.push({ key: 'yesterday', label: t('workbench.historyYesterday'), items: buckets.yesterday })
+    out.push({
+      key: 'yesterday',
+      label: t('workbench.historyYesterday'),
+      items: toListItems(buckets.yesterday, 'yesterday'),
+    })
   }
   if (buckets.earlier.length > 0) {
-    out.push({ key: 'earlier', label: t('workbench.historyEarlier'), items: buckets.earlier })
+    out.push({
+      key: 'earlier',
+      label: t('workbench.historyEarlier'),
+      items: toListItems(buckets.earlier, 'earlier'),
+    })
   }
   return out
 })
+
+function isHistoryActive(rec: DebugHistoryRecord): boolean {
+  const active = tabs.activeTab
+  return Boolean(active && active.kind === 'quick_request' && active.historyId === rec.id)
+}
 
 function historyStatusTone(code: number | null | undefined): string {
   if (!code) return 'danger'
@@ -1424,28 +1685,22 @@ function historyStatusTone(code: number | null | undefined): string {
   return 'danger'
 }
 
-function handleReplayHistory(rec: DebugHistoryRecord): void {
+function handleReplayHistory(rec: DebugHistoryRecord, pin = false): void {
+  hideHoverCard()
   const snap = parseHistorySnapshot(rec)
-  const shortUrl = rec.url.replace(/^https?:\/\//i, '').slice(0, 36)
-  const tab = tabs.openQuickRequestTab('http', {
+  const tooltip = buildHistoryTooltip(rec, snap.requestId, formatDurationMs)
+  const { tab, hydratedNeeded } = tabs.openHistoryTab(rec.id, 'http', {
     method: rec.method || 'GET',
-    title: shortUrl || rec.method,
+    title: buildHistoryTabTitle(rec),
+    tooltip,
     workspaceId: workspace.activeWorkspaceId,
   })
-  const state = debug.ensureTabState(tab.id, { protocol: 'http', method: rec.method || 'GET' })
-  state.protocol = 'http'
-  state.method = (rec.method || 'GET').toUpperCase()
-  state.url = rec.url
-  state.params = parseQueryParamsFromUrl(rec.url)
-  state.headers = snap.headers.map(([k, v]) => createKvRow(k, v, true))
-  if (snap.bodyPreview && !isMaskedSecretPlaceholder(snap.bodyPreview)) {
-    state.bodyMode = normalizeBodyMode(inferBodyModeFromContentType(snap.contentType))
-    state.bodyText = snap.bodyPreview
-  } else {
-    state.bodyMode = 'none'
-    state.bodyText = ''
+  if (hydratedNeeded || !debug.getTabState(tab.id)) {
+    debug.hydrateFromHistory(tab.id, rec)
   }
-  tabs.markTabDirty(tab.id, true)
+  if (pin) {
+    tabs.pinTab(tab.id)
+  }
   workbench.setActiveModule('api_caller')
 }
 
@@ -1472,8 +1727,10 @@ function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
     draft.body_mode = normalizeBodyMode(inferBodyModeFromContentType(snap.contentType))
     draft.body_text = snap.bodyPreview
   }
+  const beforeTree = requests.captureTreeSnapshot()
   const inserted = requests.upsertRequest(draft, { markContentDirty: false })
   if (inserted) {
+    recordTreeChange(beforeTree, 'undo.createRequest')
     workbench.setActiveModule('api_caller')
     tabs.openRequestTab(workspace.activeWorkspaceId, inserted)
     void autoSaveTree()
@@ -1501,6 +1758,7 @@ async function handleClearHistory(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  clearHoverTimers()
   if (debounceTimer) clearTimeout(debounceTimer)
   if (historyDebounceTimer) clearTimeout(historyDebounceTimer)
   if (errorTimer) clearTimeout(errorTimer)
@@ -1516,6 +1774,7 @@ onBeforeUnmount(() => {
 
 <template>
   <aside
+    ref="sidebarRootRef"
     class="collection-sidebar"
     :class="{ 'has-open-menu': createMenuOpen }"
     :style="{ width: `${workbench.sidebarWidth}px` }"
@@ -1571,23 +1830,41 @@ onBeforeUnmount(() => {
 
       <template v-if="sidebarView === 'collections'">
         <div class="search-action-row">
-          <div class="search-box">
-            <Search :size="13" class="search-icon" />
-            <input
-              v-model="searchQuery"
-              type="text"
-              class="search-input"
+          <div
+            class="search-box search-box--with-filter"
+            :class="{ 'is-disabled': !workspace.activeWorkspaceId }"
+          >
+            <SmSelect
+              class="search-proto-select"
+              :class="{ 'is-filtered': protocolFilter !== 'all' }"
+              :model-value="protocolFilter"
+              :options="protocolFilterOptions"
               :disabled="!workspace.activeWorkspaceId"
-              :placeholder="t('workbench.filterRequestsPlaceholder')"
+              :menu-min-width="104"
+              :aria-label="t('workbench.filterByProtocol')"
+              data-testid="sidebar-protocol-filter"
+              @update:model-value="protocolFilter = $event as ProtocolFilter"
             />
-            <button
-              v-if="searchQuery"
-              type="button"
-              class="search-clear"
-              @click="searchQuery = ''"
-            >
-              <X :size="12" />
-            </button>
+            <span class="search-divider" aria-hidden="true" />
+            <div class="search-input-wrap">
+              <Search :size="12" class="search-icon" />
+              <input
+                v-model="searchQuery"
+                type="text"
+                class="search-input"
+                :class="{ 'has-value': Boolean(searchQuery) }"
+                :disabled="!workspace.activeWorkspaceId"
+                :placeholder="t('workbench.filterRequestsPlaceholder')"
+              />
+              <button
+                v-if="searchQuery"
+                type="button"
+                class="search-clear"
+                @click="searchQuery = ''"
+              >
+                <X :size="12" />
+              </button>
+            </div>
           </div>
 
           <div ref="createMenuRef" class="create-menu-anchor">
@@ -1685,76 +1962,57 @@ onBeforeUnmount(() => {
             <X :size="11" />
           </button>
         </div>
-
-        <!-- Protocol Filter Pills -->
-        <div class="proto-pills">
-          <button
-            v-for="pill in protocolFilters"
-            :key="pill.id"
-            type="button"
-            class="proto-pill"
-            :class="{ 'is-active': protocolFilter === pill.id }"
-            :disabled="!workspace.activeWorkspaceId"
-            @click="protocolFilter = pill.id"
-          >
-            {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
-          </button>
-        </div>
       </template>
 
       <template v-else>
-        <div class="search-box">
-          <Search :size="13" class="search-icon" />
-          <input
-            v-model="historySearch"
-            type="text"
-            class="search-input"
-            :placeholder="t('workbench.historySearchPlaceholder')"
-          />
-          <button
-            v-if="historySearch"
-            type="button"
-            class="search-clear"
-            @click="historySearch = ''"
-          >
-            <X :size="12" />
-          </button>
-        </div>
-
-        <div class="header-actions">
-          <select v-model="historyMethodFilter" class="sm-select history-method-select sm-mono">
-            <option v-for="m in HISTORY_METHODS" :key="m" :value="m">
-              {{ m === 'ALL' ? t('workbench.historyAllMethods') : m }}
-            </option>
-          </select>
-
-          <div class="history-toolbar-btns">
-            <button
-              type="button"
-              class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-              :title="t('workbench.refreshList')"
-              :aria-label="t('workbench.refreshList')"
-              @click="loadHistory"
-            >
-              <RefreshCw :size="13" />
-            </button>
-            <button
-              type="button"
-              class="sm-btn sm-btn--ghost sm-btn--sm"
-              :disabled="historyRecords.length === 0"
-              :title="t('workbench.historyClear')"
-              @click="handleClearHistory"
-            >
-              <Trash2 :size="12" />
-              <span>{{ t('workbench.historyClear') }}</span>
-            </button>
+        <div class="search-action-row">
+          <div class="search-box search-box--with-filter">
+            <SmSelect
+              v-model="historyMethodFilter"
+              class="search-proto-select"
+              :class="{ 'is-filtered': historyMethodFilter !== 'ALL' }"
+              :options="historyMethodOptions"
+              :menu-min-width="104"
+              :aria-label="t('workbench.filterByMethod')"
+              data-testid="sidebar-history-method-filter"
+            />
+            <span class="search-divider" aria-hidden="true" />
+            <div class="search-input-wrap">
+              <Search :size="12" class="search-icon" />
+              <input
+                v-model="historySearch"
+                type="text"
+                class="search-input"
+                :class="{ 'has-value': Boolean(historySearch) }"
+                :placeholder="t('workbench.historySearchPlaceholder')"
+              />
+              <button
+                v-if="historySearch"
+                type="button"
+                class="search-clear"
+                @click="historySearch = ''"
+              >
+                <X :size="12" />
+              </button>
+            </div>
           </div>
+
+          <button
+            type="button"
+            class="search-add-btn search-add-btn--danger"
+            :disabled="historyRecords.length === 0"
+            :title="t('workbench.historyClear')"
+            :aria-label="t('workbench.historyClear')"
+            @click="handleClearHistory"
+          >
+            <Trash2 :size="13" />
+          </button>
         </div>
       </template>
     </div>
 
     <!-- History View -->
-    <div v-if="sidebarView === 'history'" class="sidebar-tree sm-scroll">
+    <div v-if="sidebarView === 'history'" class="sidebar-tree sm-scroll" @scroll.passive="hideHoverCard">
       <div v-if="!historyLoading && historyGroups.length === 0" class="sm-empty-state">
         <Clock :size="24" class="empty-icon" />
         <p class="empty-text">{{ t('workbench.historyEmpty') }}</p>
@@ -1763,42 +2021,73 @@ onBeforeUnmount(() => {
         <div v-for="group in historyGroups" :key="group.key" class="tree-group">
           <div class="history-day-label">{{ group.label }}</div>
           <div
-            v-for="rec in group.items"
-            :key="rec.id"
-            v-memo="[rec.id, rec.status_code, rec.latency_ms]"
+            v-for="item in group.items"
+            :key="item.rec.id"
+            v-memo="[
+              item.rec.id,
+              item.urlLabel,
+              item.rec.status_code,
+              item.rec.latency_ms,
+              item.timeLabel,
+              item.shortId,
+              isHistoryActive(item.rec),
+            ]"
             class="api-row history-row"
-            :title="`${rec.method} ${rec.url}`"
-            @click="handleReplayHistory(rec)"
+            :class="{ 'is-active': isHistoryActive(item.rec) }"
+            @mouseenter="scheduleHistoryHover(item, $event)"
+            @mouseleave="scheduleHideHoverCard()"
+            @click="handleReplayHistory(item.rec)"
+            @dblclick="handleReplayHistory(item.rec, true)"
           >
             <span
               class="sm-proto-badge sm-proto-badge--sm"
-              :class="`sm-proto-badge--${protocolDisplayBadge('http', rec.method).tone}`"
+              :class="`sm-proto-badge--${protocolDisplayBadge('http', item.rec.method).tone}`"
             >
-              {{ rec.method }}
+              {{ item.rec.method }}
             </span>
 
             <div class="api-row-meta">
-              <div class="api-row-name sm-mono truncate">{{ rec.url }}</div>
+              <div
+                class="api-row-name sm-mono truncate"
+                :class="{ 'is-empty-url': !item.rec.url }"
+              >
+                {{ item.urlLabel }}
+              </div>
               <div class="history-row-meta">
                 <span
                   class="history-status-pill sm-mono"
-                  :class="`history-status-pill--${historyStatusTone(rec.status_code)}`"
+                  :class="`history-status-pill--${historyStatusTone(item.rec.status_code)}`"
                 >
-                  {{ rec.status_code ?? 'ERR' }}
+                  {{ item.rec.status_code ?? 'ERR' }}
                 </span>
-                <span v-if="rec.latency_ms !== null && rec.latency_ms !== undefined" class="api-row-path sm-mono">
-                  {{ formatDurationMs(rec.latency_ms) }}
+                <span
+                  v-if="item.rec.latency_ms !== null && item.rec.latency_ms !== undefined"
+                  class="api-row-path history-meta-text sm-mono"
+                >
+                  {{ formatDurationMs(item.rec.latency_ms) }}
                 </span>
+                <template v-if="item.timeLabel">
+                  <span class="history-meta-sep" aria-hidden="true">·</span>
+                  <span class="api-row-path history-meta-text sm-mono">
+                    {{ item.timeLabel }}
+                  </span>
+                </template>
+                <template v-if="item.shortId">
+                  <span class="history-meta-sep" aria-hidden="true">·</span>
+                  <span class="history-req-id sm-mono truncate">
+                    #{{ item.shortId }}
+                  </span>
+                </template>
               </div>
             </div>
 
-            <div class="row-actions" @click.stop>
+            <div class="row-actions" @click.stop @mouseenter="hideHoverCard">
               <button
                 v-if="workspace.activeWorkspaceId"
                 type="button"
                 class="row-action-btn"
                 :title="t('workbench.historySaveToCollection')"
-                @click="handleSaveHistoryToCollection(rec)"
+                @click="handleSaveHistoryToCollection(item.rec)"
               >
                 <Save :size="12" />
               </button>
@@ -1806,7 +2095,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="row-action-btn row-action-btn--danger"
                 :title="t('workbench.historyDelete')"
-                @click="handleDeleteHistory(rec.id)"
+                @click="handleDeleteHistory(item.rec.id)"
               >
                 <Trash2 :size="12" />
               </button>
@@ -1947,6 +2236,7 @@ onBeforeUnmount(() => {
             @mousedown="preventRowSelection($event)"
             @pointerdown="startRowPointerDrag(row, $event)"
             @click="toggleDir(row.dirPath)"
+            @contextmenu.prevent="openDirContextMenu(row.dirPath, false, $event)"
           >
             <ChevronRight v-if="row.isCollapsed" :size="13" class="dir-chevron" />
             <ChevronDown v-else :size="13" class="dir-chevron" />
@@ -2020,6 +2310,7 @@ onBeforeUnmount(() => {
             @mousedown="preventRowSelection($event)"
             @pointerdown="startRowPointerDrag(row, $event)"
             @click="toggleDir('__root__')"
+            @contextmenu.prevent="openDirContextMenu('', true, $event)"
           >
             <ChevronRight v-if="row.isCollapsed" :size="13" class="dir-chevron" />
             <ChevronDown v-else :size="13" class="dir-chevron" />
@@ -2095,13 +2386,15 @@ onBeforeUnmount(() => {
               getRowDropClasses(row),
             ]"
             :style="rowIndentStyle(row.depth)"
-            :title="`${row.request.name || row.request.url}\n${row.request.method} ${row.request.url}`"
             data-tree-kind="request"
             :data-dir-path="row.dirPath"
             :data-request-id="row.request.id"
+            @mouseenter="scheduleCollectionHover(row.request, $event)"
+            @mouseleave="scheduleHideHoverCard()"
             @mousedown="preventRowSelection($event)"
             @pointerdown="startRowPointerDrag(row, $event)"
             @click="handleSelectRequest(row.request)"
+            @contextmenu.prevent="openRequestContextMenu(row.request, $event)"
           >
             <span
               class="sm-proto-badge sm-proto-badge--sm"
@@ -2115,7 +2408,7 @@ onBeforeUnmount(() => {
               <div class="api-row-path sm-mono truncate">{{ row.request.url || row.request.id }}</div>
             </div>
 
-            <div class="row-actions" @click.stop @pointerdown.stop @mousedown.stop>
+            <div class="row-actions" @click.stop @pointerdown.stop @mousedown.stop @mouseenter="hideHoverCard">
               <button
                 type="button"
                 class="row-action-btn"
@@ -2314,6 +2607,12 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
+    <SidebarItemHoverCard
+      :payload="hoverCardPayload"
+      :anchor-rect="hoverCardAnchorRect"
+      :sidebar-right="hoverCardSidebarRight"
+    />
+
     <!-- Draggable Right Resize Handle -->
     <div
       class="sm-split-handle sm-split-handle--vertical sidebar-resizer"
@@ -2385,6 +2684,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-height: 20px;
   gap: 6px;
 }
 
@@ -2472,6 +2772,123 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
 }
 
+.search-box--with-filter {
+  height: 28px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-input-bg);
+  overflow: hidden;
+  transition:
+    border-color var(--sm-wb-ease),
+    box-shadow var(--sm-wb-ease);
+}
+
+.search-box--with-filter:focus-within,
+.search-box--with-filter:has(.sm-select-trigger.is-open) {
+  border-color: var(--sm-wb-accent);
+  box-shadow: 0 0 0 2px var(--sm-wb-accent-soft);
+}
+
+.search-box--with-filter.is-disabled {
+  opacity: 0.65;
+}
+
+.search-box--with-filter .search-proto-select {
+  height: 100%;
+  width: auto;
+  min-width: 48px;
+  max-width: 74px;
+  padding: 0 4px 0 7px;
+  gap: 2px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sm-wb-text-secondary);
+  flex: 0 0 auto;
+}
+
+.search-box--with-filter .search-proto-select:hover:not(:disabled),
+.search-box--with-filter .search-proto-select.is-open {
+  border: none;
+  box-shadow: none;
+  outline: none;
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.search-box--with-filter .search-proto-select:focus-visible {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+.search-box--with-filter .search-proto-select :deep(.sm-select-chevron) {
+  width: 11px;
+  height: 11px;
+}
+
+.search-divider {
+  width: 1px;
+  height: 14px;
+  flex: 0 0 auto;
+  background: var(--sm-wb-border);
+  pointer-events: none;
+}
+
+.search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+}
+
+.search-box--with-filter .search-icon {
+  left: 6px;
+}
+
+.search-box--with-filter .search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 6px 0 21px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-overflow: ellipsis;
+}
+
+.search-box--with-filter .search-input.has-value {
+  padding-right: 22px;
+}
+
+.search-box--with-filter .search-input:focus-visible {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+
+.search-box--with-filter .search-clear {
+  right: 4px;
+}
+
+@media (forced-colors: active) {
+  .search-box--with-filter:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .search-box--with-filter .search-input:focus-visible {
+    outline: none;
+    outline-offset: 0;
+  }
+}
+
 .create-menu-anchor {
   position: relative;
   flex: 0 0 auto;
@@ -2481,6 +2898,7 @@ onBeforeUnmount(() => {
   width: 24px;
   height: 24px;
   padding: 0;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2500,6 +2918,12 @@ onBeforeUnmount(() => {
   background: var(--sm-wb-accent-soft);
   border-color: var(--sm-wb-accent-border);
   color: var(--sm-wb-accent);
+}
+
+.search-add-btn--danger:hover:not(:disabled) {
+  background: var(--sm-wb-danger-soft);
+  border-color: var(--sm-wb-danger-border);
+  color: var(--sm-wb-danger);
 }
 
 .search-add-btn:disabled {
@@ -2625,38 +3049,6 @@ onBeforeUnmount(() => {
   line-height: 1.3;
 }
 
-.proto-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.proto-pill {
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--sm-wb-radius-pill);
-  border: 1px solid var(--sm-wb-border);
-  background: transparent;
-  color: var(--sm-wb-text-secondary);
-  font-size: 10.5px;
-  font-weight: 600;
-  transition:
-    background var(--sm-wb-ease),
-    color var(--sm-wb-ease),
-    border-color var(--sm-wb-ease);
-}
-
-.proto-pill:hover:not(:disabled) {
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.proto-pill.is-active {
-  background: var(--sm-wb-accent-soft);
-  border-color: var(--sm-wb-accent-border);
-  color: var(--sm-wb-accent);
-}
-
 .sidebar-tree {
   flex: 1 1 auto;
   overflow-y: auto;
@@ -2680,9 +3072,17 @@ onBeforeUnmount(() => {
 
 .empty-actions {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  max-width: 196px;
   gap: 6px;
+}
+
+.empty-actions .sm-btn {
+  width: 100%;
+  justify-content: flex-start;
+  padding: 0 12px;
 }
 
 .tree-groups {
@@ -2885,9 +3285,10 @@ onBeforeUnmount(() => {
 .view-switch-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   gap: 5px;
   height: 24px;
+  padding: 0 14px;
   border: none;
   border-radius: var(--sm-wb-radius-xs);
   background: transparent;
@@ -2902,19 +3303,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.history-method-select {
-  height: 25px;
-  padding: 0 6px;
-  font-size: 11px;
-  min-width: 78px;
-}
-
-.history-toolbar-btns {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
 .history-day-label {
   padding: 6px 6px 2px;
   font-size: 10.5px;
@@ -2923,18 +3311,46 @@ onBeforeUnmount(() => {
   text-transform: uppercase;
 }
 
+.api-row-name.is-empty-url {
+  color: var(--sm-wb-text-muted);
+  font-style: italic;
+  font-weight: 400;
+}
+
 .history-row-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-top: 2px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .history-status-pill {
+  flex-shrink: 0;
   padding: 0 5px;
   border-radius: var(--sm-wb-radius-xs);
   font-size: 10px;
   font-weight: 600;
+}
+
+.history-meta-text {
+  flex-shrink: 0;
+}
+
+.history-meta-sep {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: var(--sm-wb-text-muted);
+  opacity: 0.65;
+}
+
+.history-req-id {
+  font-size: 10.5px;
+  color: var(--sm-wb-text-muted);
+  opacity: 0.8;
+  min-width: 0;
+  line-height: 1.25;
 }
 
 .history-status-pill--success {

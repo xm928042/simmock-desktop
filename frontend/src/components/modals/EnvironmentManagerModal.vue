@@ -9,7 +9,6 @@ import {
   Plus,
   RefreshCw,
   Save,
-  ShieldCheck,
   Star,
   Trash2,
   X,
@@ -860,11 +859,6 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div class="sm-alert sm-alert--info">
-                  <ShieldCheck :size="14" class="alert-icon" />
-                  <span class="sm-mono">{{ t('envManager.secretScopeHint', { scope: currentSecretScope }) }}</span>
-                </div>
-
                 <div v-if="draftVariables.length === 0" class="vars-empty">
                   {{ t('envManager.variablesEmpty') }}
                 </div>
@@ -919,6 +913,7 @@ onBeforeUnmount(() => {
                         :model-value="row.default_value ?? ''"
                         input-class="sm-input sm-mono"
                         :placeholder="t('envManager.valuePlaceholder')"
+                        scene="bank_var"
                         @update:model-value="
                           (val) => {
                             row.default_value = val

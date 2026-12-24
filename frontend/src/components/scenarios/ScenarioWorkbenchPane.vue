@@ -25,9 +25,11 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-vue-next'
+import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 import AssertionsEditor from '../api/AssertionsEditor.vue'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { useScenariosStore } from '../../stores/scenarios.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -58,6 +60,67 @@ import {
 } from '../../utils/scenarioDraft.ts'
 
 const { t } = useI18n()
+
+const scenarioEnvOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: activeEnvOptionLabel.value },
+  ...workspace.activeEnvironments.map((env) => ({
+    value: env.slug,
+    label: `[${env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal')}] ${env.name || env.slug} (${env.slug})`,
+  })),
+])
+
+const stepKindOptions = computed<SmSelectOption[]>(() =>
+  STEP_KINDS.map((item) => ({
+    value: item.kind,
+    label: t(item.labelKey),
+  })),
+)
+
+function stepApiOptions(currentKey: string | null | undefined): SmSelectOption[] {
+  const opts: SmSelectOption[] = [
+    { value: '', label: t('scenarios.stepApiSelectPlaceholder') },
+  ]
+  if (currentKey && !availableApiKeySet.value.has(currentKey)) {
+    opts.push({
+      value: currentKey,
+      label: `${currentKey} (${t('scenarios.customOrMissingOption')})`,
+    })
+  }
+  for (const opt of availableApiOptions.value) {
+    opts.push({ value: opt.key, label: opt.label })
+  }
+  return opts
+}
+
+function stepBankOpOptions(currentKey: string | null | undefined): SmSelectOption[] {
+  const opts: SmSelectOption[] = [
+    { value: '', label: t('scenarios.stepBankOpSelectPlaceholder') },
+  ]
+  if (currentKey && !availableBankOpKeySet.value.has(currentKey)) {
+    opts.push({
+      value: currentKey,
+      label: `${currentKey} (${t('scenarios.missingBankOpOption')})`,
+    })
+  }
+  for (const op of availableBankOps.value) {
+    opts.push({
+      value: op.key,
+      label: `${op.name || op.key} (${op.key}) · ${op.op_type}`,
+    })
+  }
+  return opts
+}
+
+function extractSourceOptions(currentSource: string): SmSelectOption[] {
+  const opts: SmSelectOption[] = []
+  if (currentSource && !EXTRACT_SOURCE_SET.has(currentSource)) {
+    opts.push({ value: currentSource, label: currentSource })
+  }
+  for (const src of EXTRACT_SOURCES) {
+    opts.push({ value: src, label: src })
+  }
+  return opts
+}
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const scenarios = useScenariosStore()
@@ -1301,21 +1364,13 @@ function stepKindLabel(kind: ScenarioStepKind): string {
           <div class="scenario-header-actions">
             <label class="scenario-env-picker">
               <span class="sm-field-label">{{ t('scenarios.targetEnvLabel') }}</span>
-              <select
+              <SmSelect
                 v-model="selectedEnvSlug"
-                class="sm-select scenario-env-select"
+                class="scenario-env-select"
+                :options="scenarioEnvOptions"
                 data-testid="scenario-env-select"
-              >
-                <option value="">{{ activeEnvOptionLabel }}</option>
-                <option
-                  v-for="env in workspace.activeEnvironments"
-                  :key="env.slug"
-                  :value="env.slug"
-                >
-                  [{{ env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal') }}]
-                  {{ env.name || env.slug }} ({{ env.slug }})
-                </option>
-              </select>
+                :menu-min-width="220"
+              />
             </label>
 
             <span
@@ -1655,6 +1710,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                     textarea-class="sm-textarea sm-mono"
                     :model-value="variablesJson"
                     data-testid="scenario-initial-vars-input"
+                    scene="bank_var"
                     @update:model-value="handleVariablesJsonInput($event)"
                   />
                   <span v-if="variablesJsonError" class="field-error">{{ variablesJsonError }}</span>
@@ -1676,6 +1732,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                     textarea-class="sm-textarea sm-mono"
                     :model-value="overrideVarsDraft"
                     data-testid="scenario-override-vars-input"
+                    scene="bank_var"
                     @update:model-value="handleOverrideVarsInput($event)"
                   />
                   <span v-if="overrideVarsJsonError" class="field-error">
@@ -1769,22 +1826,20 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                         <Clock v-else :size="13" />
                       </span>
 
-                      <select
-                        class="sm-select step-kind-select"
+                      <SmSelect
+                        class="step-kind-select"
                         :aria-label="t('scenarios.stepKindLabel')"
-                        :value="step.kind"
+                        :model-value="step.kind"
+                        :options="stepKindOptions"
+                        :menu-min-width="150"
                         @change="
                           handleStepKindChange(
                             lane.phase,
                             idx,
-                            ($event.target as HTMLSelectElement).value as ScenarioStepKind,
+                            $event as ScenarioStepKind,
                           )
                         "
-                      >
-                        <option v-for="item in STEP_KINDS" :key="item.kind" :value="item.kind">
-                          {{ t(item.labelKey) }}
-                        </option>
-                      </select>
+                      />
 
                       <input
                         type="text"
@@ -1864,44 +1919,33 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                         <div class="sm-field-grid">
                           <label class="sm-field">
                             <span class="sm-field-label">{{ t('scenarios.stepApiSelectLabel') }}</span>
-                            <select
-                              class="sm-select sm-mono"
-                              :value="step.api_key ?? ''"
+                            <SmSelect
+                              class="sm-mono"
+                              :model-value="step.api_key ?? ''"
+                              :options="stepApiOptions(step.api_key)"
+                              :menu-min-width="240"
                               @change="
                                 mutateStep(lane.phase, idx, (s) => {
-                                  s.api_key = ($event.target as HTMLSelectElement).value
+                                  s.api_key = $event
                                 })
                               "
-                            >
-                              <option value="">{{ t('scenarios.stepApiSelectPlaceholder') }}</option>
-                              <option
-                                v-if="step.api_key && !availableApiKeySet.has(step.api_key)"
-                                :value="step.api_key"
-                              >
-                                {{ step.api_key }} ({{ t('scenarios.customOrMissingOption') }})
-                              </option>
-                              <option
-                                v-for="opt in availableApiOptions"
-                                :key="opt.key"
-                                :value="opt.key"
-                              >
-                                {{ opt.label }}
-                              </option>
-                            </select>
+                            />
                           </label>
 
                           <label class="sm-field">
                             <span class="sm-field-label">
                               {{ t('scenarios.stepApiCustomInputLabel') }}
                             </span>
-                            <input
-                              type="text"
-                              class="sm-input sm-mono"
-                              :value="step.api_key ?? ''"
+                            <VarInput
+                              input-class="sm-input sm-mono"
+                              :model-value="step.api_key ?? ''"
+                              :static-suggestions="availableApiOptions.map((o) => o.key)"
+                              :open-static-on-focus="true"
+                              :template-suggest="false"
                               :placeholder="t('scenarios.stepApiCustomPlaceholder')"
-                              @input="
+                              @update:model-value="
                                 mutateStep(lane.phase, idx, (s) => {
-                                  s.api_key = ($event.target as HTMLInputElement).value
+                                  s.api_key = $event
                                 })
                               "
                             />
@@ -1917,6 +1961,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                             textarea-class="sm-textarea sm-mono"
                             :model-value="step.override_body ?? ''"
                             :placeholder="t('scenarios.stepOverrideBodyPlaceholder')"
+                            scene="bank_step"
                             @update:model-value="
                               mutateStep(lane.phase, idx, (s) => {
                                 s.override_body = $event.length > 0 ? $event : null
@@ -1932,30 +1977,17 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                           <span class="sm-field-label">
                             {{ t('scenarios.stepBankOpSelectLabel') }}
                           </span>
-                          <select
-                            class="sm-select sm-mono"
-                            :value="step.operation_key ?? ''"
+                          <SmSelect
+                            class="sm-mono"
+                            :model-value="step.operation_key ?? ''"
+                            :options="stepBankOpOptions(step.operation_key)"
+                            :menu-min-width="240"
                             @change="
                               mutateStep(lane.phase, idx, (s) => {
-                                s.operation_key = ($event.target as HTMLSelectElement).value
+                                s.operation_key = $event
                               })
                             "
-                          >
-                            <option value="">{{ t('scenarios.stepBankOpSelectPlaceholder') }}</option>
-                            <option
-                              v-if="step.operation_key && !availableBankOpKeySet.has(step.operation_key)"
-                              :value="step.operation_key"
-                            >
-                              {{ step.operation_key }} ({{ t('scenarios.missingBankOpOption') }})
-                            </option>
-                            <option
-                              v-for="op in availableBankOps"
-                              :key="op.key"
-                              :value="op.key"
-                            >
-                              {{ op.name || op.key }} ({{ op.key }}) · {{ op.op_type }}
-                            </option>
-                          </select>
+                          />
                         </label>
                       </div>
 
@@ -1984,6 +2016,7 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                               formatStepVarDraft(step.value)
                             "
                             placeholder="${faker.uuid()}"
+                            scene="bank_step"
                             @update:model-value="
                               handleStepVarValueInput(lane.phase, idx, $event)
                             "
@@ -2077,29 +2110,20 @@ function stepKindLabel(kind: ScenarioStepKind): string {
                                 )
                               "
                             />
-                            <select
-                              class="sm-select compact-input"
-                              :value="ext.source"
+                            <SmSelect
+                              class="compact-input"
+                              :model-value="ext.source"
+                              :options="extractSourceOptions(ext.source)"
                               @change="
                                 handleUpdateExtractRule(
                                   lane.phase,
                                   idx,
                                   extIdx,
                                   'source',
-                                  ($event.target as HTMLSelectElement).value,
+                                  $event,
                                 )
                               "
-                            >
-                              <option
-                                v-if="ext.source && !EXTRACT_SOURCE_SET.has(ext.source)"
-                                :value="ext.source"
-                              >
-                                {{ ext.source }}
-                              </option>
-                              <option v-for="src in EXTRACT_SOURCES" :key="src" :value="src">
-                                {{ src }}
-                              </option>
-                            </select>
+                            />
                             <input
                               type="text"
                               class="sm-input sm-mono compact-input"

@@ -62,6 +62,9 @@
   --sm-code-border: #e2e8f0;
   --sm-code-text: #24292f;
   --sm-code-line-no: #64748b;
+  --sm-code-var-pill-bg: rgba(249, 115, 22, 0.16);
+  --sm-code-var-unclosed-bg: rgba(244, 63, 94, 0.13);
+  --sm-code-var-unclosed-border: #f43f5e;
 
   /* HTTP Method Chips */
   --sm-method-get-fg: #15803d;

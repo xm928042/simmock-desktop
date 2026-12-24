@@ -593,7 +593,7 @@ function handleOpenEnvManager(): void {
 
       <button
         type="button"
-        class="sm-btn sm-btn--ghost"
+        class="sm-btn sm-btn--ghost import-export-btn"
         :disabled="!workspace.activeWorkspaceId"
         :title="t('topbar.importExport')"
         @click="workbench.setImportExportModalOpen(true)"
@@ -655,7 +655,7 @@ function handleOpenEnvManager(): void {
 }
 
 .bar-section--left {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
 }
 
@@ -669,13 +669,13 @@ function handleOpenEnvManager(): void {
 }
 
 .bar-section--center {
-  flex: 0 1 260px;
+  flex: 0 0 260px;
   min-width: 120px;
   justify-content: center;
 }
 
 .bar-section--right {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   justify-content: flex-end;
 }
@@ -753,8 +753,10 @@ function handleOpenEnvManager(): void {
 
 .mock-toggle-btn {
   height: 28px;
+  min-width: 82px;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 6px;
   padding: 0 9px;
   border: none;
@@ -927,8 +929,10 @@ function handleOpenEnvManager(): void {
 
 .sync-status-pill {
   height: 28px;
+  min-width: 72px;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   flex-shrink: 0;
   gap: 5px;
   padding: 0 9px;
@@ -944,6 +948,11 @@ function handleOpenEnvManager(): void {
     background var(--sm-wb-ease),
     color var(--sm-wb-ease),
     transform var(--sm-wb-ease);
+}
+
+.import-export-btn {
+  min-width: 126px;
+  justify-content: flex-start;
 }
 
 .sync-status-pill:hover {
@@ -1125,7 +1134,7 @@ function handleOpenEnvManager(): void {
 
 @media (max-width: 1080px) {
   .bar-section--center {
-    flex: 0 1 190px;
+    flex: 0 0 190px;
     min-width: 108px;
   }
 }
@@ -1133,6 +1142,12 @@ function handleOpenEnvManager(): void {
 @media (max-width: 980px) {
   .btn-label {
     display: none;
+  }
+
+  .sync-status-pill,
+  .import-export-btn {
+    min-width: 0;
+    justify-content: center;
   }
 
   .command-trigger .sm-kbd {

@@ -26,7 +26,12 @@ import {
 } from '../src/stores/workbench.ts'
 import { useWorkspaceStore } from '../src/stores/workspace.ts'
 import { PROJECT_FORMAT, type ImportReport } from '../src/types/contracts.ts'
-import type { DebugGraphQlRequest, SseReceivedEvent, WsFrameMessage } from '../src/types/host.ts'
+import type {
+  DebugGraphQlRequest,
+  DebugHistoryRecord,
+  SseReceivedEvent,
+  WsFrameMessage,
+} from '../src/types/host.ts'
 import { computeApiKey, createDefaultApiSpec, createKvRow } from '../src/utils/apiDraft.ts'
 
 test('workspace store handles CRUD, secret-leak protection on save, port_in_use conflict, and external reload draft protection', async () => {
@@ -315,10 +320,14 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
   try {
     setActivePinia(createPinia())
     const themeCalls: string[] = []
+    const localeCalls: string[] = []
     const client = new HostClient({
       async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
         if (cmd === HOST_IPC_COMMANDS.setWindowThemeBg) {
           themeCalls.push(String(args?.theme ?? ''))
+        }
+        if (cmd === HOST_IPC_COMMANDS.setAppLocale) {
+          localeCalls.push(String(args?.locale ?? ''))
         }
         return undefined as T
       },
@@ -328,6 +337,7 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
     wb.setClient(client)
     await wb.hydratePreferences()
     assert.deepEqual(themeCalls, ['dark'])
+    assert.deepEqual(localeCalls, ['zh-CN'])
     assert.equal(wb.splitDirection, 'vertical')
     assert.equal(wb.splitDirectionCustomized, false)
     assert.equal(wb.splitRatio, SPLIT_DEFAULT_RATIO)
@@ -360,6 +370,7 @@ test('workbench store clamps layout dimensions, caps liveTraffic at 500, syncs w
     wb.setLocale('en-US')
     assert.equal(wb.locale, 'en-US')
     assert.deepEqual(seenLocales, ['en-US'])
+    assert.deepEqual(localeCalls, ['zh-CN', 'en-US'])
 
     // Live traffic bounded ring buffer (550 pushed -> 500 retained, newest first)
     for (let i = 1; i <= 550; i += 1) {
@@ -1661,4 +1672,190 @@ test('interactive WebSocket connect/send/disconnect maintains newest-first timel
   sseTab.activeRequestId = 'sse-active-1'
   debug.disposeTabState('tab-dispose-sse')
   assert.deepEqual(cancelledIds, ['sse-active-1'])
+})
+
+test('tabs and debug stores deduplicate history tabs, reuse clean preview tabs, and respect dirty/pinned tabs', () => {
+  setActivePinia(createPinia())
+  const tabs = useTabsStore()
+  const debug = useDebugStore()
+
+  const recA: DebugHistoryRecord = {
+    id: 'hist-aaaa1111-0000',
+    workspace_id: 'ws-1',
+    protocol: 'http',
+    method: 'POST',
+    url: 'http://localhost:5173/mock/orders?page=1',
+    status_code: 500,
+    latency_ms: 113.8,
+    response_size_bytes: 64,
+    request_snapshot_json: JSON.stringify({
+      headers: {
+        'Content-Type': 'application/json',
+        'SimMock-Request-Id': 'req-aaa-111',
+        'X-Trace': 'trace-a',
+      },
+      body_preview: '{"item":"a"}',
+    }),
+    response_snapshot_json: '{}',
+    error_json: null,
+    created_at_utc: '2026-12-24T02:00:00Z',
+  }
+
+  const recB: DebugHistoryRecord = {
+    id: 'hist-bbbb2222-0000',
+    workspace_id: 'ws-1',
+    protocol: 'http',
+    method: 'GET',
+    url: 'http://localhost:5173/mock/users',
+    status_code: 200,
+    latency_ms: 18.2,
+    response_size_bytes: 128,
+    request_snapshot_json: JSON.stringify({
+      headers: {
+        'X-Custom': 'user-b',
+      },
+    }),
+    response_snapshot_json: '{}',
+    error_json: null,
+    created_at_utc: '2026-12-24T02:01:00Z',
+  }
+
+  // First click opens a single clean, unpinned history preview tab.
+  const openA1 = tabs.openHistoryTab(recA.id, 'http', {
+    method: recA.method,
+    title: 'localhost:5173/mock/orders?page=1',
+    tooltip: 'tip-a',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openA1.hydratedNeeded, true)
+  assert.equal(tabs.tabs.length, 1)
+  assert.equal(tabs.activeTabId, openA1.tab.id)
+  assert.equal(openA1.tab.dirty, false)
+  assert.equal(openA1.tab.pinned, false)
+  assert.equal(openA1.tab.historyId, recA.id)
+
+  const stateA = debug.hydrateFromHistory(openA1.tab.id, recA)
+  assert.equal(stateA.method, 'POST')
+  assert.equal(stateA.bodyMode, 'json')
+  assert.equal(stateA.bodyText, '{"item":"a"}')
+  assert.deepEqual(
+    stateA.headers.map((h) => [h.key, h.value]),
+    [
+      ['Content-Type', 'application/json'],
+      ['X-Trace', 'trace-a'],
+    ],
+  )
+  // Simulate previous execution state & user draft edits on tab A.
+  stateA.bodyText = '{"item":"edited"}'
+  stateA.httpResult = {
+    status: 500,
+    final_url: recA.url,
+    headers: {},
+    set_cookies: [],
+    raw_headers: [],
+    content_type: 'application/json',
+    decompressed_from: null,
+    redirect_count: 0,
+    body_text: '{}',
+    body_base64: null,
+    body_json: {},
+    body_size_bytes: 2,
+    timings: {
+      dns_ms: 0,
+      connect_ms: 0,
+      tls_ms: 0,
+      ttfb_ms: 1,
+      download_ms: 1,
+      total_ms: 2,
+    },
+    assertions: [],
+    assertions_passed: true,
+    resolved_request: {
+      method: 'POST',
+      url: recA.url,
+      headers: {},
+      body_size_bytes: 0,
+      body_preview: '',
+    },
+    extracted_vars: [],
+  }
+  stateA.lastError = {
+    code: 'debug.timeout',
+    message_zh: '超时',
+    message_en: 'Timeout',
+  }
+
+  // Clicking the same history record again must deduplicate and NOT require re-hydration.
+  const openA2 = tabs.openHistoryTab(recA.id, 'http', {
+    method: recA.method,
+    title: 'localhost:5173/mock/orders?page=1',
+    tooltip: 'tip-a-updated',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openA2.hydratedNeeded, false)
+  assert.equal(openA2.tab.id, openA1.tab.id)
+  assert.equal(tabs.tabs.length, 1)
+  assert.equal(debug.getTabState(openA1.tab.id)?.bodyText, '{"item":"edited"}')
+
+  // Clicking a different history record reuses the clean, unpinned preview tab and resets state.
+  const openB = tabs.openHistoryTab(recB.id, 'http', {
+    method: recB.method,
+    title: 'localhost:5173/mock/users',
+    tooltip: 'tip-b',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openB.hydratedNeeded, true)
+  assert.equal(openB.tab.id, openA1.tab.id)
+  assert.equal(tabs.tabs.length, 1)
+  assert.equal(openB.tab.historyId, recB.id)
+  assert.equal(openB.tab.method, 'GET')
+  assert.equal(openB.tab.tooltip, 'tip-b')
+
+  const stateB = debug.hydrateFromHistory(openB.tab.id, recB)
+  assert.equal(stateB.method, 'GET')
+  assert.equal(stateB.url, recB.url)
+  assert.equal(stateB.bodyMode, 'none')
+  assert.equal(stateB.bodyText, '')
+  assert.equal(stateB.httpResult, null)
+  assert.equal(stateB.lastError, null)
+  assert.deepEqual(
+    stateB.headers.map((h) => [h.key, h.value]),
+    [['X-Custom', 'user-b']],
+  )
+
+  // Dirty history tab is preserved when opening another history entry.
+  tabs.markTabDirty(openB.tab.id, true)
+  const openA3 = tabs.openHistoryTab(recA.id, 'http', {
+    method: recA.method,
+    title: 'orders',
+    tooltip: 'tip-a',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openA3.hydratedNeeded, true)
+  assert.notEqual(openA3.tab.id, openB.tab.id)
+  assert.equal(tabs.tabs.length, 2)
+
+  // Pinned history tab (idempotent pinTab) is also preserved when opening a new history record.
+  const recC: DebugHistoryRecord = { ...recB, id: 'hist-cccc3333-0000' }
+  tabs.pinTab(openA3.tab.id)
+  tabs.pinTab(openA3.tab.id)
+  assert.equal(tabs.tabs.find((t) => t.id === openA3.tab.id)?.pinned, true)
+  const openC = tabs.openHistoryTab(recC.id, 'http', {
+    method: 'GET',
+    title: 'users-c',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openC.hydratedNeeded, true)
+  assert.equal(tabs.tabs.length, 3)
+
+  // Clicking recB again deduplicates and activates the existing dirty tab B.
+  const openBAgain = tabs.openHistoryTab(recB.id, 'http', {
+    method: recB.method,
+    title: 'users',
+    workspaceId: 'ws-1',
+  })
+  assert.equal(openBAgain.hydratedNeeded, false)
+  assert.equal(openBAgain.tab.id, openB.tab.id)
+  assert.equal(tabs.activeTabId, openB.tab.id)
+  assert.equal(tabs.tabs.length, 3)
 })

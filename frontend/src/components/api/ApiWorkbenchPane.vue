@@ -27,10 +27,19 @@ import RequestSettingsEditor from './RequestSettingsEditor.vue'
 import ResponseInspectorPane from './ResponseInspectorPane.vue'
 import SaveResponseToMockModal from '../modals/SaveResponseToMockModal.vue'
 import VarInput from '../common/VarInput.vue'
+import SmSelect from '../common/SmSelect.vue'
 import { hostClient } from '../../services/hostClient.ts'
-import { useDebugStore, type TabDebugState } from '../../stores/debug.ts'
+import {
+  extractEditableDebugFields,
+  useDebugStore,
+  type TabDebugState,
+} from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
+import {
+  useUndoHistoryStore,
+  type TabEditSnapshot,
+} from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
@@ -61,6 +70,7 @@ import {
   buildSavedRequestFromDebugState,
 } from '../../utils/requestDraft.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import { httpMethodTone, protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
 
 type RequestSubTab =
   | 'params'
@@ -77,6 +87,40 @@ const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const debug = useDebugStore()
+const undoHistory = useUndoHistoryStore()
+const pendingDiscreteLabelKey = ref<string | null>(null)
+
+function buildCurrentTabSnapshot(tabId: string): TabEditSnapshot | null {
+  const tab = tabs.tabs.find((item) => item.id === tabId)
+  const state = debug.getTabState(tabId)
+  if (!tab || !state) return null
+  const assertions =
+    tab.kind === 'saved_request' && tab.requestId
+      ? (requests.activeRequests.find((r) => r.id === tab.requestId)?.assertions ?? [])
+      : (quickAssertionsByTab[tab.id] ?? [])
+  return {
+    fields: extractEditableDebugFields(state),
+    assertions: cloneValue(assertions),
+    tabTitle: tab.kind === 'quick_request' ? tab.title : undefined,
+    tabProtocol: tab.protocol,
+    tabMethod: tab.method,
+  }
+}
+
+function recordCurrentTabEdit(
+  labelKey: string,
+  options?: { coalesceKey?: string; discrete?: boolean },
+): void {
+  const tab = activeTab.value
+  if (!tab) return
+  const snap = buildCurrentTabSnapshot(tab.id)
+  if (!snap) return
+  undoHistory.recordTabEdit(tab.id, snap, {
+    labelKey,
+    coalesceKey: options?.coalesceKey,
+    discrete: options?.discrete,
+  })
+}
 
 const activeSubTab = ref<RequestSubTab>('params')
 const splitContainerRef = ref<HTMLElement | null>(null)
@@ -113,6 +157,22 @@ const PROTOCOLS: Array<{ value: ProtocolKind; labelKey: string }> = [
 ]
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
+
+const protocolOptions = computed<SmSelectOption[]>(() =>
+  PROTOCOLS.map((p) => ({
+    value: p.value,
+    label: t(p.labelKey),
+    tone: protocolTone(p.value),
+  })),
+)
+
+const httpMethodOptions = computed<SmSelectOption[]>(() =>
+  HTTP_METHODS.map((m) => ({
+    value: m,
+    label: m,
+    tone: httpMethodTone(m),
+  })),
+)
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let curlCopiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -179,6 +239,12 @@ watch(
         })
       }
     }
+    if (!undoHistory.hasTabBaseline(tab.id)) {
+      const snap = buildCurrentTabSnapshot(tab.id)
+      if (snap) {
+        undoHistory.initTabBaseline(tab.id, snap, !tab.dirty)
+      }
+    }
   },
   { immediate: true },
 )
@@ -202,7 +268,9 @@ const activeAssertions = computed<AssertionSpec[]>(() => {
 const paramsCount = computed<number>(() => {
   const s = debugState.value
   if (!s) return 0
-  return s.params.length + s.pathParams.length
+  const queryActive = s.params.filter((r) => r.enabled && r.key.trim().length > 0).length
+  const pathActive = s.pathParams.filter((r) => r.enabled && r.key.trim().length > 0).length
+  return queryActive + pathActive
 })
 const extractRulesCount = computed<number>(
   () => debugState.value?.extractRules.filter((r) => r.enabled && r.variable_name.trim()).length ?? 0,
@@ -322,6 +390,7 @@ function handleProtocolChange(nextProto: ProtocolKind): void {
     tab.title = `Quick ${badge.label}`
     tabs.markTabDirty(tab.id, true)
   }
+  recordCurrentTabEdit('undo.changeProtocol', { discrete: true })
 }
 
 function handleMethodChange(nextMethod: string): void {
@@ -337,6 +406,7 @@ function handleMethodChange(nextMethod: string): void {
     tab.method = upper
     tabs.markTabDirty(tab.id, true)
   }
+  recordCurrentTabEdit('undo.changeMethod', { discrete: true })
 }
 
 function syncPathParamsFromUrl(state: TabDebugState): void {
@@ -359,7 +429,7 @@ watch(
   { immediate: true },
 )
 
-function handleUrlInput(nextUrl: string): void {
+function handleUrlInput(nextUrl: string, discreteLabelKey?: string): void {
   const tab = activeTab.value
   const state = debugState.value
   if (!tab || !state) return
@@ -376,20 +446,30 @@ function handleUrlInput(nextUrl: string): void {
   } else {
     tabs.markTabDirty(tab.id, true)
   }
+  recordCurrentTabEdit(discreteLabelKey ?? 'undo.editUrl', {
+    coalesceKey: discreteLabelKey ? undefined : 'url',
+    discrete: Boolean(discreteLabelKey),
+  })
 }
 
 function handlePathParamsUpdate(rows: KvRow[]): void {
   const state = debugState.value
   if (!state) return
   state.pathParams = rows
-  handleBodyDirty()
+  const discreteLabel = pendingDiscreteLabelKey.value
+  pendingDiscreteLabelKey.value = null
+  handleBodyDirty(
+    discreteLabel ?? 'undo.editPathParams',
+    discreteLabel ? undefined : 'pathParams',
+    Boolean(discreteLabel),
+  )
 }
 
 function handleExtractRulesUpdate(next: RequestExtractRuleSpec[]): void {
   const state = debugState.value
   if (!state) return
   state.extractRules = next
-  handleBodyDirty()
+  handleBodyDirty('undo.editExtract', 'extract', false)
 }
 
 function handleFillLocalMockUrl(): void {
@@ -398,7 +478,7 @@ function handleFillLocalMockUrl(): void {
   if (!tab || !state) return
   const port = workspace.activeMockStatus?.port ?? workspace.effectivePort
   const nextUrl = buildLocalMockUrl(state.url, state.protocol, port)
-  handleUrlInput(nextUrl)
+  handleUrlInput(nextUrl, 'undo.fillLocalMockUrl')
   showToast('success', t('api.localMockUrlFilled', { url: nextUrl }))
 }
 
@@ -413,6 +493,12 @@ function handleParamsUpdate(rows: KvRow[]): void {
   } else {
     tabs.markTabDirty(tab.id, true)
   }
+  const discreteLabel = pendingDiscreteLabelKey.value
+  pendingDiscreteLabelKey.value = null
+  recordCurrentTabEdit(discreteLabel ?? 'undo.editParams', {
+    coalesceKey: discreteLabel ? undefined : 'params',
+    discrete: Boolean(discreteLabel),
+  })
 }
 
 function handleHeadersUpdate(rows: KvRow[]): void {
@@ -425,6 +511,12 @@ function handleHeadersUpdate(rows: KvRow[]): void {
   } else {
     tabs.markTabDirty(tab.id, true)
   }
+  const discreteLabel = pendingDiscreteLabelKey.value
+  pendingDiscreteLabelKey.value = null
+  recordCurrentTabEdit(discreteLabel ?? 'undo.editHeaders', {
+    coalesceKey: discreteLabel ? undefined : 'headers',
+    discrete: Boolean(discreteLabel),
+  })
 }
 
 function handleToggleAutoHeader(keyLower: string, enabled: boolean): void {
@@ -433,21 +525,21 @@ function handleToggleAutoHeader(keyLower: string, enabled: boolean): void {
   const next = state.disabledAutoHeaders.filter((k) => k.toLowerCase() !== keyLower)
   if (!enabled) next.push(keyLower)
   state.disabledAutoHeaders = next
-  handleBodyDirty()
+  handleBodyDirty('undo.toggleAutoHeader', undefined, true)
 }
 
 function handleAuthUpdate(nextAuth: RequestAuthSpec): void {
   const state = debugState.value
   if (!state) return
   state.auth = nextAuth
-  handleBodyDirty()
+  handleBodyDirty('undo.editAuth', 'auth', false)
 }
 
 function handleSettingsUpdate(nextSettings: RequestSettingsSpec): void {
   const state = debugState.value
   if (!state) return
   state.settings = nextSettings
-  handleBodyDirty()
+  handleBodyDirty('undo.editSettings', 'settings', false)
 }
 
 async function handleCancelRequest(): Promise<void> {
@@ -481,7 +573,11 @@ async function handleDisconnectWs(): Promise<void> {
   showToast('success', t('api.wsDisconnected'))
 }
 
-function handleBodyDirty(): void {
+function handleBodyDirty(
+  actionKey?: string,
+  coalesceKey?: string,
+  discrete?: boolean,
+): void {
   const tab = activeTab.value
   if (!tab) return
   if (tab.kind === 'saved_request' && boundRequest.value) {
@@ -489,6 +585,17 @@ function handleBodyDirty(): void {
   } else {
     tabs.markTabDirty(tab.id, true)
   }
+  const isDiscrete =
+    discrete !== undefined
+      ? discrete
+      : Boolean(
+          actionKey &&
+            (actionKey.startsWith('undo.clear') || actionKey === 'undo.formatBody'),
+        )
+  recordCurrentTabEdit(actionKey ?? 'undo.editBody', {
+    coalesceKey: isDiscrete ? undefined : (coalesceKey ?? 'body'),
+    discrete: isDiscrete,
+  })
 }
 
 function handleGrpcConfigChange(_payload: {
@@ -496,7 +603,7 @@ function handleGrpcConfigChange(_payload: {
   method: string
   callType: GrpcCallType
 }): void {
-  handleBodyDirty()
+  handleBodyDirty('undo.editBody', undefined, true)
 }
 
 function handleUpdateAssertions(next: AssertionSpec[]): void {
@@ -508,6 +615,7 @@ function handleUpdateAssertions(next: AssertionSpec[]): void {
     quickAssertionsByTab[tab.id] = next
     tabs.markTabDirty(tab.id, true)
   }
+  recordCurrentTabEdit('undo.editAssertions', { coalesceKey: 'assertions' })
 }
 
 async function handleSend(): Promise<void> {
@@ -593,6 +701,10 @@ async function handleSave(): Promise<void> {
     for (const item of tabs.tabs) {
       if (item.kind === 'saved_request' && item.workspaceId === workspace.activeWorkspaceId) {
         tabs.markTabDirty(item.id, false)
+        const snap = buildCurrentTabSnapshot(item.id)
+        if (snap) {
+          undoHistory.markTabSaved(item.id, snap)
+        }
       }
     }
     showToast('success', t('api.savedRequests'))
@@ -715,6 +827,12 @@ function handleKeyDown(event: KeyboardEvent): void {
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeyDown)
+  undoHistory.setQuickAssertionsHooks({
+    get: (tabId) => quickAssertionsByTab[tabId] ?? [],
+    set: (tabId, next) => {
+      quickAssertionsByTab[tabId] = next
+    },
+  })
   offTabsClosed = tabs.onTabsClosed((closedTabIds) => {
     for (const tabId of closedTabIds) {
       delete quickAssertionsByTab[tabId]
@@ -725,6 +843,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
   if (curlCopiedTimer) clearTimeout(curlCopiedTimer)
+  undoHistory.setQuickAssertionsHooks(null)
   workbench.setSaveToMockModalOpen(false)
   offTabsClosed?.()
   offTabsClosed = null
@@ -763,26 +882,24 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
     <template v-else>
       <!-- Top Unified Protocol & Request Bar -->
       <div class="request-bar">
-        <select
-          class="sm-select proto-select sm-mono"
-          :value="debugState.protocol"
+        <SmSelect
+          class="proto-select sm-mono"
+          :model-value="debugState.protocol"
+          :options="protocolOptions"
           :disabled="isWsActive"
-          @change="handleProtocolChange(($event.target as HTMLSelectElement).value as ProtocolKind)"
-        >
-          <option v-for="p in PROTOCOLS" :key="p.value" :value="p.value">
-            {{ t(p.labelKey) }}
-          </option>
-        </select>
+          :menu-min-width="124"
+          @change="handleProtocolChange($event as ProtocolKind)"
+        />
 
-        <select
+        <SmSelect
           v-if="debugState.protocol === 'http' || debugState.protocol === 'sse'"
-          class="sm-select method-select sm-mono"
-          :value="debugState.method"
+          class="method-select sm-mono"
+          :model-value="debugState.method"
+          :options="httpMethodOptions"
           :disabled="debugState.protocol === 'sse' && debugState.running"
-          @change="handleMethodChange(($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="m in HTTP_METHODS" :key="m" :value="m">{{ m }}</option>
-        </select>
+          :menu-min-width="112"
+          @change="handleMethodChange($event)"
+        />
 
         <VarInput
           input-class="sm-input sm-mono url-input"
@@ -794,6 +911,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               : t('api.urlPlaceholder')
           "
           :interface-vars="extractVarNames"
+          scene="outbound_request"
           @update:model-value="handleUrlInput"
           @enter="debugState.protocol === 'websocket' ? handleConnectWs() : handleSend()"
         />
@@ -896,7 +1014,8 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
 
         <button
           type="button"
-          class="sm-btn"
+          class="sm-btn save-btn"
+          :class="{ 'save-btn--quick': activeTab.kind === 'quick_request' }"
           :disabled="requests.saving"
           :title="`${t('api.save')} (${saveShortcut})`"
           @click="handleSave"
@@ -915,7 +1034,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
 
         <button
           type="button"
-          class="sm-btn sm-btn--ghost"
+          class="sm-btn sm-btn--ghost copy-curl-btn"
           :title="t('api.copyCurl')"
           @click="handleCopyCurl"
         >
@@ -1072,31 +1191,37 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
           <div class="request-tab-body sm-scroll">
             <div v-if="activeSubTab === 'params'" class="params-tab-wrap">
               <div v-if="debugState.pathParams.length > 0" class="params-section">
-                <div class="params-section-header">
-                  <span class="params-section-title">{{ t('api.pathParamsTitle') }}</span>
-                  <span class="params-section-hint">{{ t('api.pathVarHint') }}</span>
-                </div>
                 <KvTableEditor
                   :model-value="debugState.pathParams"
                   :show-description="true"
                   :show-secret-hint="true"
                   :interface-vars="extractVarNames"
+                  scene="outbound_request"
+                  @clear="pendingDiscreteLabelKey = 'undo.clearPathParams'"
                   @update:model-value="handlePathParamsUpdate"
-                />
+                >
+                  <template #toolbar-left>
+                    <span class="params-section-title">{{ t('api.pathParamsTitle') }}</span>
+                    <span class="params-section-hint">{{ t('api.pathVarHint') }}</span>
+                  </template>
+                </KvTableEditor>
               </div>
 
               <div class="params-section">
-                <div v-if="debugState.pathParams.length > 0" class="params-section-header">
-                  <span class="params-section-title">{{ t('api.queryParamsTitle') }}</span>
-                </div>
                 <KvTableEditor
                   :model-value="debugState.params"
                   :show-description="true"
                   :show-secret-hint="true"
                   :allow-bulk-edit="true"
                   :interface-vars="extractVarNames"
+                  scene="outbound_request"
+                  @clear="pendingDiscreteLabelKey = 'undo.clearParams'"
                   @update:model-value="handleParamsUpdate"
-                />
+                >
+                  <template #toolbar-left>
+                    <span class="params-section-title">{{ t('api.queryParamsTitle') }}</span>
+                  </template>
+                </KvTableEditor>
               </div>
             </div>
 
@@ -1105,6 +1230,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
               :model-value="debugState.headers"
               :auto-headers="autoHeaders"
               :interface-vars="extractVarNames"
+              @clear="pendingDiscreteLabelKey = 'undo.clearHeaders'"
               @update:model-value="handleHeadersUpdate"
               @toggle-auto-header="handleToggleAutoHeader"
               @jump-to-auth="activeSubTab = 'auth'"
@@ -1272,12 +1398,33 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
 }
 
 .mock-fill-btn {
+  min-width: 128px;
+  justify-content: flex-start;
   flex-shrink: 0;
 }
 
 .send-btn {
   height: 30px;
+  min-width: 84px;
   padding: 0 14px;
+  justify-content: flex-start;
+  flex-shrink: 0;
+}
+
+.save-btn {
+  min-width: 74px;
+  justify-content: flex-start;
+  flex-shrink: 0;
+}
+
+.save-btn--quick {
+  min-width: 124px;
+}
+
+.copy-curl-btn {
+  min-width: 108px;
+  justify-content: flex-start;
+  flex-shrink: 0;
 }
 
 .ws-conn-pill {
@@ -1445,17 +1592,20 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   gap: 10px;
 }
 
+.params-tab-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .params-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.params-section-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.params-section:last-child {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .params-section-title {

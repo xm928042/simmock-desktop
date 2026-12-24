@@ -25,6 +25,13 @@ import {
 } from '../utils/requestTree.ts'
 import { useWorkspaceStore } from './workspace.ts'
 
+export interface RequestTreeSnapshot {
+  requests: SavedRequestSpec[]
+  directories: string[]
+  dirtyContentRequestIds: string[]
+  treeRenamedNames: Array<[string, string]>
+}
+
 let requestIdSeq = 1
 
 function generateRequestId(): string {
@@ -112,6 +119,33 @@ export const useRequestsStore = defineStore('requests', () => {
 
   function clearError(): void {
     lastError.value = null
+  }
+
+  function captureTreeSnapshot(): RequestTreeSnapshot {
+    return {
+      requests: cloneValue(draftRequests.value),
+      directories: [...draftDirectories.value],
+      dirtyContentRequestIds: Array.from(dirtyContentRequestIds),
+      treeRenamedNames: Array.from(treeRenamedNames.entries()),
+    }
+  }
+
+  function restoreTreeSnapshot(snap: RequestTreeSnapshot): void {
+    draftRequests.value = cloneValue(snap.requests)
+    draftDirectories.value = [...snap.directories]
+    dirtyContentRequestIds.clear()
+    for (const id of snap.dirtyContentRequestIds) {
+      dirtyContentRequestIds.add(id)
+    }
+    treeRenamedNames.clear()
+    for (const [id, name] of snap.treeRenamedNames) {
+      treeRenamedNames.set(id, name)
+    }
+    bumpEditSeq()
+  }
+
+  function clearContentDirty(requestId: string): void {
+    dirtyContentRequestIds.delete(requestId)
   }
 
   function resetForWorkspace(): void {
@@ -896,6 +930,9 @@ export const useRequestsStore = defineStore('requests', () => {
     deleteDirectoryWithRequests,
     deleteRootRequests,
     copyFromMockApis,
+    captureTreeSnapshot,
+    restoreTreeSnapshot,
+    clearContentDirty,
     persistTreeStructure,
     saveRequests,
   }

@@ -154,7 +154,7 @@ export const HOST_IPC_COMMANDS = {
   secretDelete: 'secret_delete',
   secretListKeys: 'secret_list_keys',
   secretHas: 'secret_has',
-  // Platform, Window, Dialog & Tray (8)
+  // Platform, Window, Dialog & Tray (9)
   getPlatformInfo: 'get_platform_info',
   setWindowThemeBg: 'set_window_theme_bg',
   openLogsDir: 'open_logs_dir',
@@ -163,6 +163,7 @@ export const HOST_IPC_COMMANDS = {
   saveFile: 'save_file',
   updateTrayServices: 'update_tray_services',
   setCloseBehavior: 'set_close_behavior',
+  setAppLocale: 'set_app_locale',
 } as const
 
 export interface HostChannelHandle<T> {
@@ -2129,6 +2130,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成闭区间 [min, max] 内的随机整数',
             description_en: 'Generates a random integer within the inclusive range [min, max]',
             example: '${random_int(min, max)}',
+            default_args: '1, 100',
           },
           {
             name: 'random_float',
@@ -2138,6 +2140,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成区间 [min, max] 内的随机浮点数',
             description_en: 'Generates a random floating-point number within [min, max]',
             example: '${random_float(min, max)}',
+            default_args: '0, 1',
           },
           {
             name: 'random_str',
@@ -2147,6 +2150,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成指定长度的字母数字随机字符串',
             description_en: 'Generates an alphanumeric random string of the specified length',
             example: '${random_str(length)}',
+            default_args: '8',
           },
           {
             name: 'random_bool',
@@ -2165,6 +2169,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '从非空数组中随机选取一个元素',
             description_en: 'Picks one random element from a non-empty array',
             example: '${random_choice(items)}',
+            default_args: "['a', 'b']",
           },
           {
             name: 'uuid',
@@ -2228,6 +2233,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '将 Unix 秒级时间戳按指定 strftime 格式格式化为 UTC 字符串',
             description_en: 'Formats a Unix epoch timestamp using strftime',
             example: '${date_format(ts, fmt)}',
+            default_args: "now(), '%Y-%m-%d'",
           },
           {
             name: 'md5',
@@ -2237,6 +2243,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '计算字符串的小写十六进制 MD5 摘要',
             description_en: 'Computes the lowercase hexadecimal MD5 digest of a string',
             example: '${md5(str)}',
+            default_args: "'hello'",
           },
           {
             name: 'sha256',
@@ -2246,6 +2253,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '计算字符串的小写十六进制 SHA-256 摘要',
             description_en: 'Computes the lowercase hexadecimal SHA-256 digest of a string',
             example: '${sha256(str)}',
+            default_args: "'hello'",
           },
           {
             name: 'base64_encode',
@@ -2255,6 +2263,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '将 UTF-8 字符串编码为标准 Base64 字符串',
             description_en: 'Encodes a UTF-8 string into standard Base64',
             example: '${base64_encode(str)}',
+            default_args: "'hello'",
           },
           {
             name: 'url_encode',
@@ -2264,6 +2273,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '按 RFC 3986 对字符串执行全量百分号编码',
             description_en: 'Percent-encodes reserved URL characters according to RFC 3986',
             example: '${url_encode(str)}',
+            default_args: "'hello world'",
           },
           {
             name: 'default',
@@ -2273,6 +2283,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '当值未定义或为 null 时返回兜底值 fallback',
             description_en: 'Returns fallback when the value is undefined or null',
             example: '${default(val, fallback)}',
+            default_args: "vars.global.key, 'fallback'",
           },
           {
             name: 'json_dumps',
@@ -2282,6 +2293,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '将任意 JSON 值序列化为紧凑 JSON 字符串',
             description_en: 'Serializes any value into a compact JSON string',
             example: '${json_dumps(val)}',
+            default_args: "{'a': 1}",
           },
           {
             name: 'faker.name',
@@ -2318,6 +2330,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成 11 位中国大陆手机号（仅 zh_CN 语种）',
             description_en: 'Generate an 11-digit mainland China mobile number (zh_CN only)',
             example: '${faker.mobile(operator?)}',
+            cn_only: true,
           },
           {
             name: 'faker.id_card_cn',
@@ -2327,6 +2340,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成符合 GB11643 校验位的 18 位中国大陆身份证号（仅 zh_CN 语种）',
             description_en: 'Generate an 18-character mainland China ID card number (zh_CN only)',
             example: '${faker.id_card_cn()}',
+            cn_only: true,
           },
           {
             name: 'faker.bank_card_cn',
@@ -2336,6 +2350,7 @@ export function createBrowserDemoTransport(): HostTransport {
             description: '生成符合 Luhn 校验位的银联银行卡号（仅 zh_CN 语种）',
             description_en: 'Generate a UnionPay bank card number passing Luhn checksum (zh_CN only)',
             example: '${faker.bank_card_cn(length?)}',
+            cn_only: true,
           },
           {
             name: 'faker.uuid',
@@ -2863,6 +2878,7 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.openLogsDir:
       case HOST_IPC_COMMANDS.updateTrayServices:
       case HOST_IPC_COMMANDS.setCloseBehavior:
+      case HOST_IPC_COMMANDS.setAppLocale:
         return undefined
 
       case HOST_IPC_COMMANDS.pickFolder:
@@ -3464,6 +3480,10 @@ export class HostClient {
 
   setCloseBehavior(minimizeToTray: boolean): Promise<void> {
     return this.invoke<void>(HOST_IPC_COMMANDS.setCloseBehavior, { minimizeToTray })
+  }
+
+  setAppLocale(locale: 'zh-CN' | 'en-US'): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.setAppLocale, { locale })
   }
 
   // ---------------------------------------------------------------------------

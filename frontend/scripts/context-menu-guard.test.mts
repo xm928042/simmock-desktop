@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   ALLOW_NATIVE_CONTEXT_MENU_ATTR,
+  computeFloatingMenuPosition,
   handleGlobalContextMenu,
   hasAllowNativeContextMenuAttr,
   installGlobalContextMenuGuard,
@@ -123,4 +124,75 @@ test('App.vue installs and disposes global context menu guard and MonacoTemplate
     'utf8',
   )
   assert.match(monacoSource, /contextmenu\s*:\s*false/)
+  const scrollbarBlock = /scrollbar\s*:\s*\{([^}]*)\}/.exec(monacoSource)?.[1] ?? ''
+  assert.match(
+    scrollbarBlock,
+    /alwaysConsumeMouseWheel\s*:\s*false\b/,
+    'Expected MonacoTemplateEditor to release mouse wheel when editor cannot scroll',
+  )
+})
+
+test('computeFloatingMenuPosition handles downward placement, clamping, flipping, and narrow viewports', () => {
+  assert.deepEqual(
+    computeFloatingMenuPosition(
+      { left: 100, top: 80, bottom: 80 },
+      { menuWidth: 160, menuHeight: 184, viewportWidth: 1024, viewportHeight: 768 },
+    ),
+    { top: 80, left: 100 },
+  )
+
+  assert.deepEqual(
+    computeFloatingMenuPosition(
+      { left: 100, top: 80, bottom: 100 },
+      { menuWidth: 160, menuHeight: 120, viewportWidth: 1024, viewportHeight: 768, gap: 4 },
+    ),
+    { top: 104, left: 100 },
+  )
+
+  assert.deepEqual(
+    computeFloatingMenuPosition(
+      { left: 950, top: 120, bottom: 140 },
+      { menuWidth: 160, menuHeight: 184, viewportWidth: 1024, viewportHeight: 768, gap: 4 },
+    ),
+    { top: 144, left: 852 },
+  )
+
+  assert.deepEqual(
+    computeFloatingMenuPosition(
+      { left: 200, top: 700, bottom: 720 },
+      { menuWidth: 160, menuHeight: 184, viewportWidth: 1024, viewportHeight: 768, gap: 4 },
+    ),
+    { top: 512, left: 200 },
+  )
+
+  assert.deepEqual(
+    computeFloatingMenuPosition(
+      { left: 2, top: 50, bottom: 50 },
+      { menuWidth: 160, menuHeight: 184, viewportWidth: 120, viewportHeight: 120 },
+    ),
+    { top: 8, left: 8 },
+  )
+})
+
+test('RequestCollectionSidebar binds context menus matching row action menus and guards Ctrl+Click drag', () => {
+  const sidebarSource = fs.readFileSync(
+    path.join(frontendRoot, 'src', 'components', 'workbench', 'RequestCollectionSidebar.vue'),
+    'utf8',
+  )
+  assert.match(
+    sidebarSource,
+    /data-tree-kind="dir"[\s\S]*?@contextmenu\.prevent="openDirContextMenu\(row\.dirPath,\s*false,\s*\$event\)"/,
+  )
+  assert.match(
+    sidebarSource,
+    /data-tree-kind="root-group"[\s\S]*?@contextmenu\.prevent="openDirContextMenu\('',\s*true,\s*\$event\)"/,
+  )
+  assert.match(
+    sidebarSource,
+    /data-tree-kind="request"[\s\S]*?@contextmenu\.prevent="openRequestContextMenu\(row\.request,\s*\$event\)"/,
+  )
+  assert.match(
+    sidebarSource,
+    /function\s+startRowPointerDrag\([\s\S]*?event\.button\s*!==\s*0\s*\|\|\s*event\.ctrlKey\s*\|\|/,
+  )
 })

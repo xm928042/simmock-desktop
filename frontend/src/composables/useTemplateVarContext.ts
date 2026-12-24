@@ -4,10 +4,11 @@ import { useWorkspaceStore } from '../stores/workspace.ts'
 import type { FunctionMeta } from '../utils/fnText.ts'
 import { getCachedTemplateFunctions, loadTemplateFunctionCatalog } from '../utils/templateCatalog.ts'
 import { collectWorkspaceVarCatalog } from '../utils/varContext.ts'
-import type { VarSuggestContext, VarSuggestMode } from '../utils/varSuggest.ts'
+import type { VarSuggestContext, VarSuggestMode, VarSuggestScene } from '../utils/varSuggest.ts'
 
 export interface UseTemplateVarContextOptions {
   mode?: () => VarSuggestMode
+  scene?: () => VarSuggestScene | undefined
   interfaceVars?: () => string[]
   apiKey?: () => string | null
 }
@@ -48,6 +49,7 @@ export function useTemplateVarContext(options: UseTemplateVarContextOptions = {}
 
   const suggestContext = computed<VarSuggestContext>(() => ({
     mode: options.mode?.() ?? 'request',
+    scene: options.scene?.(),
     envVars: varCatalog.value.envVars,
     globalVars: varCatalog.value.globalVars,
     interfaceVars: varCatalog.value.interfaceVars,

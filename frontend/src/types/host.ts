@@ -733,6 +733,8 @@ export interface TemplateFunctionMeta {
   description: string
   description_en?: string
   example: string
+  cn_only?: boolean
+  default_args?: string | null
 }
 
 export interface TemplatePreviewRequest {

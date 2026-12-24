@@ -48,6 +48,8 @@ import { openTrafficItemInApiCaller } from '../../utils/apiCallerLaunch.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
+import { protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 import {
   buildStubFromTraffic,
   buildTrafficCurl,
@@ -73,6 +75,38 @@ const sourceMode = ref<TrafficSourceMode>('live')
 const protocolFilter = ref<ProtocolKind | 'all'>('all')
 const sourceFilter = ref<MockMatchSource | 'all'>('all')
 const statusFilter = ref<TrafficStatusGroup>('all')
+
+const protocolFilterOptions = computed<SmSelectOption[]>(() => [
+  { value: 'all', label: t('traffic.filterAllProtocols') },
+  { value: 'http', label: t('api.protocolHttp'), tone: protocolTone('http') },
+  { value: 'graphql', label: t('api.protocolGraphql'), tone: protocolTone('graphql') },
+  { value: 'sse', label: t('api.protocolSse'), tone: protocolTone('sse') },
+  { value: 'websocket', label: t('api.protocolWebsocket'), tone: protocolTone('websocket') },
+  { value: 'grpc', label: t('api.protocolGrpc'), tone: protocolTone('grpc') },
+])
+
+const sourceFilterOptions = computed<SmSelectOption[]>(() => [
+  { value: 'all', label: t('traffic.filterAllSources') },
+  { value: 'stub', label: t('workbench.trafficSourceStub') },
+  { value: 'proxy', label: t('workbench.trafficSourceProxy') },
+  { value: 'miss', label: t('workbench.trafficSourceMiss') },
+])
+
+const statusFilterOptions = computed<SmSelectOption[]>(() => [
+  { value: 'all', label: t('traffic.filterAllStatuses') },
+  { value: '2xx', label: t('traffic.filterStatus2xx'), tone: 'success' },
+  { value: '3xx', label: t('traffic.filterStatus3xx'), tone: 'accent' },
+  { value: '4xx', label: t('traffic.filterStatus4xx'), tone: 'warning' },
+  { value: '5xx', label: t('traffic.filterStatus5xx'), tone: 'danger' },
+])
+
+const expectedSourceOptions = computed<SmSelectOption[]>(() => [
+  ...(matchedApi.value?.examples ?? []).map((stub, idx) => ({
+    value: `stub:${idx}`,
+    label: `Stub: ${stub.name} (${stub.status_code})`,
+  })),
+  { value: '__manual__', label: t('traffic.schemaDiffManualJson') },
+])
 const searchQuery = ref('')
 
 const selectedItemId = ref<string | null>(null)
@@ -980,41 +1014,32 @@ onBeforeUnmount(() => {
 
     <!-- Four-Dimensional Filter Bar -->
     <div class="sm-traffic-filters">
-      <select
-        v-model="protocolFilter"
-        class="sm-select sm-traffic-filter-select"
+      <SmSelect
+        class="sm-traffic-filter-select"
+        :model-value="protocolFilter"
+        :options="protocolFilterOptions"
         :aria-label="t('traffic.filterAllProtocols')"
-      >
-        <option value="all">{{ t('traffic.filterAllProtocols') }}</option>
-        <option value="http">{{ t('api.protocolHttp') }}</option>
-        <option value="graphql">{{ t('api.protocolGraphql') }}</option>
-        <option value="sse">{{ t('api.protocolSse') }}</option>
-        <option value="websocket">{{ t('api.protocolWebsocket') }}</option>
-        <option value="grpc">{{ t('api.protocolGrpc') }}</option>
-      </select>
+        :menu-min-width="136"
+        @change="protocolFilter = $event as ProtocolKind | 'all'"
+      />
 
-      <select
-        v-model="sourceFilter"
-        class="sm-select sm-traffic-filter-select"
+      <SmSelect
+        class="sm-traffic-filter-select"
+        :model-value="sourceFilter"
+        :options="sourceFilterOptions"
         :aria-label="t('traffic.filterAllSources')"
-      >
-        <option value="all">{{ t('traffic.filterAllSources') }}</option>
-        <option value="stub">{{ t('workbench.trafficSourceStub') }}</option>
-        <option value="proxy">{{ t('workbench.trafficSourceProxy') }}</option>
-        <option value="miss">{{ t('workbench.trafficSourceMiss') }}</option>
-      </select>
+        :menu-min-width="136"
+        @change="sourceFilter = $event as MockMatchSource | 'all'"
+      />
 
-      <select
-        v-model="statusFilter"
-        class="sm-select sm-traffic-filter-select"
+      <SmSelect
+        class="sm-traffic-filter-select"
+        :model-value="statusFilter"
+        :options="statusFilterOptions"
         :aria-label="t('traffic.filterAllStatuses')"
-      >
-        <option value="all">{{ t('traffic.filterAllStatuses') }}</option>
-        <option value="2xx">{{ t('traffic.filterStatus2xx') }}</option>
-        <option value="3xx">{{ t('traffic.filterStatus3xx') }}</option>
-        <option value="4xx">{{ t('traffic.filterStatus4xx') }}</option>
-        <option value="5xx">{{ t('traffic.filterStatus5xx') }}</option>
-      </select>
+        :menu-min-width="128"
+        @change="statusFilter = $event as TrafficStatusGroup"
+      />
 
       <div class="sm-traffic-search-wrap">
         <Search :size="12" class="sm-traffic-search-icon" />
@@ -1528,16 +1553,12 @@ onBeforeUnmount(() => {
                   <div class="sm-traffic-diff-controls">
                     <label class="sm-field sm-traffic-diff-source">
                       <span class="sm-field-label">{{ t('traffic.schemaDiffExpectedSource') }}</span>
-                      <select v-model="expectedSourceKey" class="sm-select sm-traffic-filter-select">
-                        <option
-                          v-for="(stub, idx) in matchedApi?.examples ?? []"
-                          :key="idx"
-                          :value="`stub:${idx}`"
-                        >
-                          Stub: {{ stub.name }} ({{ stub.status_code }})
-                        </option>
-                        <option value="__manual__">{{ t('traffic.schemaDiffManualJson') }}</option>
-                      </select>
+                      <SmSelect
+                        v-model="expectedSourceKey"
+                        class="sm-traffic-filter-select"
+                        :options="expectedSourceOptions"
+                        :menu-min-width="220"
+                      />
                     </label>
 
                     <label class="sm-checkbox-label">

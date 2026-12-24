@@ -16,7 +16,7 @@ use simmock_runner::{
 };
 use tauri::ipc::Channel;
 use tauri::window::Color;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, Theme};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
@@ -98,6 +98,12 @@ pub struct TemplateFunctionMeta {
     pub description_en: String,
     /// Example template expression.
     pub example: String,
+    /// Whether this Faker method is restricted to the `zh_CN` locale.
+    #[serde(default)]
+    pub cn_only: bool,
+    /// Safe runnable default argument list inserted by autocomplete (e.g. `"1, 100"`).
+    #[serde(default)]
+    pub default_args: Option<String>,
 }
 
 /// Builds the authoritative template function + Faker method catalog from `simmock-core`.
@@ -115,6 +121,8 @@ pub fn collect_template_function_catalog() -> Vec<TemplateFunctionMeta> {
             description: doc.description_zh.to_string(),
             description_en: doc.description_en.to_string(),
             example: format!("${{{}}}", doc.signature),
+            cn_only: false,
+            default_args: doc.default_args.map(str::to_owned),
         });
     }
 
@@ -138,6 +146,8 @@ pub fn collect_template_function_catalog() -> Vec<TemplateFunctionMeta> {
             description,
             description_en,
             example: format!("${{faker.{}}}", doc.signature),
+            cn_only: doc.cn_only,
+            default_args: None,
         });
     }
 
@@ -218,6 +228,14 @@ pub fn theme_background_rgb(theme: &str) -> (u8, u8, u8) {
         (23, 24, 27) // #17181b
     } else {
         (248, 250, 252) // #f8fafc
+    }
+}
+
+pub fn theme_window_appearance(theme: &str) -> Theme {
+    if theme == "dark" {
+        Theme::Dark
+    } else {
+        Theme::Light
     }
 }
 
@@ -1141,7 +1159,14 @@ pub fn get_platform_info(vault: State<'_, KeyringVault>) -> Result<PlatformInfo,
 #[tauri::command]
 pub async fn set_window_theme_bg(app: AppHandle, theme: String) -> Result<(), DesktopHostError> {
     let (r, g, b) = theme_background_rgb(&theme);
+    let appearance = theme_window_appearance(&theme);
     if let Some(win) = app.get_webview_window("main") {
+        win.set_theme(Some(appearance)).map_err(|e| {
+            DesktopHostError::internal(
+                format!("设置窗口外观主题失败：{e}"),
+                format!("Failed to set window appearance theme: {e}"),
+            )
+        })?;
         win.set_background_color(Some(Color(r, g, b, 255)))
             .map_err(|e| {
                 DesktopHostError::internal(
@@ -1260,6 +1285,28 @@ pub fn set_close_behavior(
     Ok(())
 }
 
+#[tauri::command]
+pub fn set_app_locale(
+    app: AppHandle,
+    tray: State<'_, TrayState>,
+    locale: String,
+) -> Result<(), DesktopHostError> {
+    let parsed = crate::menu::UiLocale::parse(&locale);
+    crate::menu::apply_app_menu(&app, parsed).map_err(|e| {
+        DesktopHostError::internal(
+            format!("更新应用菜单语言失败：{e}"),
+            format!("Failed to update application menu locale: {e}"),
+        )
+    })?;
+    tray.set_locale(Some(&app), parsed).map_err(|e| {
+        DesktopHostError::internal(
+            format!("更新系统托盘语言失败：{e}"),
+            format!("Failed to update system tray locale: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1268,6 +1315,8 @@ mod tests {
     fn theme_colors_match_master_spec() {
         assert_eq!(theme_background_rgb("light"), (248, 250, 252)); // #f8fafc
         assert_eq!(theme_background_rgb("dark"), (23, 24, 27)); // #17181b
+        assert_eq!(theme_window_appearance("dark"), Theme::Dark);
+        assert_eq!(theme_window_appearance("light"), Theme::Light);
     }
 
     #[test]
@@ -1386,5 +1435,19 @@ mod tests {
         assert!(names.contains("random_int"));
         assert!(names.contains("faker.id_card_cn"));
         assert!(names.contains("faker.name"));
+
+        let by_name: std::collections::HashMap<&str, &TemplateFunctionMeta> =
+            catalog.iter().map(|i| (i.name.as_str(), i)).collect();
+        assert_eq!(
+            by_name["random_int"].default_args.as_deref(),
+            Some("1, 100")
+        );
+        assert_eq!(
+            by_name["random_float"].default_args.as_deref(),
+            Some("0, 1")
+        );
+        assert!(by_name["faker.id_card_cn"].cn_only);
+        assert!(!by_name["faker.name"].cn_only);
+        assert!(!by_name["random_int"].cn_only);
     }
 }

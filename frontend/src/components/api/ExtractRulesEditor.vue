@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, nextTick, ref } from 'vue'
 import { CheckCircle2, Info, Lock, Plus, Trash2, XCircle } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
 import type { ExtractedVarOutcome, RequestExtractRuleSpec } from '../../types/host.ts'
@@ -33,6 +34,40 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 
+let extractIdSeq = 0
+function createExtractRuleId(): string {
+  return `ext-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++extractIdSeq}`}`
+}
+
+const tableWrapRef = ref<HTMLElement | null>(null)
+const draftRuleId = ref(createExtractRuleId())
+const draftSaveAsSecret = ref(false)
+
+interface DisplayExtractRule {
+  rule: RequestExtractRuleSpec
+  index: number
+  isDraft: boolean
+}
+
+const displayRules = computed<DisplayExtractRule[]>(() => [
+  ...props.modelValue.map((rule, index) => ({
+    rule,
+    index,
+    isDraft: false,
+  })),
+  {
+    rule: {
+      id: draftRuleId.value,
+      enabled: false,
+      variable_name: '',
+      source: '',
+      save_as_secret: draftSaveAsSecret.value,
+    },
+    index: props.modelValue.length,
+    isDraft: true,
+  },
+])
+
 function cloneRules(): RequestExtractRuleSpec[] {
   return props.modelValue.map((r) => ({ ...r }))
 }
@@ -40,21 +75,71 @@ function cloneRules(): RequestExtractRuleSpec[] {
 function addRule(): void {
   const next = cloneRules()
   next.push({
-    id: `ext-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${next.length}`}`,
-    enabled: true,
+    id: createExtractRuleId(),
+    enabled: false,
     variable_name: '',
-    source: 'body:$.data.token',
+    source: '',
     save_as_secret: false,
   })
   emit('update:modelValue', next)
+  void nextTick(() => {
+    const wrap = tableWrapRef.value
+    if (!wrap) return
+    wrap.scrollTop = wrap.scrollHeight
+  })
 }
 
 function updateRule(index: number, patch: Partial<RequestExtractRuleSpec>): void {
   const next = cloneRules()
   const current = next[index]
   if (!current) return
-  next[index] = { ...current, ...patch }
+  const wasEmpty = !current.variable_name && !current.source
+  const hasContent =
+    (patch.variable_name?.length ?? 0) > 0 || (patch.source?.length ?? 0) > 0
+  const updated: RequestExtractRuleSpec = { ...current, ...patch }
+  if (wasEmpty && !current.enabled && hasContent && patch.enabled === undefined) {
+    updated.enabled = true
+  }
+  next[index] = updated
   emit('update:modelValue', next)
+}
+
+function handleRulePatch(
+  item: DisplayExtractRule,
+  patch: Partial<RequestExtractRuleSpec>,
+): void {
+  if (!item.isDraft) {
+    updateRule(item.index, patch)
+    return
+  }
+  const hasContent =
+    (patch.variable_name?.length ?? 0) > 0 || (patch.source?.length ?? 0) > 0
+  if (!hasContent) {
+    if (patch.save_as_secret !== undefined) {
+      draftSaveAsSecret.value = patch.save_as_secret
+    }
+    return
+  }
+  const promoted: RequestExtractRuleSpec = {
+    id: draftRuleId.value,
+    enabled: true,
+    variable_name: patch.variable_name ?? '',
+    source: patch.source ?? '',
+    save_as_secret: patch.save_as_secret ?? draftSaveAsSecret.value,
+  }
+  draftRuleId.value = createExtractRuleId()
+  draftSaveAsSecret.value = false
+  emit('update:modelValue', [...cloneRules(), promoted])
+  void nextTick(() => {
+    const wrap = tableWrapRef.value
+    if (!wrap) return
+    const draftEl = wrap.querySelector<HTMLTableRowElement>('tbody tr.extract-draft-row')
+    if (draftEl) {
+      draftEl.scrollIntoView({ block: 'nearest' })
+    } else {
+      wrap.scrollTop = wrap.scrollHeight
+    }
+  })
 }
 
 function removeRule(index: number): void {
@@ -66,11 +151,6 @@ function removeRule(index: number): void {
 
 <template>
   <div class="extract-editor">
-    <div class="sm-alert sm-alert--info extract-hint" role="status">
-      <Info :size="14" class="hint-icon" />
-      <span>{{ t('api.extractDesc') }}</span>
-    </div>
-
     <div v-if="!envSlug" class="sm-alert sm-alert--warning extract-hint" role="status">
       <Info :size="14" class="hint-icon" />
       <span>{{ t('api.extractNoEnvWarn') }}</span>
@@ -84,76 +164,84 @@ function removeRule(index: number): void {
       </button>
     </div>
 
-    <div v-if="modelValue.length === 0" class="empty-muted extract-empty">
-      {{ t('api.extractEmpty') }}
-    </div>
-
-    <table v-else class="sm-table extract-table">
-      <thead>
-        <tr>
-          <th class="col-check" />
-          <th>{{ t('api.extractVarName') }}</th>
-          <th>{{ t('api.extractSource') }}</th>
-          <th class="col-secret">{{ t('api.extractSecret') }}</th>
-          <th class="col-ops" />
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="(rule, idx) in modelValue" :key="idx">
-          <td class="col-check">
-            <input
-              type="checkbox"
-              class="sm-checkbox"
-              :checked="rule.enabled"
-              :aria-label="t('api.extractVarName')"
-              @change="updateRule(idx, { enabled: ($event.target as HTMLInputElement).checked })"
-            />
-          </td>
-          <td>
-            <input
-              type="text"
-              class="sm-input sm-mono cell-input"
-              :value="rule.variable_name"
-              placeholder="AUTH_TOKEN"
-              @input="updateRule(idx, { variable_name: ($event.target as HTMLInputElement).value })"
-            />
-          </td>
-          <td>
-            <VarInput
-              input-class="sm-input sm-mono cell-input"
-              :model-value="rule.source"
-              :static-suggestions="EXTRACT_SOURCE_EXAMPLES"
-              :open-static-on-focus="true"
-              :template-suggest="false"
-              :placeholder="t('api.extractSourcePlaceholder')"
-              @update:model-value="updateRule(idx, { source: $event })"
-            />
-          </td>
-          <td class="col-secret">
-            <label class="secret-toggle" :title="t('api.extractSecret')">
+    <div ref="tableWrapRef" class="extract-table-wrap sm-scroll">
+      <table class="sm-table extract-table">
+        <thead>
+          <tr>
+            <th class="col-check" />
+            <th>{{ t('api.extractVarName') }}</th>
+            <th>{{ t('api.extractSource') }}</th>
+            <th class="col-secret">{{ t('api.extractSecret') }}</th>
+            <th class="col-ops" />
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="item in displayRules"
+            :key="item.rule.id"
+            :class="{
+              'is-disabled': !item.isDraft && !item.rule.enabled,
+              'extract-draft-row': item.isDraft,
+            }"
+          >
+            <td class="col-check">
               <input
                 type="checkbox"
                 class="sm-checkbox"
-                :checked="rule.save_as_secret"
-                @change="updateRule(idx, { save_as_secret: ($event.target as HTMLInputElement).checked })"
+                :class="{ 'extract-draft-check': item.isDraft }"
+                :checked="!item.isDraft && item.rule.enabled"
+                :disabled="item.isDraft"
+                :aria-label="t('api.extractVarName')"
+                @change="!item.isDraft && updateRule(item.index, { enabled: ($event.target as HTMLInputElement).checked })"
               />
-              <Lock :size="12" class="lock-icon" />
-            </label>
-          </td>
-          <td class="col-ops">
-            <button
-              type="button"
-              class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
-              :title="t('workbench.deleteRequest')"
-              :aria-label="t('workbench.deleteRequest')"
-              @click="removeRule(idx)"
-            >
-              <Trash2 :size="12" />
-            </button>
-          </td>
-        </tr>
-      </tbody>
-    </table>
+            </td>
+            <td>
+              <input
+                type="text"
+                class="sm-input sm-mono cell-input"
+                :value="item.rule.variable_name"
+                placeholder="AUTH_TOKEN"
+                @input="handleRulePatch(item, { variable_name: ($event.target as HTMLInputElement).value })"
+              />
+            </td>
+            <td>
+              <VarInput
+                input-class="sm-input sm-mono cell-input"
+                :model-value="item.rule.source"
+                :static-suggestions="EXTRACT_SOURCE_EXAMPLES"
+                :open-static-on-focus="true"
+                :template-suggest="false"
+                :placeholder="t('api.extractSourcePlaceholder')"
+                @update:model-value="handleRulePatch(item, { source: $event })"
+              />
+            </td>
+            <td class="col-secret">
+              <label class="secret-toggle" :title="t('api.extractSecret')">
+                <input
+                  type="checkbox"
+                  class="sm-checkbox"
+                  :checked="item.rule.save_as_secret"
+                  @change="handleRulePatch(item, { save_as_secret: ($event.target as HTMLInputElement).checked })"
+                />
+                <Lock :size="12" class="lock-icon" />
+              </label>
+            </td>
+            <td class="col-ops">
+              <button
+                v-if="!item.isDraft"
+                type="button"
+                class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
+                :title="t('api.extractDeleteRule')"
+                :aria-label="t('api.extractDeleteRule')"
+                @click="removeRule(item.index)"
+              >
+                <Trash2 :size="12" />
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
 
     <div v-if="outcomes.length > 0" class="extract-results">
       <div class="extract-results-title">{{ t('api.extractResultsTitle') }}</div>
@@ -220,13 +308,34 @@ function removeRule(index: number): void {
   color: var(--sm-wb-text-secondary);
 }
 
-.extract-empty {
-  padding: 16px;
-  border: 1px dashed var(--sm-wb-border);
-  border-radius: var(--sm-wb-radius-sm);
-  text-align: center;
-  font-size: 12px;
-  color: var(--sm-wb-text-muted);
+.extract-table-wrap {
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-md);
+  background: var(--sm-wb-panel);
+  overflow: auto;
+}
+
+.extract-table tr.is-disabled td {
+  opacity: 0.55;
+}
+
+.extract-draft-check {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.extract-draft-row :deep(.cell-input),
+.extract-draft-row .cell-input {
+  background: transparent;
+  border-color: var(--sm-wb-border-subtle);
+}
+
+.extract-draft-row:hover :deep(.cell-input),
+.extract-draft-row:hover .cell-input,
+.extract-draft-row:focus-within :deep(.cell-input),
+.extract-draft-row:focus-within .cell-input {
+  background: var(--sm-wb-input-bg);
+  border-color: var(--sm-wb-border);
 }
 
 .cell-input {

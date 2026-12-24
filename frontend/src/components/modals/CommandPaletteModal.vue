@@ -11,6 +11,7 @@ import {
   Languages,
   Play,
   Plus,
+  Redo2,
   RefreshCw,
   Search,
   Send,
@@ -19,6 +20,7 @@ import {
   Sliders,
   Square,
   SunMoon,
+  Undo2,
   X,
   Zap,
 } from 'lucide-vue-next'
@@ -26,6 +28,7 @@ import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
+import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentScope, ProtocolKind } from '../../types/host.ts'
@@ -55,6 +58,7 @@ const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
+const undoHistory = useUndoHistoryStore()
 
 const query = ref('')
 const activeIndex = ref(0)
@@ -131,6 +135,47 @@ const allCommands = computed<CommandEntry[]>(() => {
   }
 
   // 3. Actions
+  const undoOpts = {
+    activeTabId: tabs.activeTab?.id ?? null,
+    focusInSidebar: false,
+    translate: (k: string, params?: Record<string, string | number>) =>
+      params ? t(k, params) : t(k),
+  }
+  const nextUndo = undoHistory.getNextAction('undo', undoOpts)
+  const nextRedo = undoHistory.getNextAction('redo', undoOpts)
+  entries.push(
+    {
+      id: 'action:undo',
+      group: 'actions',
+      title: t('undo.undo'),
+      subtitle: nextUndo
+        ? t(nextUndo.labelKey, nextUndo.labelParams ?? {})
+        : t('undo.nothingToUndo'),
+      icon: Undo2,
+      keywords: `undo revert cancel 撤销 撤回 ${t('undo.undo')}`.toLowerCase(),
+      run: async () => {
+        if (nextUndo) {
+          await undoHistory.executeUndo(undoOpts)
+        }
+      },
+    },
+    {
+      id: 'action:redo',
+      group: 'actions',
+      title: t('undo.redo'),
+      subtitle: nextRedo
+        ? t(nextRedo.labelKey, nextRedo.labelParams ?? {})
+        : t('undo.nothingToRedo'),
+      icon: Redo2,
+      keywords: `redo restore 重做 恢复 ${t('undo.redo')}`.toLowerCase(),
+      run: async () => {
+        if (nextRedo) {
+          await undoHistory.executeRedo(undoOpts)
+        }
+      },
+    },
+  )
+
   if (wsId) {
     const running = Boolean(workspace.activeMockStatus?.running)
     entries.push({

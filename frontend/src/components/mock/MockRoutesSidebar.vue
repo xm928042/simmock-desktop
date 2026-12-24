@@ -26,6 +26,8 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { openMockRouteInApiCaller } from '../../utils/apiCallerLaunch.ts'
+import { protocolTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 
 type ProtocolFilter = 'all' | ProtocolKind
 
@@ -64,6 +66,19 @@ const protocolFilters: Array<{ id: ProtocolFilter; label: string }> = [
   { id: 'websocket', label: 'WS' },
   { id: 'grpc', label: 'gRPC' },
 ]
+
+const protocolFilterOptions = computed<SmSelectOption[]>(() =>
+  protocolFilters.map((pill) => ({
+    value: pill.id,
+    label: pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label,
+    tone:
+      pill.id === 'all'
+        ? undefined
+        : pill.id === 'http'
+          ? 'accent'
+          : protocolTone(pill.id),
+  })),
+)
 
 const protocolCreateOptions: Array<{ protocol: ProtocolKind; labelKey: string; badge: string }> = [
   { protocol: 'http', labelKey: 'api.protocolHttp', badge: 'GET' },
@@ -390,23 +405,41 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <div class="search-box">
-        <Search :size="13" class="search-icon" />
-        <input
-          v-model="searchQuery"
-          type="text"
-          class="search-input"
+      <div
+        class="search-box search-box--with-filter"
+        :class="{ 'is-disabled': !workspace.activeWorkspaceId }"
+      >
+        <SmSelect
+          class="search-proto-select"
+          :class="{ 'is-filtered': protocolFilter !== 'all' }"
+          :model-value="protocolFilter"
+          :options="protocolFilterOptions"
           :disabled="!workspace.activeWorkspaceId"
-          :placeholder="t('workbench.filterApisPlaceholder')"
+          :menu-min-width="104"
+          :aria-label="t('workbench.filterByProtocol')"
+          data-testid="mock-sidebar-protocol-filter"
+          @update:model-value="protocolFilter = $event as ProtocolFilter"
         />
-        <button
-          v-if="searchQuery"
-          type="button"
-          class="search-clear"
-          @click="searchQuery = ''"
-        >
-          <X :size="12" />
-        </button>
+        <span class="search-divider" aria-hidden="true" />
+        <div class="search-input-wrap">
+          <Search :size="12" class="search-icon" />
+          <input
+            v-model="searchQuery"
+            type="text"
+            class="search-input"
+            :class="{ 'has-value': Boolean(searchQuery) }"
+            :disabled="!workspace.activeWorkspaceId"
+            :placeholder="t('workbench.filterApisPlaceholder')"
+          />
+          <button
+            v-if="searchQuery"
+            type="button"
+            class="search-clear"
+            @click="searchQuery = ''"
+          >
+            <X :size="12" />
+          </button>
+        </div>
       </div>
 
       <div class="header-actions">
@@ -470,21 +503,6 @@ onBeforeUnmount(() => {
           @click="handleCommitNewDir"
         >
           {{ t('modals.create') }}
-        </button>
-      </div>
-
-      <!-- Protocol Filter Pills -->
-      <div class="proto-pills">
-        <button
-          v-for="pill in protocolFilters"
-          :key="pill.id"
-          type="button"
-          class="proto-pill"
-          :class="{ 'is-active': protocolFilter === pill.id }"
-          :disabled="!workspace.activeWorkspaceId"
-          @click="protocolFilter = pill.id"
-        >
-          {{ pill.id === 'all' ? t('workbench.allProtocolsShort') : pill.label }}
         </button>
       </div>
     </div>
@@ -772,6 +790,123 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
 }
 
+.search-box--with-filter {
+  height: 28px;
+  border-radius: var(--sm-wb-radius-sm);
+  border: 1px solid var(--sm-wb-border);
+  background: var(--sm-wb-input-bg);
+  overflow: hidden;
+  transition:
+    border-color var(--sm-wb-ease),
+    box-shadow var(--sm-wb-ease);
+}
+
+.search-box--with-filter:focus-within,
+.search-box--with-filter:has(.sm-select-trigger.is-open) {
+  border-color: var(--sm-wb-accent);
+  box-shadow: 0 0 0 2px var(--sm-wb-accent-soft);
+}
+
+.search-box--with-filter.is-disabled {
+  opacity: 0.65;
+}
+
+.search-box--with-filter .search-proto-select {
+  height: 100%;
+  width: auto;
+  min-width: 48px;
+  max-width: 68px;
+  padding: 0 4px 0 7px;
+  gap: 2px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sm-wb-text-secondary);
+  flex: 0 0 auto;
+}
+
+.search-box--with-filter .search-proto-select:hover:not(:disabled),
+.search-box--with-filter .search-proto-select.is-open {
+  border: none;
+  box-shadow: none;
+  outline: none;
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
+.search-box--with-filter .search-proto-select:focus-visible {
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+
+.search-box--with-filter .search-proto-select :deep(.sm-select-chevron) {
+  width: 11px;
+  height: 11px;
+}
+
+.search-divider {
+  width: 1px;
+  height: 14px;
+  flex: 0 0 auto;
+  background: var(--sm-wb-border);
+  pointer-events: none;
+}
+
+.search-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+}
+
+.search-box--with-filter .search-icon {
+  left: 6px;
+}
+
+.search-box--with-filter .search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0 6px 0 21px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-overflow: ellipsis;
+}
+
+.search-box--with-filter .search-input.has-value {
+  padding-right: 22px;
+}
+
+.search-box--with-filter .search-input:focus-visible {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+
+.search-box--with-filter .search-clear {
+  right: 4px;
+}
+
+@media (forced-colors: active) {
+  .search-box--with-filter:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+
+  .search-box--with-filter .search-input:focus-visible {
+    outline: none;
+    outline-offset: 0;
+  }
+}
+
 .header-actions {
   display: flex;
   align-items: center;
@@ -828,38 +963,6 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
   height: 26px;
   font-size: 12px;
-}
-
-.proto-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.proto-pill {
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--sm-wb-radius-pill);
-  border: 1px solid var(--sm-wb-border);
-  background: transparent;
-  color: var(--sm-wb-text-secondary);
-  font-size: 10.5px;
-  font-weight: 600;
-  transition:
-    background var(--sm-wb-ease),
-    color var(--sm-wb-ease),
-    border-color var(--sm-wb-ease);
-}
-
-.proto-pill:hover:not(:disabled) {
-  background: var(--sm-wb-hover);
-  color: var(--sm-wb-text);
-}
-
-.proto-pill.is-active {
-  background: var(--sm-wb-accent-soft);
-  border-color: var(--sm-wb-accent-border);
-  color: var(--sm-wb-accent);
 }
 
 .sidebar-tree {

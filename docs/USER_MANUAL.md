@@ -5,7 +5,7 @@
 1. **打开或新建 Git 友好工作区（Workspace）**：首次打开会自动初始化包含示例接口的本地工作区；也可点击顶栏工作区选择器新建或打开已有 Git 仓库目录。打开仅包含 `apis/` 的存量工作区时，原有路由全部归属「Mock 服务」，可在「API 调用」空状态按需新建或一键复制生成初始请求集合。
 2. **在「API 调用」进行日常联调**：左侧默认进入独立的 **API 调用**工作台，支持五协议（**HTTP / GraphQL / SSE / WebSocket / HTTP/2 gRPC**）请求调试、集合目录与本地历史记录（`集合 | 历史` 切换，持久化至应用私有 SQLite WAL，支持重放与存为集合）、环境变量替换、HTTP 断言、一键 **「填入本地 Mock 地址」**、在途请求 **「取消」** 以及升级版复制 cURL；请求草稿独立持久化至 `requests/`，保存时绝不修改 `apis/` 或重启运行中的 Mock 服务。
    - **完整请求编辑器**：`Params`（自动识别 URL 路径变量 `:id`/`{id}` + 查询参数批量编辑）、`Headers`（自动生成默认请求头 `SimMock-Request-Id`、`Host`、`User-Agent`、`Connection`、`Accept`、`Accept-Encoding`、`Cache-Control`、`Content-Length`、`Content-Type` 与 Auth 预览，支持显隐切换、单行开关、自定义同名覆盖划线提示，以及原生 Header 键名与按键名智能值联想下拉）、`Auth`（Bearer / Basic / API Key 与明文密钥风险提示）、`Body`（统一 10 模式下拉切换：`none / json / text / xml / html / javascript / raw / multipart / urlencoded / binary`，含文件选择上传）、`Assertions`、`Extract`（零 JS 沙箱声明式响应提取至本地环境或 OS 钥匙串）以及 `Settings`（超时、重定向、最大响应体积、自动解压、本机自签名 TLS 跳过校验）。
-   - **全工作台 `${...}` 变量与表达式自动联想**：URL、Headers、Params、Auth、Multipart、WebSocket、Assertions、Mock Rules、Step Pipeline、Data Bank SQL/Redis 参数、Scenario 与 Monaco 模板编辑器统一内置原生 `VarInput` / `VarTextArea` 自动联想与悬浮预览（动态拉取 `simmock-core` 全部 41 个内置函数 + 33 个 Faker 方法，共 74 条元数据）；输入 `${` 或光标置于 `${|}` 内即可联想当前激活环境变量、OS 钥匙串密钥名（仅键名脱敏展示，绝不暴露明文）、数据银行变量与接口提取变量，自动吞并右侧相邻 `}` 避免双右括号，并在候选展开时拦截 `Enter`/`Tab` 防止误发请求。
+   - **全工作台 `${...}` 变量与表达式自动联想（按场景精准收口）**：URL、Headers、Params、Auth（含 API Key 名称）、Multipart（含字段 Key）、WebSocket、Assertions、Mock Rules、Step Pipeline、Data Bank SQL/Redis 参数、Scenario 与 Monaco 模板编辑器统一内置基于单一真源引擎的 `VarInput` / `VarTextArea`（共享浮层与右上角 `{x}` 快捷入口）与悬浮预览（动态拉取 `simmock-core` 全部 41 个内置函数 + 33 个 Faker 方法，共 74 条元数据）；按场景真实运行时能力收口候选——**Mock JSON 响应体**开放全部能力、**主动发请求**隐藏无上下文的 `request.*`、**匹配条件**支持 `${vars.*}` + `${request.*}`（支持跨字段签名比对如 `${md5(request.body.id + vars.global.secret)}`）与确定性纯函数并屏蔽随机/`faker.*`/`http_*`、**断言**保留 `${vars.*}` 与确定性纯函数、**数据银行变量/步骤/压测**屏蔽 `request.*` 与 `http_*`（接口前后置步骤保留 `request.*`）；桌面端主动发请求同步注入 `vars.global.*` 与 `vars.interface.*` 子对象并兼容扁平 `vars.<key>`；报错信息附带具体字段位置、表达式及不可用原因；支持 12 语种 Faker 命名空间与常见别名（如 `faker_jp.` → `faker_ja.`、`faker_cn.` → `faker_zh.`、`faker_us.` → `faker_en_us.`）自动纠偏与 `cn_only` 过滤，带必填参内置函数补全自动填入经实测可执行的默认参数占位符并高亮选区；数据银行变量值支持受限递归展开（默认最多 3 层，环引用报错 `template.var_cycle_detected`），HTTP/GraphQL/SSE/WS/gRPC 请求头、Multipart Key、API Key 名称及 Mock 响应头均支持 `${...}` 动态 Key 渲染；输入 `${` 或光标置于 `${|}` 内即可联想当前激活环境变量、OS 钥匙串密钥名（仅键名脱敏展示，绝不暴露明文）、数据银行变量与接口提取变量，自动吞并右侧相邻 `}` 避免双右括号，并在候选展开时拦截 `Enter`/`Tab` 防止误发请求。
    - **响应检视器**：支持只读 Monaco 代码折叠/行号/`⌘F` 搜索与自动换行切换（大于 2 MiB 自动截断提示并引导下载）、`Preview`（图片 Blob 预览、严格 `sandbox=""` 隔离 HTML 预览与二进制下载卡片）、二进制安全 **「下载保存」**、`Cookies` 解析表以及 `gzip`/`br` 解压与重定向次数徽标。
    - **WebSocket / SSE 实时流交互调试**：WebSocket 支持顶栏 **「连接 / 断开连接」** 长连接会话管理、支持通过 `Headers` 配置握手请求头与 `Sec-WebSocket-Protocol` 子协议、编辑区直接 **「发送消息」**（`⌘/Ctrl+Enter`）与常用消息复用；SSE 支持持续流式接收与主动 **「断开连接」**；实时流面板新消息默认**置顶首行**显示（保留最新 500 条），WebSocket 同步标注 `↓ 收到` / `↑ 发送` / `● 系统` 方向与毫秒级时间戳。
    - **底部调试控制台（Console）**：与 **Mock 实时流量**共享底部可拖拽抽屉，按双页签实时查看脱敏后的出站请求头、响应头、耗时、重定向/解压状态及错误明细。
@@ -61,6 +61,8 @@ my-workspace/
 | 开关实时流量抽屉 | `⌘J` | `Ctrl+J` |
 | 关闭当前请求标签页 | `⌘W` | `Ctrl+W` |
 | 折叠 / 展开左侧边栏 | `⌘\` | `Ctrl+\` |
+| 撤销编辑或集合树操作（不抢占输入框/Monaco） | `⌘Z` | `Ctrl+Z` |
+| 重做编辑或集合树操作 | `⇧⌘Z` | `Ctrl+Shift+Z` / `Ctrl+Y` |
 
 ## 6. 常见问题排查
 

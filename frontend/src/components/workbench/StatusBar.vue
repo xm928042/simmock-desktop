@@ -156,7 +156,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="status-btn"
+          class="status-btn status-mock-btn"
           :title="t('workbench.commandGoMockService')"
           @click="workbench.setActiveModule('mock_service')"
         >
@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="status-btn status-traffic-btn"
+          class="status-btn status-traffic-btn status-console-btn"
           :class="{ 'is-open': workbench.trafficDrawerOpen && activeDrawerTab === 'console' }"
           :aria-expanded="workbench.trafficDrawerOpen && activeDrawerTab === 'console'"
           :title="t('statusBar.drawerTabConsole')"
@@ -220,7 +220,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="status-btn status-traffic-btn"
+          class="status-btn status-traffic-btn status-live-traffic-btn"
           :class="{ 'is-open': workbench.trafficDrawerOpen && activeDrawerTab === 'traffic' }"
           :aria-expanded="workbench.trafficDrawerOpen && activeDrawerTab === 'traffic'"
           :title="`${t('nav.traffic')} (${trafficShortcut})`"
@@ -431,6 +431,23 @@ onBeforeUnmount(() => {
   padding-left: 4px;
   border-left: 1px solid var(--sm-wb-success-border);
   font-weight: 600;
+}
+
+.status-mock-btn {
+  min-width: 134px;
+}
+
+.status-console-btn {
+  min-width: 100px;
+}
+
+.status-live-traffic-btn {
+  min-width: 162px;
+  justify-content: flex-start;
+}
+
+.status-live-traffic-btn .status-kbd {
+  margin-left: auto;
 }
 
 .status-traffic-btn.is-open {

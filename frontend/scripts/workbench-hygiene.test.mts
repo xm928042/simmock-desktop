@@ -46,6 +46,96 @@ function flattenKeys(obj: Record<string, unknown>, prefix = ''): string[] {
   return keys.sort()
 }
 
+function flattenEntries(obj: Record<string, unknown>, prefix = ''): Record<string, string> {
+  const entries: Record<string, string> = {}
+  for (const [key, value] of Object.entries(obj)) {
+    const full = prefix ? `${prefix}.${key}` : key
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      Object.assign(entries, flattenEntries(value as Record<string, unknown>, full))
+    } else {
+      entries[full] = String(value)
+    }
+  }
+  return entries
+}
+
+function extractPlaceholders(text: string): string[] {
+  const stripped = text.replace(/\{'[^']*'\}/g, '')
+  const names = new Set<string>()
+  for (const match of stripped.matchAll(/\{([a-zA-Z0-9_]+)\}/g)) {
+    if (match[1]) names.add(match[1])
+  }
+  return [...names].sort()
+}
+
+const ZH_NON_CJK_ALLOWLIST = new Set<string>([
+  'app.title',
+  'varSuggest.badgeFaker',
+  'settings.localeEn',
+  'api.protocolHttp',
+  'api.protocolGraphql',
+  'api.protocolSse',
+  'api.protocolWebsocket',
+  'api.protocolGrpc',
+  'api.responseCookies',
+  'api.responseSchema',
+  'api.cookieHttpOnly',
+  'api.cookieSecure',
+  'api.cookieSameSite',
+  'api.extractSourcePlaceholder',
+  'api.bodyJson',
+  'api.bodyXml',
+  'api.bodyHtml',
+  'api.bodyJavascript',
+  'api.bodyMultipart',
+  'api.bodyUrlencoded',
+  'api.bodyForm',
+  'api.authBearer',
+  'api.authBasic',
+  'api.authApiKey',
+  'api.authToken',
+  'api.grpcEndpointPlaceholder',
+  'api.assertionTargetPlaceholder',
+  'api.responseTrailers',
+  'mock.contentTypeLabel',
+  'importExport.formatNative',
+  'importExport.formatPostman',
+  'importExport.formatOpenApiJson',
+  'importExport.formatOpenApiYaml',
+  'importExport.formatProto',
+  'importExport.formatOpenApi',
+  'sync.tokenRefPlaceholder',
+  'bank.dsHostPlaceholder',
+  'bank.dsDatabasePlaceholder',
+  'bank.dsSecretRefPlaceholder',
+  'bank.batchVarBulkPH',
+  'bank.varSourcePlaceholder',
+  'bank.opTypeDbQuery',
+  'bank.opTypeRedisCmd',
+  'bank.opSqlPlaceholder',
+  'bank.opRuntimeVarsPlaceholder',
+  'scenarios.stepOverrideBodyPlaceholder',
+  'load.unitVu',
+  'load.unitRps',
+  'load.csvContentPlaceholder',
+  'load.op_lt',
+  'load.op_lte',
+  'load.op_gt',
+  'load.op_gte',
+  'load.op_eq',
+  'load.legendRps',
+  'load.legendP50',
+  'load.legendP90',
+  'load.legendP95',
+  'load.legendP99',
+  'load.latP50',
+  'load.latP90',
+  'load.latP95',
+  'load.latP99',
+  'load.latP999',
+  'statusBar.loadMetrics',
+])
+
 test('hygiene: zero legacy sidecar references across frontend/src', () => {
   const files = walkSourceFiles(srcDir)
   assert.ok(files.length > 0, 'Expected source files under frontend/src')
@@ -139,6 +229,81 @@ test('hygiene: zh-CN and en-US i18n bundles are 100% key-symmetric with zero sid
   assert.deepEqual(zhKeys, enKeys, 'i18n key mismatch between zh-CN.ts and en-US.ts')
   assert.equal(/sidecar/i.test(JSON.stringify(zhCN)), false, 'zh-CN still contains sidecar text')
   assert.equal(/sidecar/i.test(JSON.stringify(enUS)), false, 'en-US still contains sidecar text')
+})
+
+test('hygiene: i18n placeholder parity between zh-CN and en-US', () => {
+  const zhEntries = flattenEntries(zhCN as unknown as Record<string, unknown>)
+  const enEntries = flattenEntries(enUS as unknown as Record<string, unknown>)
+  const mismatches: string[] = []
+  for (const [key, zhVal] of Object.entries(zhEntries)) {
+    if (!(key in enEntries)) continue
+    const zhParams = extractPlaceholders(zhVal)
+    const enParams = extractPlaceholders(enEntries[key])
+    if (zhParams.join(',') !== enParams.join(',')) {
+      mismatches.push(`${key}: zh=[${zhParams.join(',')}] en=[${enParams.join(',')}]`)
+    }
+  }
+  assert.deepEqual(mismatches, [], `i18n placeholder mismatches:\n${mismatches.join('\n')}`)
+})
+
+test('hygiene: all static t() / $t() key references exist in both zh-CN and en-US', () => {
+  const zhEntries = flattenEntries(zhCN as unknown as Record<string, unknown>)
+  const enEntries = flattenEntries(enUS as unknown as Record<string, unknown>)
+  const files = walkSourceFiles(srcDir).filter((file) => {
+    const rel = path.relative(srcDir, file)
+    return /\.(vue|ts)$/.test(file) && !rel.startsWith(`i18n${path.sep}`)
+  })
+  const callRe = /(?:\$t|\bt)\(\s*['"]([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)['"]/g
+  const missing: string[] = []
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf8')
+    const rel = path.relative(frontendRoot, file)
+    for (const match of content.matchAll(callRe)) {
+      const key = match[1]
+      if (!key) continue
+      if (!(key in zhEntries) || !(key in enEntries)) {
+        missing.push(`${rel}: ${key}`)
+      }
+    }
+  }
+  assert.deepEqual(missing, [], `Missing i18n keys referenced in src:\n${missing.join('\n')}`)
+})
+
+test('hygiene: non-CJK values in zh-CN.ts stay within the explicit technical allowlist', () => {
+  const zhEntries = flattenEntries(zhCN as unknown as Record<string, unknown>)
+  const unexpected: string[] = []
+  for (const [key, val] of Object.entries(zhEntries)) {
+    if (!/[\u4e00-\u9fff]/.test(val) && !ZH_NON_CJK_ALLOWLIST.has(key)) {
+      unexpected.push(`${key} = ${JSON.stringify(val)}`)
+    }
+  }
+  assert.deepEqual(
+    unexpected,
+    [],
+    `Untranslated non-CJK entries in zh-CN.ts:\n${unexpected.join('\n')}`,
+  )
+})
+
+test('hygiene: zh-CN and en-US contain zero HTML-like tag patterns', () => {
+  const htmlLikeRe = /<[^>\s]+>/
+  const violations: string[] = []
+  for (const [bundleName, bundle] of [
+    ['zh-CN', zhCN],
+    ['en-US', enUS],
+  ] as const) {
+    const entries = flattenEntries(bundle as unknown as Record<string, unknown>)
+    for (const [key, val] of Object.entries(entries)) {
+      const match = htmlLikeRe.exec(val)
+      if (match) {
+        violations.push(`${bundleName}:${key} contains "${match[0]}"`)
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `HTML-like patterns trigger intlify XSS warnings:\n${violations.join('\n')}`,
+  )
 })
 
 test('hygiene: package.json and README.md contain zero element-plus or legacy sidecar references', () => {

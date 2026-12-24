@@ -15,6 +15,44 @@ export interface ContextMenuHostLike {
   removeEventListener: (type: 'contextmenu', listener: (event: MouseEvent) => void) => void
 }
 
+export interface FloatingMenuAnchor {
+  left: number
+  top: number
+  bottom: number
+}
+
+export interface FloatingMenuPosition {
+  top: number
+  left: number
+}
+
+export interface FloatingMenuPositionOptions {
+  menuWidth: number
+  menuHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  gap?: number
+  padding?: number
+  rightPadding?: number
+}
+
+export function computeFloatingMenuPosition(
+  anchor: FloatingMenuAnchor,
+  options: FloatingMenuPositionOptions,
+): FloatingMenuPosition {
+  const gap = options.gap ?? 0
+  const padding = options.padding ?? 8
+  const rightPadding = options.rightPadding ?? 12
+  const maxLeft = Math.max(padding, options.viewportWidth - options.menuWidth - rightPadding)
+  const left = Math.max(padding, Math.min(anchor.left, maxLeft))
+  const openDownTop = anchor.bottom + gap
+  const top =
+    openDownTop + options.menuHeight > options.viewportHeight
+      ? Math.max(padding, anchor.top - options.menuHeight - gap)
+      : Math.max(padding, openDownTop)
+  return { top, left }
+}
+
 export function hasAllowNativeContextMenuAttr(target: unknown): boolean {
   if (typeof target !== 'object' || target === null || !('closest' in target)) {
     return false

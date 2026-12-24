@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, toRaw, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ChevronDown,
@@ -8,7 +8,6 @@ import {
   Copy,
   FileUp,
   FolderOpen,
-  Info,
   Plus,
   RefreshCw,
   Send,
@@ -20,6 +19,7 @@ import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
 import KvTableEditor from './KvTableEditor.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
+import SmSelect from '../common/SmSelect.vue'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
   useDebugStore,
@@ -39,12 +39,20 @@ import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
 import { formatCodeText } from '../../utils/codeFormat.ts'
 import {
   bodyModeMonacoLanguage,
+  bodyModeToCategory,
+  bodyModeToRawFormat,
   COMMON_CONTENT_TYPES,
   formatXmlSimple,
-  HTTP_BODY_MODE_OPTIONS,
+  HTTP_BODY_CATEGORY_OPTIONS,
+  HTTP_RAW_FORMAT_OPTIONS,
   inferMimeFromFilePath,
+  inferMultipartFieldMime,
+  resolveAutoBackfillContentType,
+  type HttpBodyCategory,
+  type HttpRawBodyFormat,
 } from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 
 const props = defineProps<{
   tabId: string
@@ -56,7 +64,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (event: 'dirty'): void
+  (event: 'dirty', actionKey?: string): void
   (event: 'grpc-config-change', payload: { service: string; method: string; callType: GrpcCallType }): void
 }>()
 
@@ -74,6 +82,58 @@ const GRPC_CALL_TYPES: Array<{ value: GrpcCallType; labelKey: string }> = [
   { value: 'client_streaming', labelKey: 'api.grpcCallClientStream' },
   { value: 'bidi_streaming', labelKey: 'api.grpcCallBidiStream' },
 ]
+
+const bodyCategoryOptions = computed<SmSelectOption[]>(() =>
+  HTTP_BODY_CATEGORY_OPTIONS.map((item) => ({
+    value: item.category,
+    label: t(item.labelKey),
+  })),
+)
+
+const rawFormatOptions = computed<SmSelectOption[]>(() =>
+  HTTP_RAW_FORMAT_OPTIONS.map((item) => ({
+    value: item.mode,
+    label: t(item.labelKey),
+  })),
+)
+
+const lastRawFormat = ref<HttpRawBodyFormat>('json')
+
+const activeBodyCategory = computed<HttpBodyCategory>(() =>
+  bodyModeToCategory(props.state.bodyMode),
+)
+
+const activeRawFormat = computed<HttpRawBodyFormat>(() =>
+  bodyModeToRawFormat(props.state.bodyMode),
+)
+
+const multipartTypeOptions = computed<SmSelectOption[]>(() => [
+  { value: 'text', label: t('api.multipartText') },
+  { value: 'file', label: t('api.multipartFile') },
+])
+
+const grpcServiceOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: `-- ${t('api.grpcSelectService')} --` },
+  ...protoServices.value.map((svc) => ({
+    value: svc.full_name,
+    label: svc.full_name,
+  })),
+])
+
+const grpcMethodOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: `-- ${t('api.grpcSelectMethod')} --` },
+  ...selectedServiceMethods.value.map((m) => ({
+    value: m.name,
+    label: `${m.name} (${m.call_type})`,
+  })),
+])
+
+const grpcCallTypeOptions = computed<SmSelectOption[]>(() =>
+  GRPC_CALL_TYPES.map((opt) => ({
+    value: opt.value,
+    label: t(opt.labelKey),
+  })),
+)
 
 const isTextBodyMode = computed(() =>
   ['json', 'text', 'xml', 'html', 'javascript', 'raw'].includes(props.state.bodyMode),
@@ -105,22 +165,141 @@ function showBodyNotice(msg: string): void {
   }, 2000)
 }
 
+const mpTableWrapRef = ref<HTMLElement | null>(null)
+const mpDraftFieldType = ref<MultipartFieldKind>('text')
+const mpRowKeys = new WeakMap<MultipartFieldSpec, string>()
+const mpAutoCtMap = new WeakMap<MultipartFieldSpec, string>()
+let mpKeySeq = 0
+
+function nextMpRowKey(): string {
+  return `mp-row-${++mpKeySeq}`
+}
+
+function getMpRowKey(row: MultipartFieldSpec): string {
+  let key = mpRowKeys.get(row)
+  if (!key) {
+    key = nextMpRowKey()
+    mpRowKeys.set(row, key)
+  }
+  return key
+}
+
+const mpDraftRowKey = ref(nextMpRowKey())
+
+interface DisplayMultipartRow {
+  row: MultipartFieldSpec
+  index: number
+  rowKey: string
+  isDraft: boolean
+}
+
+const displayMultipartRows = computed<DisplayMultipartRow[]>(() => [
+  ...props.state.multipartFields.map((row, index) => ({
+    row,
+    index,
+    rowKey: getMpRowKey(row),
+    isDraft: false,
+  })),
+  {
+    row: {
+      key: '',
+      field_type: mpDraftFieldType.value,
+      value: '',
+      file_path: '',
+      content_type: '',
+      enabled: false,
+      description: '',
+    },
+    index: props.state.multipartFields.length,
+    rowKey: mpDraftRowKey.value,
+    isDraft: true,
+  },
+])
+
+function scrollDraftIntoView(wrap: HTMLElement | null, selector: string): void {
+  void nextTick(() => {
+    if (!wrap) return
+    const draftEl = wrap.querySelector<HTMLTableRowElement>(selector)
+    if (draftEl) {
+      draftEl.scrollIntoView({ block: 'nearest' })
+    } else {
+      wrap.scrollTop = wrap.scrollHeight
+    }
+  })
+}
+
+function promoteMultipartDraft(patch: Partial<MultipartFieldSpec>): void {
+  const fieldType = patch.field_type ?? mpDraftFieldType.value
+  const value = patch.value ?? ''
+  const filePath = patch.file_path ?? ''
+  const hasExplicitCt = patch.content_type !== undefined
+  const inferred = hasExplicitCt ? '' : inferMultipartFieldMime(fieldType, value, filePath)
+  const promoted: MultipartFieldSpec = {
+    key: patch.key ?? '',
+    field_type: fieldType,
+    value,
+    file_path: filePath,
+    content_type: hasExplicitCt ? patch.content_type! : inferred,
+    enabled: true,
+    description: patch.description ?? '',
+  }
+  mpRowKeys.set(promoted, mpDraftRowKey.value)
+  if (!hasExplicitCt && inferred) {
+    mpAutoCtMap.set(toRaw(promoted), inferred)
+  }
+  mpDraftRowKey.value = nextMpRowKey()
+  mpDraftFieldType.value = 'text'
+  props.state.multipartFields.push(promoted)
+  emit('dirty', 'undo.editMultipart')
+  scrollDraftIntoView(mpTableWrapRef.value, 'tbody tr.mp-draft-row')
+}
+
+function handleMultipartCellUpdate(
+  item: DisplayMultipartRow,
+  patch: Partial<MultipartFieldSpec>,
+): void {
+  if (!item.isDraft) {
+    handleUpdateMultipartField(item.index, patch)
+    return
+  }
+  const hasContent =
+    (patch.key?.length ?? 0) > 0 ||
+    (patch.value?.length ?? 0) > 0 ||
+    (patch.file_path?.length ?? 0) > 0 ||
+    (patch.content_type?.length ?? 0) > 0 ||
+    (patch.description?.length ?? 0) > 0
+  if (!hasContent) {
+    if (patch.field_type) {
+      mpDraftFieldType.value = patch.field_type
+    }
+    return
+  }
+  promoteMultipartDraft(patch)
+}
+
 function handleAddMultipartRow(): void {
-  props.state.multipartFields.push({
+  const row: MultipartFieldSpec = {
     key: '',
     field_type: 'text',
     value: '',
     file_path: '',
     content_type: '',
-    enabled: true,
+    enabled: false,
     description: '',
+  }
+  getMpRowKey(row)
+  props.state.multipartFields.push(row)
+  emit('dirty', 'undo.editMultipart')
+  void nextTick(() => {
+    const wrap = mpTableWrapRef.value
+    if (!wrap) return
+    wrap.scrollTop = wrap.scrollHeight
   })
-  emit('dirty')
 }
 
 function handleRemoveMultipartRow(index: number): void {
   props.state.multipartFields.splice(index, 1)
-  emit('dirty')
+  emit('dirty', 'undo.editMultipart')
 }
 
 function handleUpdateMultipartField(
@@ -129,20 +308,65 @@ function handleUpdateMultipartField(
 ): void {
   const row = props.state.multipartFields[index]
   if (!row) return
-  Object.assign(row, patch)
-  emit('dirty')
+  const rawRow = toRaw(row)
+  const wasEmpty =
+    !row.key && !row.value && !row.file_path && !row.content_type && !row.description
+  const hasContent =
+    (patch.key?.length ?? 0) > 0 ||
+    (patch.value?.length ?? 0) > 0 ||
+    (patch.file_path?.length ?? 0) > 0 ||
+    (patch.content_type?.length ?? 0) > 0 ||
+    (patch.description?.length ?? 0) > 0
+  if (patch.content_type !== undefined) {
+    mpAutoCtMap.delete(rawRow)
+    Object.assign(row, patch)
+  } else if (
+    patch.value !== undefined ||
+    patch.file_path !== undefined ||
+    patch.field_type !== undefined
+  ) {
+    const prevInferred = inferMultipartFieldMime(row.field_type, row.value, row.file_path)
+    const nextInferred = inferMultipartFieldMime(
+      patch.field_type ?? row.field_type,
+      patch.value ?? row.value,
+      patch.file_path ?? row.file_path,
+    )
+    const resolved = resolveAutoBackfillContentType({
+      currentContentType: row.content_type,
+      lastAutoContentType: mpAutoCtMap.get(rawRow),
+      prevInferred,
+      nextInferred,
+    })
+    Object.assign(row, patch, { content_type: resolved.contentType })
+    if (resolved.autoManaged) {
+      mpAutoCtMap.set(rawRow, resolved.contentType)
+    } else {
+      mpAutoCtMap.delete(rawRow)
+    }
+  } else {
+    Object.assign(row, patch)
+  }
+  if (wasEmpty && !row.enabled && hasContent && patch.enabled === undefined) {
+    row.enabled = true
+  }
+  emit('dirty', 'undo.editMultipart')
 }
 
-async function handlePickMultipartFile(index: number): Promise<void> {
+async function handlePickMultipartFile(item: DisplayMultipartRow): Promise<void> {
   if (!isTauriRuntime()) return
   try {
     const picked = await hostClient.pickFile()
     if (!picked) return
-    const current = props.state.multipartFields[index]
-    handleUpdateMultipartField(index, {
+    if (item.isDraft) {
+      promoteMultipartDraft({
+        field_type: 'file',
+        file_path: picked,
+      })
+      return
+    }
+    handleUpdateMultipartField(item.index, {
       file_path: picked,
       field_type: 'file',
-      content_type: current?.content_type || inferMimeFromFilePath(picked),
     })
   } catch {
     // User cancelled or picker unavailable.
@@ -177,15 +401,24 @@ async function handleCopyBodyText(): Promise<void> {
 }
 
 function handleClearBody(): void {
+  if (!canClearBody.value) return
+  let labelKey = 'undo.clearBody'
   if (props.state.bodyMode === 'multipart') {
     props.state.multipartFields = []
+    mpDraftFieldType.value = 'text'
+    labelKey = 'undo.clearMultipart'
   } else if (props.state.bodyMode === 'binary') {
     props.state.binaryFilePath = ''
+  } else if (props.state.bodyMode === 'urlencoded') {
+    urlencodedKvRef.value?.resetBulkDraft()
+    props.state.bodyText = ''
+    formRows.value = []
+    labelKey = 'undo.clearUrlencoded'
   } else {
     props.state.bodyText = ''
     formRows.value = []
   }
-  emit('dirty')
+  emit('dirty', labelKey)
 }
 
 function handleFormatBody(): void {
@@ -196,7 +429,7 @@ function handleFormatBody(): void {
   if (props.state.bodyMode === 'xml' || props.state.bodyMode === 'html') {
     props.state.bodyText = formatXmlSimple(props.state.bodyText)
     showBodyNotice(t('codeFormat.done'))
-    emit('dirty')
+    emit('dirty', 'undo.formatBody')
   }
 }
 
@@ -207,6 +440,25 @@ function fileBasename(rawPath: string): string {
 
 // Form body rows parsed from URL-encoded bodyText when bodyMode === 'form'
 const formRows = ref<KvRow[]>([])
+const urlencodedKvRef = ref<InstanceType<typeof KvTableEditor> | null>(null)
+
+const canClearBody = computed<boolean>(() => {
+  if (props.state.bodyMode === 'none') return false
+  if (props.state.bodyMode === 'multipart') {
+    return props.state.multipartFields.length > 0
+  }
+  if (props.state.bodyMode === 'binary') {
+    return Boolean(props.state.binaryFilePath)
+  }
+  if (props.state.bodyMode === 'urlencoded') {
+    return (
+      formRows.value.length > 0 ||
+      props.state.bodyText.length > 0 ||
+      Boolean(urlencodedKvRef.value?.hasBulkDraft)
+    )
+  }
+  return props.state.bodyText.length > 0
+})
 
 function parseFormBody(raw: string): KvRow[] {
   if (!raw.trim()) return []
@@ -233,19 +485,35 @@ function serializeFormRows(rows: KvRow[]): string {
 }
 
 watch(
-  () => [props.tabId, props.state.bodyMode],
-  () => {
-    if (props.state.bodyMode === 'urlencoded') {
+  () => [props.tabId, props.state.bodyMode] as const,
+  ([tabId, mode], prev) => {
+    if (mode === 'urlencoded') {
       formRows.value = parseFormBody(props.state.bodyText)
+    }
+    if (mode === 'json' || mode === 'text' || mode === 'xml' || mode === 'html') {
+      lastRawFormat.value = mode
+    } else if (prev && tabId !== prev[0]) {
+      lastRawFormat.value = 'json'
+    }
+    if (prev && tabId !== prev[0]) {
+      mpDraftFieldType.value = 'text'
     }
   },
   { immediate: true },
 )
 
+let urlencodedClearing = false
+
+function handleFormRowsClear(): void {
+  urlencodedClearing = true
+}
+
 function handleFormRowsUpdate(rows: KvRow[]): void {
   formRows.value = rows
   props.state.bodyText = serializeFormRows(rows)
-  emit('dirty')
+  const isClear = urlencodedClearing
+  urlencodedClearing = false
+  emit('dirty', isClear ? 'undo.clearUrlencoded' : 'undo.editUrlencoded')
 }
 
 function handleSetBodyMode(mode: DebugBodyMode): void {
@@ -253,7 +521,22 @@ function handleSetBodyMode(mode: DebugBodyMode): void {
   if (mode === 'urlencoded') {
     formRows.value = parseFormBody(props.state.bodyText)
   }
-  emit('dirty')
+  emit('dirty', 'undo.editBody')
+}
+
+function handleSetBodyCategory(category: HttpBodyCategory): void {
+  if (category === 'raw') {
+    if (activeBodyCategory.value !== 'raw') {
+      handleSetBodyMode(lastRawFormat.value)
+    }
+    return
+  }
+  handleSetBodyMode(category)
+}
+
+function handleSetRawFormat(format: HttpRawBodyFormat): void {
+  lastRawFormat.value = format
+  handleSetBodyMode(format)
 }
 
 function handleFormatJson(target: 'http' | 'graphql_vars' | 'grpc'): void {
@@ -454,17 +737,25 @@ onBeforeUnmount(() => {
           <label class="body-type-label" for="sm-http-body-mode">
             {{ t('api.bodyTypeLabel') }}
           </label>
-          <select
+          <SmSelect
             id="sm-http-body-mode"
-            class="sm-select body-mode-select"
+            class="body-mode-select"
             data-testid="body-mode-select"
-            :value="state.bodyMode"
-            @change="handleSetBodyMode(($event.target as HTMLSelectElement).value as DebugBodyMode)"
-          >
-            <option v-for="item in HTTP_BODY_MODE_OPTIONS" :key="item.mode" :value="item.mode">
-              {{ t(item.labelKey) }}
-            </option>
-          </select>
+            :model-value="activeBodyCategory"
+            :options="bodyCategoryOptions"
+            :menu-min-width="220"
+            @change="handleSetBodyCategory($event as HttpBodyCategory)"
+          />
+          <SmSelect
+            v-if="activeBodyCategory === 'raw'"
+            class="body-raw-format-select"
+            data-testid="body-raw-format-select"
+            :model-value="activeRawFormat"
+            :options="rawFormatOptions"
+            :menu-min-width="104"
+            :aria-label="t('api.bodyRawFormatLabel')"
+            @change="handleSetRawFormat($event as HttpRawBodyFormat)"
+          />
         </div>
 
         <div class="toolbar-right">
@@ -493,6 +784,7 @@ onBeforeUnmount(() => {
             v-if="state.bodyMode !== 'none'"
             type="button"
             class="sm-btn sm-btn--ghost sm-btn--sm"
+            :disabled="!canClearBody"
             :title="t('api.bodyClear')"
             @click="handleClearBody"
           >
@@ -507,13 +799,13 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-else-if="state.bodyMode === 'multipart'" class="multipart-editor">
-        <div class="multipart-table-wrap sm-scroll">
+        <div ref="mpTableWrapRef" class="multipart-table-wrap sm-scroll">
           <table class="sm-table multipart-table">
             <thead>
               <tr>
                 <th class="mp-col-check" />
                 <th class="mp-col-key">{{ t('api.keyPlaceholder') }}</th>
-                <th class="mp-col-type">{{ t('api.bodyTypeLabel') }}</th>
+                <th class="mp-col-type">{{ t('api.multipartFieldTypeLabel') }}</th>
                 <th class="mp-col-val">{{ t('api.valuePlaceholder') }}</th>
                 <th class="mp-col-ct">Content-Type</th>
                 <th class="mp-col-desc">{{ t('api.descPlaceholder') }}</th>
@@ -521,72 +813,75 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-if="state.multipartFields.length === 0">
-                <td colspan="7" class="mp-empty-cell">{{ t('api.emptyKvRows') }}</td>
-              </tr>
               <tr
-                v-for="(row, idx) in state.multipartFields"
-                :key="`${tabId}-mp-${idx}`"
-                :class="{ 'is-disabled': !row.enabled }"
+                v-for="item in displayMultipartRows"
+                :key="item.rowKey"
+                :class="{
+                  'is-disabled': !item.isDraft && !item.row.enabled,
+                  'mp-draft-row': item.isDraft,
+                }"
               >
                 <td class="mp-col-check">
                   <input
                     type="checkbox"
                     class="sm-checkbox"
-                    :checked="row.enabled"
-                    :aria-label="row.key || `row-${idx + 1}`"
-                    @change="handleUpdateMultipartField(idx, { enabled: ($event.target as HTMLInputElement).checked })"
+                    :class="{ 'mp-draft-check': item.isDraft }"
+                    :checked="!item.isDraft && item.row.enabled"
+                    :disabled="item.isDraft"
+                    :aria-label="item.isDraft ? t('api.keyPlaceholder') : item.row.key || `row-${item.index + 1}`"
+                    @change="!item.isDraft && handleUpdateMultipartField(item.index, { enabled: ($event.target as HTMLInputElement).checked })"
                   />
                 </td>
                 <td class="mp-col-key">
-                  <input
-                    type="text"
-                    class="sm-input sm-mono mp-input"
-                    :value="row.key"
+                  <VarInput
+                    input-class="sm-input sm-mono mp-input"
+                    :model-value="item.row.key"
                     :placeholder="t('api.keyPlaceholder')"
                     :aria-label="t('api.keyPlaceholder')"
-                    @input="handleUpdateMultipartField(idx, { key: ($event.target as HTMLInputElement).value })"
+                    :interface-vars="interfaceVars"
+                    scene="outbound_request"
+                    @update:model-value="handleMultipartCellUpdate(item, { key: $event })"
                   />
                 </td>
                 <td class="mp-col-type">
-                  <select
-                    class="sm-select mp-select"
-                    :value="row.field_type"
-                    :aria-label="t('api.bodyTypeLabel')"
-                    @change="handleUpdateMultipartField(idx, { field_type: ($event.target as HTMLSelectElement).value as MultipartFieldKind })"
-                  >
-                    <option value="text">{{ t('api.multipartText') }}</option>
-                    <option value="file">{{ t('api.multipartFile') }}</option>
-                  </select>
+                  <SmSelect
+                    class="mp-select"
+                    :model-value="item.row.field_type"
+                    :options="multipartTypeOptions"
+                    :menu-min-width="104"
+                    :aria-label="t('api.multipartFieldTypeLabel')"
+                    @change="handleMultipartCellUpdate(item, { field_type: $event as MultipartFieldKind })"
+                  />
                 </td>
                 <td class="mp-col-val">
                   <VarInput
-                    v-if="row.field_type === 'text'"
+                    v-if="item.row.field_type === 'text'"
                     input-class="sm-input sm-mono mp-input"
-                    :model-value="row.value"
+                    :model-value="item.row.value"
                     :placeholder="t('api.valuePlaceholder')"
                     :aria-label="t('api.valuePlaceholder')"
                     :interface-vars="interfaceVars"
-                    @update:model-value="handleUpdateMultipartField(idx, { value: $event })"
+                    scene="outbound_request"
+                    @update:model-value="handleMultipartCellUpdate(item, { value: $event })"
                   />
                   <div v-else class="mp-file-cell">
                     <button
                       type="button"
                       class="sm-btn sm-btn--sm"
-                      @click="handlePickMultipartFile(idx)"
+                      @click="handlePickMultipartFile(item)"
                     >
                       <FolderOpen :size="12" />
                       <span>{{ t('api.multipartPickFile') }}</span>
                     </button>
-                    <span v-if="row.file_path" class="mp-file-name sm-mono truncate" :title="row.file_path">
-                      {{ fileBasename(row.file_path) }}
+                    <span v-if="!item.isDraft && item.row.file_path" class="mp-file-name sm-mono truncate" :title="item.row.file_path">
+                      {{ fileBasename(item.row.file_path) }}
                     </span>
                     <button
-                      v-if="row.file_path"
+                      v-if="!item.isDraft && item.row.file_path"
                       type="button"
                       class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm"
                       :aria-label="t('api.binaryClearFile')"
-                      @click="handleUpdateMultipartField(idx, { file_path: '' })"
+                      @click="handleUpdateMultipartField(item.index, { file_path: '' })"
                     >
                       <X :size="12" />
                     </button>
@@ -595,31 +890,32 @@ onBeforeUnmount(() => {
                 <td class="mp-col-ct">
                   <VarInput
                     input-class="sm-input sm-mono mp-input"
-                    :model-value="row.content_type"
+                    :model-value="item.row.content_type"
                     :static-suggestions="COMMON_CONTENT_TYPES"
                     :open-static-on-focus="true"
                     :template-suggest="false"
                     :placeholder="t('api.multipartContentTypePlaceholder')"
                     aria-label="Content-Type"
-                    @update:model-value="handleUpdateMultipartField(idx, { content_type: $event })"
+                    @update:model-value="handleMultipartCellUpdate(item, { content_type: $event })"
                   />
                 </td>
                 <td class="mp-col-desc">
                   <input
                     type="text"
                     class="sm-input mp-input"
-                    :value="row.description"
+                    :value="item.row.description"
                     :placeholder="t('api.descPlaceholder')"
                     :aria-label="t('api.descPlaceholder')"
-                    @input="handleUpdateMultipartField(idx, { description: ($event.target as HTMLInputElement).value })"
+                    @input="handleMultipartCellUpdate(item, { description: ($event.target as HTMLInputElement).value })"
                   />
                 </td>
                 <td class="mp-col-act">
                   <button
+                    v-if="!item.isDraft"
                     type="button"
                     class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm del-btn"
                     :aria-label="t('env.delete')"
-                    @click="handleRemoveMultipartRow(idx)"
+                    @click="handleRemoveMultipartRow(item.index)"
                   >
                     <Trash2 :size="13" />
                   </button>
@@ -629,7 +925,7 @@ onBeforeUnmount(() => {
           </table>
         </div>
         <div class="mp-footer">
-          <button type="button" class="sm-btn sm-btn--sm" @click="handleAddMultipartRow">
+          <button type="button" class="sm-btn sm-btn--ghost sm-btn--sm" @click="handleAddMultipartRow">
             <Plus :size="13" />
             <span>{{ t('api.addRow') }}</span>
           </button>
@@ -638,11 +934,14 @@ onBeforeUnmount(() => {
 
       <KvTableEditor
         v-else-if="state.bodyMode === 'urlencoded'"
+        ref="urlencodedKvRef"
         :model-value="formRows"
         :show-description="true"
         :show-secret-hint="true"
+        :show-clear="false"
         :allow-bulk-edit="true"
         :interface-vars="interfaceVars"
+        @clear="handleFormRowsClear"
         @update:model-value="handleFormRowsUpdate"
       />
 
@@ -683,6 +982,7 @@ onBeforeUnmount(() => {
         <MonacoTemplateEditor
           :model-value="state.bodyText"
           :language="activeBodyLanguage"
+          :scene="activeBodyLanguage === 'json' ? 'outbound_json' : 'outbound_request'"
           :theme="theme"
           :min-height="220"
           @update:model-value="
@@ -741,6 +1041,7 @@ onBeforeUnmount(() => {
           <MonacoTemplateEditor
             :model-value="state.graphqlQuery"
             language="graphql"
+            scene="outbound_request"
             :theme="theme"
             :min-height="170"
             @update:model-value="
@@ -756,6 +1057,7 @@ onBeforeUnmount(() => {
           <MonacoTemplateEditor
             :model-value="state.graphqlVariables"
             language="json"
+            scene="outbound_json"
             :theme="theme"
             :min-height="120"
             @update:model-value="
@@ -820,7 +1122,6 @@ onBeforeUnmount(() => {
     <!-- gRPC Body & Metadata Editor -->
     <template v-else-if="state.protocol === 'grpc'">
       <div class="body-toolbar">
-        <span class="toolbar-hint">{{ t('api.grpcManualHint') }}</span>
         <div class="toolbar-right">
           <button type="button" class="sm-btn sm-btn--sm" @click="handleInspectProto">
             <RefreshCw :size="12" />
@@ -845,17 +1146,14 @@ onBeforeUnmount(() => {
         <label class="sm-field">
           <span class="sm-field-label">{{ t('api.grpcServiceLabel') }}</span>
           <div class="combo-input">
-            <select
+            <SmSelect
               v-if="protoServices.length > 0"
-              class="sm-select compact-input"
-              :value="state.grpcService"
-              @change="handleGrpcServiceSelect(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">-- {{ t('api.grpcSelectService') }} --</option>
-              <option v-for="svc in protoServices" :key="svc.full_name" :value="svc.full_name">
-                {{ svc.full_name }}
-              </option>
-            </select>
+              class="compact-input"
+              :model-value="state.grpcService"
+              :options="grpcServiceOptions"
+              :placeholder="`-- ${t('api.grpcSelectService')} --`"
+              @change="handleGrpcServiceSelect($event)"
+            />
             <input
               type="text"
               class="sm-input sm-mono compact-input"
@@ -869,17 +1167,14 @@ onBeforeUnmount(() => {
         <label class="sm-field">
           <span class="sm-field-label">{{ t('api.grpcMethodLabel') }}</span>
           <div class="combo-input">
-            <select
+            <SmSelect
               v-if="selectedServiceMethods.length > 0"
-              class="sm-select compact-input"
-              :value="state.grpcMethod"
-              @change="handleGrpcMethodSelect(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">-- {{ t('api.grpcSelectMethod') }} --</option>
-              <option v-for="m in selectedServiceMethods" :key="m.name" :value="m.name">
-                {{ m.name }} ({{ m.call_type }})
-              </option>
-            </select>
+              class="compact-input"
+              :model-value="state.grpcMethod"
+              :options="grpcMethodOptions"
+              :placeholder="`-- ${t('api.grpcSelectMethod')} --`"
+              @change="handleGrpcMethodSelect($event)"
+            />
             <input
               type="text"
               class="sm-input sm-mono compact-input"
@@ -892,15 +1187,12 @@ onBeforeUnmount(() => {
 
         <label class="sm-field">
           <span class="sm-field-label">{{ t('api.grpcCallTypeLabel') }}</span>
-          <select
-            class="sm-select compact-input"
-            :value="state.grpcCallType"
-            @change="handleGrpcCallTypeChange(($event.target as HTMLSelectElement).value as GrpcCallType)"
-          >
-            <option v-for="opt in GRPC_CALL_TYPES" :key="opt.value" :value="opt.value">
-              {{ t(opt.labelKey) }}
-            </option>
-          </select>
+          <SmSelect
+            class="compact-input"
+            :model-value="state.grpcCallType"
+            :options="grpcCallTypeOptions"
+            @change="handleGrpcCallTypeChange($event as GrpcCallType)"
+          />
         </label>
       </div>
 
@@ -909,6 +1201,7 @@ onBeforeUnmount(() => {
         <MonacoTemplateEditor
           :model-value="state.grpcMessageJson"
           language="json"
+          scene="outbound_json"
           :theme="theme"
           :min-height="150"
           @update:model-value="
@@ -921,28 +1214,27 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="gql-pane">
-        <div class="pane-label">{{ t('api.grpcMetadataLabel') }}</div>
         <KvTableEditor
           :model-value="state.grpcMetadata"
           :show-secret-hint="true"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="
             (rows) => {
               state.grpcMetadata = rows
               emit('dirty')
             }
           "
-        />
+        >
+          <template #toolbar-left>
+            <span class="pane-label">{{ t('api.grpcMetadataLabel') }}</span>
+          </template>
+        </KvTableEditor>
       </div>
     </template>
 
     <!-- WebSocket Frame Editor -->
     <template v-else-if="state.protocol === 'websocket'">
-      <div class="sm-alert sm-alert--info">
-        <Info :size="14" class="info-icon" />
-        <span>{{ t('api.wsHandshakeHint') }}</span>
-      </div>
-
       <div class="body-toolbar">
         <div class="ws-toolbar-left">
           <div class="mode-pills">
@@ -973,6 +1265,7 @@ onBeforeUnmount(() => {
             type="button"
             class="sm-btn sm-btn--ghost sm-btn--sm"
             :disabled="!state.wsSendText"
+            :title="t('api.clearRows')"
             @click="handleClearWsComposer"
           >
             <Trash2 :size="12" />
@@ -1009,6 +1302,7 @@ onBeforeUnmount(() => {
           :model-value="state.wsSendText"
           :placeholder="t('api.wsSendPlaceholder')"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="
             (val) => {
               state.wsSendText = val
@@ -1112,11 +1406,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.toolbar-hint {
-  font-size: 11.5px;
-  color: var(--sm-wb-text-secondary);
+  margin-left: auto;
 }
 
 .format-notice {
@@ -1257,11 +1547,6 @@ onBeforeUnmount(() => {
   gap: 4px;
 }
 
-.info-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
 .ws-frame-list {
   display: flex;
   flex-direction: column;
@@ -1315,6 +1600,7 @@ onBeforeUnmount(() => {
 }
 
 .body-type-label {
+  min-width: 64px;
   font-size: 12px;
   font-weight: 500;
   color: var(--sm-wb-text-secondary);
@@ -1323,6 +1609,12 @@ onBeforeUnmount(() => {
 
 .body-mode-select {
   min-width: 196px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.body-raw-format-select {
+  min-width: 88px;
   height: 28px;
   font-size: 12px;
 }
@@ -1400,11 +1692,30 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-regular);
 }
 
-.mp-empty-cell {
-  text-align: center;
-  padding: 16px 10px;
-  color: var(--sm-wb-text-muted);
-  font-size: 12px;
+.multipart-table tr.is-disabled td {
+  opacity: 0.55;
+}
+
+.mp-draft-check {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mp-draft-row :deep(.mp-input),
+.mp-draft-row .mp-input,
+.mp-draft-row :deep(.mp-select) {
+  background: transparent;
+  border-color: var(--sm-wb-border-subtle);
+}
+
+.mp-draft-row:hover :deep(.mp-input),
+.mp-draft-row:hover .mp-input,
+.mp-draft-row:hover :deep(.mp-select),
+.mp-draft-row:focus-within :deep(.mp-input),
+.mp-draft-row:focus-within .mp-input,
+.mp-draft-row:focus-within :deep(.mp-select) {
+  background: var(--sm-wb-input-bg);
+  border-color: var(--sm-wb-border);
 }
 
 .mp-footer {

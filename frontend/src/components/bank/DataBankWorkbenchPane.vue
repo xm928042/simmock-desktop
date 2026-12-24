@@ -19,8 +19,11 @@ import {
   Trash2,
   Variable,
 } from 'lucide-vue-next'
+import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
+import BatchVarModal from './BatchVarModal.vue'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 
 const COMMON_REDIS_COMMANDS = [
   'GET',
@@ -87,6 +90,58 @@ interface VarCompositeId {
 }
 
 const { t } = useI18n()
+
+const dsDbTypeOptions: readonly SmSelectOption[] = [
+  { value: 'mysql', label: 'MySQL' },
+  { value: 'postgres', label: 'PostgreSQL' },
+  { value: 'sqlite', label: 'SQLite' },
+  { value: 'redis', label: 'Redis' },
+]
+
+const dsScopeOptions = computed<SmSelectOption[]>(() => [
+  { value: 'local', label: t('bank.dsScopeLocal') },
+  { value: 'server', label: t('bank.dsScopeServer') },
+])
+
+const varScopeOptions = computed<SmSelectOption[]>(() => [
+  { value: 'global', label: t('bank.varScopeGlobal') },
+  { value: 'api', label: t('bank.varScopeApi') },
+  { value: 'scenario', label: t('bank.varScopeScenario') },
+])
+
+const varApiKeyOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: t('bank.varApiKeySelectPlaceholder') },
+  ...apiKeySuggestions.value.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+  })),
+])
+
+const opTypeOptions: readonly SmSelectOption[] = [
+  { value: 'db_query', label: 'db_query (SQL)' },
+  { value: 'redis_cmd', label: 'redis_cmd (Redis)' },
+]
+
+const opDatasourceOptions = computed<SmSelectOption[]>(() => {
+  const opts: SmSelectOption[] = []
+  if (datasources.value.length === 0) {
+    opts.push({ value: '', label: t('bank.opNoDatasourcesHint') })
+  }
+  const currentKey = selectedOp.value?.datasource_key
+  if (currentKey && !datasourceExistsForSelectedOp.value) {
+    opts.push({
+      value: currentKey,
+      label: t('bank.opDatasourceMissingOption', { key: currentKey }),
+    })
+  }
+  for (const ds of datasources.value) {
+    opts.push({
+      value: ds.key,
+      label: `${ds.name || ds.key} (${ds.key} · ${ds.db_type})`,
+    })
+  }
+  return opts
+})
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const bank = useBankStore()
@@ -681,41 +736,35 @@ function updateSelectedVariable(mutator: (draft: BankVariableSpec) => void): boo
   return true
 }
 
-function handleVarScopeChange(event: Event): void {
-  const el = event.target as HTMLSelectElement
-  const nextScope = el.value as BankVariableScope
+function applyVarScope(nextScope: BankVariableScope): void {
   const item = selectedVariable.value
   if (!item || item.scope === nextScope) return
-  const prevScope = item.scope
   const defaultApiKey =
     nextScope === 'api'
       ? (item.api_key?.trim() || apiKeySuggestions.value[0]?.value || null)
       : null
-  const ok = updateSelectedVariable((next) => {
+  updateSelectedVariable((next) => {
     next.scope = nextScope
     next.api_key = defaultApiKey
   })
-  if (!ok) {
-    el.value = prevScope
-  }
+}
+
+function applyVarApiKey(nextApiKey: string): boolean {
+  const item = selectedVariable.value
+  if (!item || item.scope !== 'api') return true
+  const clean = nextApiKey.trim() || null
+  return updateSelectedVariable((next) => {
+    next.api_key = clean
+  })
 }
 
 function handleVarApiKeyChange(event: Event): void {
-  const el = event.target as HTMLSelectElement | HTMLInputElement
-  const nextApiKey = el.value
+  const el = event.target as HTMLInputElement
   const item = selectedVariable.value
   if (!item || item.scope !== 'api') return
   const prevApiKey = item.api_key ?? ''
-  const clean = nextApiKey.trim() || null
-  const ok = updateSelectedVariable((next) => {
-    next.api_key = clean
-  })
-  if (!ok) {
-    if (el instanceof HTMLSelectElement) {
-      el.value = apiKeySuggestions.value.some((opt) => opt.value === prevApiKey) ? prevApiKey : ''
-    } else {
-      el.value = prevApiKey
-    }
+  if (!applyVarApiKey(el.value)) {
+    el.value = prevApiKey
   }
 }
 
@@ -727,6 +776,25 @@ function handleVarSecretToggle(checked: boolean): void {
   })
   if (ok && checked && workspace.activeWorkspaceId) {
     void workspace.refreshSecretKeys(bankVarSecretScope())
+  }
+}
+
+const batchVarModalOpen = ref(false)
+const batchVarExistingKeys = computed(() =>
+  bankVariables.value.map((item) => `${item.scope}:${item.key}`),
+)
+
+function handleBatchAddVariables(items: BankVariableSpec[]): void {
+  varNotice.value = ''
+  varError.value = ''
+  let lastInserted: BankVariableSpec | null = null
+  for (const item of items) {
+    const inserted = workspace.upsertBankVariable(item)
+    if (inserted) lastInserted = inserted
+  }
+  if (lastInserted) {
+    loadVariableIntoEditor(lastInserted)
+    varNotice.value = t('bank.batchVarAddedMsg', { n: items.length })
   }
 }
 
@@ -1937,41 +2005,29 @@ onBeforeUnmount(() => {
 
                 <div class="sm-field">
                   <label class="sm-field-label" for="sm-bank-ds-type">{{ t('bank.dsDbTypeLabel') }}</label>
-                  <select
+                  <SmSelect
                     id="sm-bank-ds-type"
-                    :value="selectedDs.db_type"
-                    class="sm-select"
+                    :model-value="selectedDs.db_type"
+                    :options="dsDbTypeOptions"
                     :disabled="isReadOnlyDs"
                     data-testid="bank-ds-type-select"
-                    @change="
-                      handleDsDbTypeChange(
-                        ($event.target as HTMLSelectElement).value as DataSourceType,
-                      )
-                    "
-                  >
-                    <option value="mysql">MySQL</option>
-                    <option value="postgres">PostgreSQL</option>
-                    <option value="sqlite">SQLite</option>
-                    <option value="redis">Redis</option>
-                  </select>
+                    @change="handleDsDbTypeChange($event as DataSourceType)"
+                  />
                 </div>
 
                 <div class="sm-field">
                   <label class="sm-field-label" for="sm-bank-ds-scope">{{ t('bank.dsScopeLabel') }}</label>
-                  <select
+                  <SmSelect
                     id="sm-bank-ds-scope"
-                    :value="selectedDs.scope"
-                    class="sm-select"
+                    :model-value="selectedDs.scope"
+                    :options="dsScopeOptions"
                     :disabled="isReadOnlyDs"
                     @change="
                       updateSelectedDatasource((next) => {
-                        next.scope = ($event.target as HTMLSelectElement).value as EnvironmentScope
+                        next.scope = $event as EnvironmentScope
                       })
                     "
-                  >
-                    <option value="local">{{ t('bank.dsScopeLocal') }}</option>
-                    <option value="server">{{ t('bank.dsScopeServer') }}</option>
-                  </select>
+                  />
                 </div>
 
                 <div class="sm-field">
@@ -2190,6 +2246,14 @@ onBeforeUnmount(() => {
               <Plus :size="12" />
               <span>{{ t('bank.addVariableBtn') }}</span>
             </button>
+            <button
+              type="button"
+              class="sm-btn sm-btn--sm"
+              data-testid="bank-batch-add-variable"
+              @click="batchVarModalOpen = true"
+            >
+              <span>{{ t('bank.batchAddVariableBtn') }}</span>
+            </button>
           </div>
 
           <div class="var-scope-filter-bar">
@@ -2331,17 +2395,13 @@ onBeforeUnmount(() => {
 
                 <div class="sm-field">
                   <label class="sm-field-label" for="sm-bank-var-scope">{{ t('bank.varScopeLabel') }}</label>
-                  <select
+                  <SmSelect
                     id="sm-bank-var-scope"
-                    :value="selectedVariable.scope"
-                    class="sm-select"
+                    :model-value="selectedVariable.scope"
+                    :options="varScopeOptions"
                     data-testid="bank-var-scope-select"
-                    @change="handleVarScopeChange($event)"
-                  >
-                    <option value="global">{{ t('bank.varScopeGlobal') }}</option>
-                    <option value="api">{{ t('bank.varScopeApi') }}</option>
-                    <option value="scenario">{{ t('bank.varScopeScenario') }}</option>
-                  </select>
+                    @change="applyVarScope($event as BankVariableScope)"
+                  />
                 </div>
 
                 <div class="sm-field">
@@ -2367,26 +2427,19 @@ onBeforeUnmount(() => {
                   {{ t('bank.varApiKeyLabel') }}
                 </label>
                 <div class="sm-field-grid">
-                  <select
+                  <SmSelect
                     v-if="apiKeySuggestions.length > 0"
-                    class="sm-select sm-mono"
-                    :value="
+                    class="sm-mono"
+                    :model-value="
                       apiKeySuggestions.some((opt) => opt.value === selectedVariable?.api_key)
                         ? (selectedVariable.api_key ?? '')
                         : ''
                     "
+                    :options="varApiKeyOptions"
                     data-testid="bank-var-api-select"
-                    @change="handleVarApiKeyChange($event)"
-                  >
-                    <option value="">{{ t('bank.varApiKeySelectPlaceholder') }}</option>
-                    <option
-                      v-for="opt in apiKeySuggestions"
-                      :key="opt.value"
-                      :value="opt.value"
-                    >
-                      {{ opt.label }}
-                    </option>
-                  </select>
+                    :menu-min-width="240"
+                    @change="applyVarApiKey($event)"
+                  />
                   <input
                     id="sm-bank-var-api-key"
                     :value="selectedVariable.api_key ?? ''"
@@ -2422,6 +2475,7 @@ onBeforeUnmount(() => {
                   textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.varValuePlaceholder')"
                   data-testid="bank-var-plain-value"
+                  scene="bank_var"
                   @update:model-value="
                     updateSelectedVariable((next) => {
                       next.value = $event
@@ -2633,50 +2687,33 @@ onBeforeUnmount(() => {
 
                 <div class="sm-field">
                   <label class="sm-field-label" for="sm-bank-op-type">{{ t('bank.opTypeLabel') }}</label>
-                  <select
+                  <SmSelect
                     id="sm-bank-op-type"
-                    :value="selectedOp.op_type"
-                    class="sm-select"
+                    :model-value="selectedOp.op_type"
+                    :options="opTypeOptions"
                     data-testid="bank-op-type-select"
-                    @change="
-                      handleOpTypeChange(
-                        ($event.target as HTMLSelectElement).value as BankOperationType,
-                      )
-                    "
-                  >
-                    <option value="db_query">db_query (SQL)</option>
-                    <option value="redis_cmd">redis_cmd (Redis)</option>
-                  </select>
+                    @change="handleOpTypeChange($event as BankOperationType)"
+                  />
                 </div>
 
                 <div class="sm-field">
                   <label class="sm-field-label" for="sm-bank-op-ds">
                     {{ t('bank.opDatasourceLabel') }}
                   </label>
-                  <select
+                  <SmSelect
                     id="sm-bank-op-ds"
-                    :value="selectedOp.datasource_key"
-                    class="sm-select sm-mono"
+                    class="sm-mono"
+                    :model-value="selectedOp.datasource_key"
+                    :options="opDatasourceOptions"
+                    :placeholder="t('bank.opNoDatasourcesHint')"
                     data-testid="bank-op-ds-select"
+                    :menu-min-width="220"
                     @change="
                       updateSelectedOperation((next) => {
-                        next.datasource_key = ($event.target as HTMLSelectElement).value
+                        next.datasource_key = $event
                       })
                     "
-                  >
-                    <option v-if="datasources.length === 0" value="">
-                      {{ t('bank.opNoDatasourcesHint') }}
-                    </option>
-                    <option
-                      v-if="selectedOp.datasource_key && !datasourceExistsForSelectedOp"
-                      :value="selectedOp.datasource_key"
-                    >
-                      {{ t('bank.opDatasourceMissingOption', { key: selectedOp.datasource_key }) }}
-                    </option>
-                    <option v-for="ds in datasources" :key="ds.key" :value="ds.key">
-                      {{ ds.name || ds.key }} ({{ ds.key }} · {{ ds.db_type }})
-                    </option>
-                  </select>
+                  />
                 </div>
 
                 <div class="sm-field">
@@ -2748,6 +2785,7 @@ onBeforeUnmount(() => {
                   textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.opSqlPlaceholder')"
                   data-testid="bank-op-sql-input"
+                  scene="bank_step"
                   @update:model-value="
                     updateSelectedOperation((next) => {
                       next.sql_text = $event
@@ -2812,6 +2850,7 @@ onBeforeUnmount(() => {
                         :model-value="arg"
                         input-class="sm-input sm-mono flex-1"
                         :placeholder="t('bank.opRedisArgPlaceholder')"
+                        scene="bank_step"
                         @update:model-value="handleUpdateRedisArg(idx, $event)"
                       />
                       <button
@@ -2953,6 +2992,7 @@ onBeforeUnmount(() => {
                   textarea-class="sm-textarea sm-mono"
                   :placeholder="t('bank.opRuntimeVarsPlaceholder')"
                   data-testid="bank-op-vars-input"
+                  scene="bank_var"
                   @update:model-value="handleOpVarsInput($event)"
                 />
                 <span v-if="opVarsError" class="field-error-text">{{ opVarsError }}</span>
@@ -3107,6 +3147,15 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </template>
+
+    <BatchVarModal
+      :open="batchVarModalOpen"
+      :default-scope="varScopeFilter === 'all' ? 'global' : varScopeFilter"
+      :default-api-key="apiKeySuggestions[0]?.value ?? null"
+      :existing-keys="batchVarExistingKeys"
+      @close="batchVarModalOpen = false"
+      @save="handleBatchAddVariables"
+    />
   </section>
 </template>
 

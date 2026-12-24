@@ -29,6 +29,7 @@ import {
   autoCloseTemplateBrace,
   buildVarSuggestions,
   insertSuggestion,
+  placeSuggestDetailCard,
   resolveStaticSuggestions,
   resolveVarPreview,
   typedTemplateFragment,
@@ -291,10 +292,40 @@ test('buildVarSuggestions ranks scopes, filters namespaces case-insensitively, m
   const tokItems = buildVarSuggestions('tok', ctx)
   assert.ok(tokItems.some((item) => item.label === 'vars.API_TOKEN'))
 
-  // Namespace drill-downs
-  const reqItems = buildVarSuggestions('request.', ctx)
+  // Namespace drill-downs: outbound_request hides request.*, mock_body exposes all 9
+  assert.equal(buildVarSuggestions('request.', ctx).length, 0)
+  const reqItems = buildVarSuggestions('request.', { ...ctx, scene: 'mock_body' })
   assert.equal(reqItems.length, 9)
   assert.ok(reqItems.some((item) => item.label === 'request.path_params'))
+
+  const testFns = [
+    ...SAMPLE_FUNCTIONS,
+    { name: 'md5', category: 'encode', signature: 'md5(str)', returns: 'string', description: 'MD5' },
+    { name: 'random_int', category: 'random', signature: 'random_int(min, max)', returns: 'number', description: '随机整数' },
+    { name: 'http_get', category: 'http', signature: 'http_get(url, opts?)', returns: 'any', description: 'GET' },
+  ]
+  const matchCtx = { ...ctx, scene: 'match_condition' as const, functions: testFns }
+  assert.equal(buildVarSuggestions('request.', matchCtx).length, 9)
+  assert.ok(buildVarSuggestions('md', matchCtx).some((i) => i.label === 'md5'))
+  assert.ok(!buildVarSuggestions('rand', matchCtx).some((i) => i.label === 'random_int'))
+  assert.ok(!buildVarSuggestions('faker.', matchCtx).some((i) => i.label.startsWith('faker.')))
+  assert.ok(!buildVarSuggestions('http_', matchCtx).some((i) => i.label === 'http_get'))
+
+  const bankVarCtx = { ...ctx, scene: 'bank_var' as const, functions: testFns }
+  assert.equal(buildVarSuggestions('request.', bankVarCtx).length, 0)
+  assert.ok(!buildVarSuggestions('http_', bankVarCtx).some((i) => i.label === 'http_get'))
+  assert.ok(buildVarSuggestions('rand', bankVarCtx).some((i) => i.label === 'random_int'))
+
+  const apiStepCtx = { ...ctx, scene: 'api_step' as const, functions: testFns }
+  assert.equal(buildVarSuggestions('request.', apiStepCtx).length, 9)
+  assert.ok(!buildVarSuggestions('http_', apiStepCtx).some((i) => i.label === 'http_get'))
+
+  const assertionCtx = { ...ctx, scene: 'assertion' as const, functions: testFns }
+  assert.equal(buildVarSuggestions('request.', assertionCtx).length, 0)
+  assert.ok(buildVarSuggestions('md', assertionCtx).some((i) => i.label === 'md5'))
+  assert.ok(!buildVarSuggestions('rand', assertionCtx).some((i) => i.label === 'random_int'))
+  assert.ok(!buildVarSuggestions('faker.', assertionCtx).some((i) => i.label.startsWith('faker.')))
+  assert.ok(!buildVarSuggestions('http_', assertionCtx).some((i) => i.label === 'http_get'))
 
   const fakerItems = buildVarSuggestions('faker.id', ctx)
   assert.equal(fakerItems.length, 1)
@@ -481,39 +512,44 @@ test('browser demo transport serves template function catalog and Monaco provide
   )
   assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.API_TOKEN'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.tenant'))
-  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.interface.order_id'))
+  // Unified Desktop engine consistently emits flat vars.<name> at root `${` (matching VarInput);
+  // namespaced `vars.interface.order_id` is exposed under `${vars.` and `${vars.interface.`.
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.order_id'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'vars.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'request.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'faker.'))
   assert.ok(rootRes.suggestions.some((s) => s.label === 'uuid'))
-  assert.ok(rootRes.suggestions.some((s) => s.label === 'faker.id_card_cn'))
+  // Faker methods are grouped under faker.* / faker_<locale>.* rather than flattened at root `${`
+  assert.equal(rootRes.suggestions.some((s) => s.label === 'faker.id_card_cn'), false)
+  assert.ok(rootRes.suggestions.some((s) => s.label === 'faker_ja.'))
 
-  // Without trailing dot (`${vars`), env and direct global suggestions include leading `.`
+  // Without trailing dot (`${vars`), engine returns full vars.* paths replacing the entire `vars` fragment
   const varsNoDot = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"auth":"${vars"}' },
     { lineNumber: 1, column: 16 },
   )
-  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, '.API_TOKEN')
-  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'tenant')?.insertText, '.tenant')
+  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, 'vars.API_TOKEN')
+  assert.equal(varsNoDot.suggestions.find((s) => s.label === 'vars.tenant')?.insertText, 'vars.tenant')
 
   const fakerRes = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"id":"${faker.id"}' },
     { lineNumber: 1, column: 18 },
   )
   assert.equal(fakerRes.suggestions.length, 1)
-  assert.equal(fakerRes.suggestions[0]?.label, 'id_card_cn')
+  assert.equal(fakerRes.suggestions[0]?.label, 'faker.id_card_cn')
+  assert.equal(fakerRes.suggestions[0]?.filterText, 'faker.id_card_cn')
   assert.equal(fakerRes.suggestions[0]?.insertText, 'faker.id_card_cn($0)')
 
   const varsRes = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"auth":"${vars.}' },
     { lineNumber: 1, column: 17 },
   )
-  assert.equal(varsRes.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, 'API_TOKEN')
-  assert.equal(varsRes.suggestions.find((s) => s.label === 'tenant')?.insertText, 'tenant')
-  assert.ok(varsRes.suggestions.some((s) => s.label === 'global'))
-  assert.ok(varsRes.suggestions.some((s) => s.label === 'interface'))
+  assert.equal(varsRes.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, 'vars.API_TOKEN')
+  assert.equal(varsRes.suggestions.find((s) => s.label === 'vars.tenant')?.insertText, 'vars.tenant')
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'vars.global.'))
+  assert.ok(varsRes.suggestions.some((s) => s.label === 'vars.interface.'))
 
-  // Bare $ in JSON key position prioritizes SimMock directives ($if / $raw / ...)
+  // Bare $ in JSON key position returns ONLY the 6 SimMock directive keywords ($if / $raw / ...)
   const keyBare = await providerObj.provideCompletionItems(
     { getLineContent: () => '"$": "${x}"' },
     { lineNumber: 1, column: 3 },
@@ -525,16 +561,11 @@ test('browser demo transport serves template function catalog and Monaco provide
     ifItem?.range ? { s: ifItem.range.startColumn, e: ifItem.range.endColumn } : null,
     { s: 2, e: 3 },
   )
-  assert.equal(
-    keyBare.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText,
-    '${vars.API_TOKEN}',
-  )
-  assert.equal(
-    keyBare.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.filterText,
-    '$vars.API_TOKEN',
-  )
+  assert.equal(keyBare.suggestions.some((s) => s.label === '$default'), true)
+  assert.equal(keyBare.suggestions.length, 7)
+  assert.equal(keyBare.suggestions.some((s) => s.label === 'vars.API_TOKEN'), false)
 
-  // Bare $ in JSON value position wraps variables/functions and excludes directives
+  // Bare $ in JSON value position wraps variables/functions (with default args snippet) and excludes directives
   const valBare = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"id":"$"}' },
     { lineNumber: 1, column: 9 },
@@ -542,7 +573,7 @@ test('browser demo transport serves template function catalog and Monaco provide
   assert.equal(valBare.suggestions.some((s) => s.label === '$if'), false)
   assert.equal(
     valBare.suggestions.find((s) => s.label === 'random_int')?.insertText,
-    '\\${random_int($0)}',
+    '\\${random_int(${1:1, 100})}',
   )
   assert.equal(
     valBare.suggestions.find((s) => s.label === 'random_int')?.insertTextRules,
@@ -554,8 +585,8 @@ test('browser demo transport serves template function catalog and Monaco provide
     { getLineContent: () => '{"a":"$vars."}' },
     { lineNumber: 1, column: 13 },
   )
-  assert.equal(bareVars.suggestions.find((s) => s.label === 'API_TOKEN')?.insertText, '${vars.API_TOKEN}')
-  assert.equal(bareVars.suggestions.find((s) => s.label === 'global')?.insertText, '\\${vars.global.$0}')
+  assert.equal(bareVars.suggestions.find((s) => s.label === 'vars.API_TOKEN')?.insertText, '${vars.API_TOKEN}')
+  assert.equal(bareVars.suggestions.find((s) => s.label === 'vars.global.')?.insertText, '\\${vars.global.$0}')
 
   const bareFaker = await providerObj.provideCompletionItems(
     { getLineContent: () => '{"a":"$faker.id"}' },
@@ -730,4 +761,91 @@ test('registerTplCompletion disposes stale global HMR disposables before re-regi
     assert.equal(activeCompletion.get(lang), 0, `Expected 0 active completion providers for ${lang}`)
     assert.equal(activeHover.get(lang), 0, `Expected 0 active hover providers for ${lang}`)
   }
+})
+
+test('focus protection contracts hold in VarSuggestPopup, VarInput, VarTextArea, and MockRulesEditor', () => {
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
+  const popupSrc = fs.readFileSync(path.join(srcDir, 'components', 'common', 'VarSuggestPopup.vue'), 'utf8')
+  const inputSrc = fs.readFileSync(path.join(srcDir, 'components', 'common', 'VarInput.vue'), 'utf8')
+  const textareaSrc = fs.readFileSync(path.join(srcDir, 'components', 'common', 'VarTextArea.vue'), 'utf8')
+  const mockRulesSrc = fs.readFileSync(path.join(srcDir, 'components', 'api', 'MockRulesEditor.vue'), 'utf8')
+
+  assert.ok(popupSrc.includes('@mousedown="handlePopupMousedown"'))
+  assert.ok(popupSrc.includes("emit('scrollbar-mousedown')"))
+  assert.ok(popupSrc.includes('@mousedown.prevent.stop="emit(\'pick\', idx)"'))
+  assert.ok(popupSrc.includes('@click.prevent.stop'))
+
+  for (const [name, src] of [
+    ['VarInput.vue', inputSrc],
+    ['VarTextArea.vue', textareaSrc],
+  ] as const) {
+    assert.ok(src.includes('let isComposing = false'), `${name} should track IME composition`)
+    assert.ok(src.includes('@compositionstart="handleCompositionStart"'), `${name} should bind compositionstart`)
+    assert.ok(src.includes('@compositionend="handleCompositionEnd"'), `${name} should bind compositionend`)
+    assert.ok(src.includes('@scrollbar-mousedown="handlePopupScrollbarMousedown"'), `${name} should handle scrollbar drag`)
+    assert.ok(src.includes('clearBlurTimer()'), `${name} should clear blurTimer before focus restore`)
+    assert.ok(src.includes('@click.stop.prevent'), `${name} should prevent {x} trigger click bubbling to <label>`)
+  }
+
+  assert.ok(mockRulesSrc.includes('reconcileHeaderKvRows'))
+  assert.ok(mockRulesSrc.includes('headersRecordFromKvRows'))
+})
+
+test('placeSuggestDetailCard, desktop VarSuggestPopup detail card, and unified Monaco suggest skin', () => {
+  const rightPlaced = placeSuggestDetailCard(
+    { left: 100, top: 120, width: 320, height: 268 },
+    { width: 288, height: 140 },
+    { width: 1280, height: 720 },
+  )
+  assert.equal(rightPlaced.placement, 'right')
+  assert.equal(rightPlaced.left, 426)
+
+  const leftPlaced = placeSuggestDetailCard(
+    { left: 900, top: 120, width: 320, height: 268 },
+    { width: 288, height: 140 },
+    { width: 1280, height: 720 },
+  )
+  assert.equal(leftPlaced.placement, 'left')
+  assert.equal(leftPlaced.left, 606)
+
+  const narrowBottom = placeSuggestDetailCard(
+    { left: 40, top: 40, width: 320, height: 200 },
+    { width: 288, height: 140 },
+    { width: 420, height: 640 },
+  )
+  assert.equal(narrowBottom.placement, 'bottom')
+  assert.ok(narrowBottom.left >= 8 && narrowBottom.left + narrowBottom.width <= 420 - 8)
+
+  const narrowTop = placeSuggestDetailCard(
+    { left: 40, top: 360, width: 320, height: 220 },
+    { width: 288, height: 140 },
+    { width: 420, height: 600 },
+  )
+  assert.equal(narrowTop.placement, 'top')
+  assert.ok(narrowTop.left >= 8 && narrowTop.left + narrowTop.width <= 420 - 8)
+
+  const clampedBottom = placeSuggestDetailCard(
+    { left: 100, top: 620, width: 320, height: 200 },
+    { width: 288, height: 140 },
+    { width: 1280, height: 720 },
+  )
+  assert.ok(clampedBottom.top >= 8 && clampedBottom.top + 140 <= 720 - 8)
+  assert.equal(clampedBottom.top, 572)
+
+  const srcDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src')
+  const popupSrc = fs.readFileSync(path.join(srcDir, 'components', 'common', 'VarSuggestPopup.vue'), 'utf8')
+  const editorSrc = fs.readFileSync(path.join(srcDir, 'components', 'MonacoTemplateEditor.vue'), 'utf8')
+  const cssSrc = fs.readFileSync(path.join(srcDir, 'styles', 'workbench.css'), 'utf8')
+
+  assert.ok(popupSrc.includes('sm-var-suggest-detail-card'))
+  assert.ok(popupSrc.includes('sm-var-suggest-info-btn'))
+  assert.ok(popupSrc.includes('sm-var-suggest-footer-toggle'))
+  assert.ok(popupSrc.includes('@mousedown.stop.prevent'))
+  assert.equal(popupSrc.includes('<button\n          v-for="(item, idx) in items"'), false)
+  assert.match(popupSrc, /role="option"[\s\S]*?<button[^>]*class="sm-var-suggest-info-btn"/)
+
+  assert.ok(editorSrc.includes('editorSuggestWidget.focusHighlightForeground'))
+  assert.match(editorSrc, /showStatusBar:\s*true/)
+  assert.ok(cssSrc.includes('body .monaco-editor .suggest-widget'))
+  assert.ok(cssSrc.includes('body .monaco-editor .suggest-details'))
 })

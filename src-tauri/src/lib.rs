@@ -503,6 +503,7 @@ pub fn run() {
             let _ = menu::install_app_menu(&handle);
             if let Some(win) = handle.get_webview_window("main") {
                 restore_and_sanitize_main_window(&win);
+                let _ = win.set_theme(Some(tauri::Theme::Dark));
             }
 
             let data_dir = handle.path().app_data_dir().map_err(|err| {
@@ -608,6 +609,7 @@ pub fn run() {
             commands::save_file,
             commands::update_tray_services,
             commands::set_close_behavior,
+            commands::set_app_locale,
         ])
         .build(tauri::generate_context!())
     {

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 import { useI18n } from 'vue-i18n'
@@ -9,7 +11,6 @@ import {
   Database,
   Globe,
   Plus,
-  ShieldCheck,
   Sliders,
   Trash2,
 } from 'lucide-vue-next'
@@ -20,6 +21,7 @@ import type {
   ScenarioStepSpec,
 } from '../../types/host.ts'
 import { cloneValue, createDefaultScenarioStep } from '../../utils/apiDraft.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -27,14 +29,33 @@ const props = withDefaults(
     title: string
     availableApiKeys?: string[]
     availableBankOps?: string[]
-    showNoJsBanner?: boolean
+    interfaceVars?: string[]
   }>(),
   {
     availableApiKeys: () => [],
     availableBankOps: () => [],
-    showNoJsBanner: false,
+    interfaceVars: () => [],
   },
 )
+
+function priorStepVars(stepIndex: number): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (raw: string | null | undefined) => {
+    const name = raw?.trim()
+    if (!name || seen.has(name)) return
+    seen.add(name)
+    out.push(name)
+  }
+  for (const name of props.interfaceVars) push(name)
+  for (let i = 0; i < stepIndex; i += 1) {
+    const step = props.modelValue[i]
+    if (!step) continue
+    if (step.kind === 'set_var') push(step.var_name)
+    for (const ext of step.extract ?? []) push(ext.var)
+  }
+  return out
+}
 
 const emit = defineEmits<{
   (event: 'update:modelValue', steps: ScenarioStepSpec[]): void
@@ -50,6 +71,17 @@ const STEP_KINDS: Array<{ kind: ScenarioStepKind; labelKey: string }> = [
 ]
 
 const EXTRACT_SOURCES = ['body', 'header', 'status', 'result'] as const
+
+const stepKindOptions = computed<SmSelectOption[]>(() =>
+  STEP_KINDS.map((item) => ({
+    value: item.kind,
+    label: stepKindLabel(item.kind),
+  })),
+)
+
+const extractSourceOptions = computed<SmSelectOption[]>(() =>
+  EXTRACT_SOURCES.map((src) => ({ value: src, label: src })),
+)
 
 function stepKindLabel(kind: ScenarioStepKind): string {
   const found = STEP_KINDS.find((item) => item.kind === kind)
@@ -158,14 +190,6 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
 
 <template>
   <div class="pipeline-editor">
-    <div v-if="showNoJsBanner" class="sm-alert sm-alert--info">
-      <ShieldCheck :size="15" class="banner-icon" />
-      <div class="banner-body">
-        <div class="banner-title">{{ t('api.noJsBannerTitle') }}</div>
-        <div class="banner-desc">{{ t('api.noJsBannerDesc') }}</div>
-      </div>
-    </div>
-
     <div class="sm-section-header">
       <h3 class="sm-section-title">
         <span>{{ title }}</span>
@@ -202,15 +226,13 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
             <Clock v-else :size="13" />
           </span>
 
-          <select
-            class="sm-select step-kind-select"
-            :value="step.kind"
-            @change="handleChangeKind(idx, ($event.target as HTMLSelectElement).value as ScenarioStepKind)"
-          >
-            <option v-for="item in STEP_KINDS" :key="item.kind" :value="item.kind">
-              {{ stepKindLabel(item.kind) }}
-            </option>
-          </select>
+          <SmSelect
+            class="step-kind-select"
+            :model-value="step.kind"
+            :options="stepKindOptions"
+            :menu-min-width="150"
+            @change="handleChangeKind(idx, $event as ScenarioStepKind)"
+          />
 
           <span class="step-id sm-mono">{{ step.id }}</span>
 
@@ -269,6 +291,8 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
               <VarInput
                 input-class="sm-input sm-mono compact-input"
                 :model-value="formatJsonInput(step.value)"
+                :interface-vars="priorStepVars(idx)"
+                scene="bank_step"
                 placeholder="${faker.uuid()}"
                 @update:model-value="
                   mutateStep(idx, (s) => {
@@ -302,6 +326,8 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
                 :rows="2"
                 textarea-class="sm-textarea sm-mono"
                 :model-value="step.override_body ?? ''"
+                :interface-vars="priorStepVars(idx)"
+                scene="bank_step"
                 placeholder='{"key": "${vars.token}"}'
                 @update:model-value="
                   mutateStep(idx, (s) => {
@@ -387,22 +413,12 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
                     )
                   "
                 />
-                <select
-                  class="sm-select compact-input"
-                  :value="ext.source"
-                  @change="
-                    handleUpdateExtract(
-                      idx,
-                      extIdx,
-                      'source',
-                      ($event.target as HTMLSelectElement).value,
-                    )
-                  "
-                >
-                  <option v-for="src in EXTRACT_SOURCES" :key="src" :value="src">
-                    {{ src }}
-                  </option>
-                </select>
+                <SmSelect
+                  class="compact-input"
+                  :model-value="ext.source"
+                  :options="extractSourceOptions"
+                  @change="handleUpdateExtract(idx, extIdx, 'source', $event)"
+                />
                 <input
                   type="text"
                   class="sm-input sm-mono compact-input"
@@ -439,27 +455,6 @@ function handleRemoveExtract(stepIndex: number, extractIndex: number): void {
   display: flex;
   flex-direction: column;
   gap: 10px;
-}
-
-.banner-icon {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.banner-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.banner-title {
-  font-weight: 600;
-  font-size: 12px;
-}
-
-.banner-desc {
-  font-size: 11.5px;
-  opacity: 0.92;
 }
 
 .add-step-bar {

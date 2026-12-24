@@ -117,11 +117,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 67 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 68 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 67)
+  assert.equal(commands.length, 68)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -130,7 +130,7 @@ test('all 67 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 67 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -267,7 +267,7 @@ test('HostClient maps all 67 IPC commands, camelCase Tauri arguments, Channels, 
   await client.secretListKeys('ws-1')
   await client.secretHas('ws-1', 'API_KEY')
 
-  // Platform, Dialog & Tray (8)
+  // Platform, Dialog & Tray (9)
   await client.getPlatformInfo()
   await client.setWindowThemeBg('dark')
   await client.openLogsDir()
@@ -276,8 +276,9 @@ test('HostClient maps all 67 IPC commands, camelCase Tauri arguments, Channels, 
   await client.saveFile('export.json')
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
+  await client.setAppLocale('zh-CN')
 
-  assert.equal(recorded.length, 67)
+  assert.equal(recorded.length, 68)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -285,6 +286,7 @@ test('HostClient maps all 67 IPC commands, camelCase Tauri arguments, Channels, 
 
   // Verify Tauri v2 camelCase parameter keys on critical commands
   const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(byCmd('set_app_locale'), { locale: 'zh-CN' })
   assert.deepEqual(byCmd('workspace_save_requests'), {
     workspaceId: 'ws-1',
     requests: [],

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { MoreHorizontal, Pin, PinOff, Plus, X, Zap } from 'lucide-vue-next'
+import { Clock, MoreHorizontal, Pin, PinOff, Plus, X, Zap } from 'lucide-vue-next'
 import { useTabsStore, type WorkbenchTab } from '../../stores/tabs.ts'
 import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
 
@@ -26,6 +26,13 @@ const contextMenu = ref<{
 
 function handleTabClick(tabId: string): void {
   tabs.setActiveTab(tabId)
+}
+
+function formatTabTitle(tab: WorkbenchTab): string {
+  if (tab.kind === 'quick_request' && !tab.historyId && /^Quick\s+/.test(tab.title)) {
+    return t('workbench.quickTabTitle', { badge: protocolDisplayBadge(tab.protocol, tab.method).label })
+  }
+  return tab.title
 }
 
 function handleTabAuxClick(event: MouseEvent, tabId: string): void {
@@ -159,14 +166,19 @@ onBeforeUnmount(() => {
         }"
         role="tab"
         :aria-selected="tab.id === tabs.activeTabId"
-        :title="tab.title"
+        :title="tab.tooltip || formatTabTitle(tab)"
         @click="handleTabClick(tab.id)"
         @auxclick="handleTabAuxClick($event, tab.id)"
         @dblclick="handleTabDblClick(tab.id)"
         @contextmenu.prevent="handleTabContextMenu($event, tab)"
       >
+        <Clock
+          v-if="tab.kind === 'quick_request' && tab.historyId"
+          :size="11"
+          class="tab-history-icon"
+        />
         <Zap
-          v-if="tab.kind === 'quick_request'"
+          v-else-if="tab.kind === 'quick_request'"
           :size="11"
           class="tab-quick-icon"
         />
@@ -177,7 +189,7 @@ onBeforeUnmount(() => {
           {{ protocolDisplayBadge(tab.protocol, tab.method).label }}
         </span>
 
-        <span class="tab-title truncate">{{ tab.title }}</span>
+        <span class="tab-title truncate">{{ formatTabTitle(tab) }}</span>
 
         <span
           v-if="tab.dirty"
@@ -342,6 +354,11 @@ onBeforeUnmount(() => {
   right: 0;
   height: 2px;
   background: var(--sm-wb-accent);
+}
+
+.tab-history-icon {
+  color: var(--sm-wb-accent);
+  flex-shrink: 0;
 }
 
 .tab-quick-icon {

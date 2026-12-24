@@ -5,6 +5,8 @@ import { AlertTriangle, KeyRound, ShieldCheck } from 'lucide-vue-next'
 import { hostClient } from '../../services/hostClient.ts'
 import type { ApiKeyLocation, RequestAuthKind, RequestAuthSpec } from '../../types/host.ts'
 import { detectSuspectedPlaintextSecret } from '../../utils/httpDebugHelpers.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 
 const props = defineProps<{
@@ -19,6 +21,18 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const notice = ref('')
+
+const authKindOptions = computed<SmSelectOption[]>(() => [
+  { value: 'none', label: t('api.authNone') },
+  { value: 'bearer', label: t('api.authBearer') },
+  { value: 'basic', label: t('api.authBasic') },
+  { value: 'api_key', label: t('api.authApiKey') },
+])
+
+const apiKeyInOptions = computed<SmSelectOption[]>(() => [
+  { value: 'header', label: t('api.authInHeader') },
+  { value: 'query', label: t('api.authInQuery') },
+])
 
 const suspectedSecretField = computed<'token' | 'password' | 'api_key_value' | null>(() => {
   const auth = props.modelValue
@@ -68,17 +82,13 @@ async function handleStoreSecretInKeyring(): Promise<void> {
   <div class="auth-editor">
     <div class="auth-row">
       <label class="auth-label" for="sm-auth-kind">{{ t('api.authTypeLabel') }}</label>
-      <select
+      <SmSelect
         id="sm-auth-kind"
-        class="sm-select auth-select"
-        :value="modelValue.kind"
-        @change="updateAuth({ kind: ($event.target as HTMLSelectElement).value as RequestAuthKind })"
-      >
-        <option value="none">{{ t('api.authNone') }}</option>
-        <option value="bearer">{{ t('api.authBearer') }}</option>
-        <option value="basic">{{ t('api.authBasic') }}</option>
-        <option value="api_key">{{ t('api.authApiKey') }}</option>
-      </select>
+        class="auth-select"
+        :model-value="modelValue.kind"
+        :options="authKindOptions"
+        @change="updateAuth({ kind: $event as RequestAuthKind })"
+      />
     </div>
 
     <div v-if="modelValue.kind === 'none'" class="auth-none-hint">
@@ -95,6 +105,7 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           :model-value="modelValue.token"
           placeholder="${vars.API_TOKEN}"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="updateAuth({ token: $event })"
         />
       </div>
@@ -109,6 +120,7 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           :model-value="modelValue.username"
           placeholder="admin"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="updateAuth({ username: $event })"
         />
       </div>
@@ -121,6 +133,7 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           :model-value="modelValue.password"
           placeholder="${vars.BASIC_PASSWORD}"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="updateAuth({ password: $event })"
         />
       </div>
@@ -129,13 +142,14 @@ async function handleStoreSecretInKeyring(): Promise<void> {
     <template v-else-if="modelValue.kind === 'api_key'">
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-key-name">{{ t('api.authApiKeyName') }}</label>
-        <input
+        <VarInput
           id="sm-auth-key-name"
-          type="text"
-          class="sm-input sm-mono auth-input"
-          :value="modelValue.api_key_name"
+          input-class="sm-input sm-mono auth-input"
+          :model-value="modelValue.api_key_name"
           placeholder="X-API-Key"
-          @input="updateAuth({ api_key_name: ($event.target as HTMLInputElement).value })"
+          :interface-vars="interfaceVars"
+          scene="outbound_request"
+          @update:model-value="updateAuth({ api_key_name: $event })"
         />
       </div>
       <div class="auth-row">
@@ -146,20 +160,19 @@ async function handleStoreSecretInKeyring(): Promise<void> {
           :model-value="modelValue.api_key_value"
           placeholder="${vars.API_KEY}"
           :interface-vars="interfaceVars"
+          scene="outbound_request"
           @update:model-value="updateAuth({ api_key_value: $event })"
         />
       </div>
       <div class="auth-row">
         <label class="auth-label" for="sm-auth-key-in">{{ t('api.authApiKeyIn') }}</label>
-        <select
+        <SmSelect
           id="sm-auth-key-in"
-          class="sm-select auth-select"
-          :value="modelValue.api_key_in"
-          @change="updateAuth({ api_key_in: ($event.target as HTMLSelectElement).value as ApiKeyLocation })"
-        >
-          <option value="header">{{ t('api.authInHeader') }}</option>
-          <option value="query">{{ t('api.authInQuery') }}</option>
-        </select>
+          class="auth-select"
+          :model-value="modelValue.api_key_in"
+          :options="apiKeyInOptions"
+          @change="updateAuth({ api_key_in: $event as ApiKeyLocation })"
+        />
       </div>
     </template>
 

@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
+import SmSelect from '../common/SmSelect.vue'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
   useDebugStore,
@@ -42,6 +43,7 @@ import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatXmlSimple, parseSetCookieHeaders } from '../../utils/httpDebugHelpers.ts'
 import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 
 const props = withDefaults(
   defineProps<{
@@ -67,6 +69,14 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+
+const expectedSourceOptions = computed<SmSelectOption[]>(() => [
+  ...(props.api?.examples ?? []).map((stub, idx) => ({
+    value: `stub:${idx}`,
+    label: `Stub: ${stub.name} (${stub.status_code})`,
+  })),
+  { value: '__manual__', label: t('api.schemaDiffManualJson') },
+])
 const debug = useDebugStore()
 const workbench = useWorkbenchStore()
 
@@ -863,7 +873,7 @@ function handleConfirmAppendStub(): void {
         <button
           v-if="showSaveToMock && !collapsed"
           type="button"
-          class="sm-btn sm-btn--primary sm-btn--sm"
+          class="sm-btn sm-btn--primary sm-btn--sm save-to-mock-btn"
           data-testid="save-to-mock-btn"
           :disabled="!hasAnyResponse && !state.url.trim()"
           :title="t('saveToMock.triggerTooltip')"
@@ -1447,16 +1457,12 @@ function handleConfirmAppendStub(): void {
         <div class="diff-controls">
           <label class="sm-field diff-source-field">
             <span class="sm-field-label">{{ t('api.schemaDiffExpectedSource') }}</span>
-            <select v-model="expectedSourceKey" class="sm-select compact-input">
-              <option
-                v-for="(stub, idx) in api?.examples ?? []"
-                :key="idx"
-                :value="`stub:${idx}`"
-              >
-                Stub: {{ stub.name }} ({{ stub.status_code }})
-              </option>
-              <option value="__manual__">{{ t('api.schemaDiffManualJson') }}</option>
-            </select>
+            <SmSelect
+              v-model="expectedSourceKey"
+              class="compact-input"
+              :options="expectedSourceOptions"
+              :menu-min-width="220"
+            />
           </label>
 
           <label class="sm-checkbox-label diff-checkbox">
@@ -1667,6 +1673,7 @@ function handleConfirmAppendStub(): void {
 }
 
 .response-title {
+  min-width: 62px;
   font-size: 12px;
   font-weight: 600;
   color: var(--sm-wb-text);
@@ -1681,6 +1688,11 @@ function handleConfirmAppendStub(): void {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.save-to-mock-btn {
+  min-width: 162px;
+  justify-content: flex-start;
 }
 
 .response-banner {

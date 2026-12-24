@@ -38,6 +38,9 @@ html.dark {
   --sm-code-border: #2e3036;
   --sm-code-text: #d4d4d4;
   --sm-code-line-no: #8b949e;
+  --sm-code-var-pill-bg: rgba(249, 115, 22, 0.16);
+  --sm-code-var-unclosed-bg: rgba(244, 63, 94, 0.13);
+  --sm-code-var-unclosed-border: #f43f5e;
 
   --sm-method-get-fg: #56d364;
   --sm-method-get-bg: rgba(86, 211, 100, 0.14);

@@ -30,6 +30,8 @@ import {
   type ImportReportSummary,
 } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 
 type ModalTab = 'import' | 'export'
 type ImportFormatSelection = 'auto' | ImportFormat
@@ -87,6 +89,34 @@ const EXPORT_FORMATS: Array<{ value: ExportFormatInput; labelKey: string; ext: s
 const reportSummary = computed<ImportReportSummary | null>(() =>
   importReport.value ? summarizeImportReport(importReport.value) : null,
 )
+
+const importFormatOptions = computed<SmSelectOption[]>(() =>
+  IMPORT_FORMATS.map((opt) => ({
+    value: opt.value,
+    label: t(opt.labelKey),
+  })),
+)
+
+const importTargetModeOptions = computed<SmSelectOption[]>(() => [
+  { value: 'mock_only', label: t('importExport.targetMockOnly') },
+  { value: 'both', label: t('importExport.targetBoth') },
+  { value: 'requests_only', label: t('importExport.targetRequestsOnly') },
+])
+
+const exportFormatOptions = computed<SmSelectOption[]>(() =>
+  EXPORT_FORMATS.map((opt) => ({
+    value: opt.value,
+    label: t(opt.labelKey),
+  })),
+)
+
+const exportApiSelectOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: t('importExport.exportAllApis') },
+  ...apiOptions.value.map((opt) => ({
+    value: opt.key,
+    label: opt.label,
+  })),
+])
 
 const apiOptions = computed<Array<{ key: string; label: string }>>(() =>
   workspace.activeApis.map((api) => ({
@@ -359,11 +389,11 @@ onBeforeUnmount(() => {
             <div class="ie-controls-row">
               <label class="sm-field format-field">
                 <span class="sm-field-label">{{ t('importExport.formatLabel') }}</span>
-                <select v-model="importFormat" class="sm-select">
-                  <option v-for="opt in IMPORT_FORMATS" :key="opt.value" :value="opt.value">
-                    {{ t(opt.labelKey) }}
-                  </option>
-                </select>
+                <SmSelect
+                  :model-value="importFormat"
+                  :options="importFormatOptions"
+                  @change="importFormat = $event as ImportFormatSelection"
+                />
               </label>
 
               <div class="file-picker-wrap">
@@ -437,11 +467,11 @@ onBeforeUnmount(() => {
               <div class="target-mode-panel" data-testid="import-target-selector">
                 <label class="sm-field">
                   <span class="sm-field-label">{{ t('importExport.targetLabel') }}</span>
-                  <select v-model="importTargetMode" class="sm-select">
-                    <option value="mock_only">{{ t('importExport.targetMockOnly') }}</option>
-                    <option value="both">{{ t('importExport.targetBoth') }}</option>
-                    <option value="requests_only">{{ t('importExport.targetRequestsOnly') }}</option>
-                  </select>
+                  <SmSelect
+                    :model-value="importTargetMode"
+                    :options="importTargetModeOptions"
+                    @change="importTargetMode = $event as ImportTargetMode"
+                  />
                 </label>
 
                 <div
@@ -530,21 +560,20 @@ onBeforeUnmount(() => {
             <div class="ie-controls-row">
               <label class="sm-field format-field">
                 <span class="sm-field-label">{{ t('importExport.formatLabel') }}</span>
-                <select v-model="exportFormat" class="sm-select">
-                  <option v-for="opt in EXPORT_FORMATS" :key="opt.value" :value="opt.value">
-                    {{ t(opt.labelKey) }}
-                  </option>
-                </select>
+                <SmSelect
+                  :model-value="exportFormat"
+                  :options="exportFormatOptions"
+                  @change="exportFormat = $event as ExportFormatInput"
+                />
               </label>
 
               <label v-if="exportFormat === 'curl'" class="sm-field api-select-field">
                 <span class="sm-field-label">{{ t('importExport.exportApiSelect') }}</span>
-                <select v-model="exportApiKey" class="sm-select">
-                  <option value="">{{ t('importExport.exportAllApis') }}</option>
-                  <option v-for="opt in apiOptions" :key="opt.key" :value="opt.key">
-                    {{ opt.label }}
-                  </option>
-                </select>
+                <SmSelect
+                  v-model="exportApiKey"
+                  :options="exportApiSelectOptions"
+                  :menu-min-width="240"
+                />
               </label>
             </div>
 

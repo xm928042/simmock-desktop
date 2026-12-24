@@ -2,11 +2,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
 
 use crate::host_runtime::MockServerStatus;
+use crate::menu::UiLocale;
 
 /// Identifier used to register and update the primary desktop tray icon.
 pub const MAIN_TRAY_ID: &str = "main_tray";
@@ -38,15 +39,63 @@ impl From<&MockServerStatus> for TrayServiceSummary {
     }
 }
 
-/// Formats the desktop system tray tooltip text from current service summaries.
+/// Localized labels for the system tray context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayMenuLabels {
+    pub show_main: &'static str,
+    pub quit_app: &'static str,
+}
+
+/// Returns the system tray context menu labels for the requested locale.
 #[must_use]
-pub fn format_tray_tooltip(services: &[TrayServiceSummary]) -> String {
+pub const fn tray_menu_labels(locale: UiLocale) -> TrayMenuLabels {
+    match locale {
+        UiLocale::ZhCn => TrayMenuLabels {
+            show_main: "显示 SimMock",
+            quit_app: "退出",
+        },
+        UiLocale::EnUs => TrayMenuLabels {
+            show_main: "Show SimMock",
+            quit_app: "Quit",
+        },
+    }
+}
+
+/// Formats the desktop system tray tooltip text for the specified locale.
+#[must_use]
+pub fn format_tray_tooltip_for_locale(services: &[TrayServiceSummary], locale: UiLocale) -> String {
     let running_count = services.iter().filter(|svc| svc.running).count();
     if running_count == 0 {
         "SimMock".to_string()
     } else {
-        format!("SimMock — {running_count} mock service(s) running")
+        match locale {
+            UiLocale::ZhCn => format!("SimMock — {running_count} 个 Mock 服务运行中"),
+            UiLocale::EnUs => format!("SimMock — {running_count} mock service(s) running"),
+        }
     }
+}
+
+/// Formats the desktop system tray tooltip text from current service summaries.
+#[must_use]
+pub fn format_tray_tooltip(services: &[TrayServiceSummary]) -> String {
+    format_tray_tooltip_for_locale(services, UiLocale::EnUs)
+}
+
+fn build_tray_menu(app: &AppHandle, locale: UiLocale) -> Result<Menu<tauri::Wry>, String> {
+    let labels = tray_menu_labels(locale);
+    let show_item = MenuItemBuilder::with_id("show_main", labels.show_main)
+        .build(app)
+        .map_err(|e| format!("menu show build failed: {e}"))?;
+    let quit_item = MenuItemBuilder::with_id("quit_app", labels.quit_app)
+        .build(app)
+        .map_err(|e| format!("menu quit build failed: {e}"))?;
+
+    MenuBuilder::new(app)
+        .item(&show_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+        .map_err(|e| format!("menu build failed: {e}"))
 }
 
 /// Shared tray configuration and active mock service snapshot state.
@@ -55,6 +104,7 @@ pub struct TrayState {
     pub minimize_to_tray: Arc<AtomicBool>,
     services: Arc<Mutex<Vec<TrayServiceSummary>>>,
     last_tooltip: Arc<Mutex<String>>,
+    locale: Arc<Mutex<UiLocale>>,
 }
 
 impl TrayState {
@@ -64,7 +114,31 @@ impl TrayState {
             minimize_to_tray: Arc::new(AtomicBool::new(true)),
             services: Arc::new(Mutex::new(Vec::new())),
             last_tooltip: Arc::new(Mutex::new("SimMock".to_string())),
+            locale: Arc::new(Mutex::new(UiLocale::ZhCn)),
         }
+    }
+
+    #[must_use]
+    pub fn current_locale(&self) -> UiLocale {
+        self.locale.lock().map(|guard| *guard).unwrap_or_default()
+    }
+
+    /// Updates the tray menu and tooltip locale.
+    pub fn set_locale(&self, app: Option<&AppHandle>, locale: UiLocale) -> Result<(), String> {
+        if let Ok(mut guard) = self.locale.lock() {
+            *guard = locale;
+        }
+        let tooltip = format_tray_tooltip_for_locale(&self.services_snapshot(), locale);
+        self.apply_tooltip_if_changed(app, tooltip);
+        if let Some(app_handle) = app {
+            if let Some(tray_icon) = app_handle.tray_by_id(MAIN_TRAY_ID) {
+                let menu = build_tray_menu(app_handle, locale)?;
+                tray_icon
+                    .set_menu(Some(menu))
+                    .map_err(|e| format!("tray set_menu failed: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -88,7 +162,7 @@ impl TrayState {
         app: Option<&AppHandle>,
         list: Vec<TrayServiceSummary>,
     ) {
-        let tooltip = format_tray_tooltip(&list);
+        let tooltip = format_tray_tooltip_for_locale(&list, self.current_locale());
         self.replace_services(list);
         self.apply_tooltip_if_changed(app, tooltip);
     }
@@ -134,19 +208,7 @@ impl TrayState {
     }
 
     pub fn build_tray(&self, app: &AppHandle) -> Result<(), String> {
-        let show_item = MenuItemBuilder::with_id("show_main", "Show SimMock")
-            .build(app)
-            .map_err(|e| format!("menu show build failed: {e}"))?;
-        let quit_item = MenuItemBuilder::with_id("quit_app", "Quit")
-            .build(app)
-            .map_err(|e| format!("menu quit build failed: {e}"))?;
-
-        let menu = MenuBuilder::new(app)
-            .item(&show_item)
-            .separator()
-            .item(&quit_item)
-            .build()
-            .map_err(|e| format!("menu build failed: {e}"))?;
+        let menu = build_tray_menu(app, self.current_locale())?;
 
         let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
             .tooltip("SimMock")
@@ -220,5 +282,39 @@ mod tests {
         tray.sync_from_mock_statuses(None, &[]);
         assert!(tray.services_snapshot().is_empty());
         assert_eq!(format_tray_tooltip(&tray.services_snapshot()), "SimMock");
+    }
+
+    #[test]
+    fn tray_labels_and_tooltips_respect_locale() {
+        let zh = tray_menu_labels(UiLocale::ZhCn);
+        assert_eq!(zh.show_main, "显示 SimMock");
+        assert_eq!(zh.quit_app, "退出");
+
+        let en = tray_menu_labels(UiLocale::EnUs);
+        assert_eq!(en.show_main, "Show SimMock");
+        assert_eq!(en.quit_app, "Quit");
+
+        let services = vec![TrayServiceSummary {
+            id: "ws-1".to_string(),
+            name: "Demo".to_string(),
+            port: 9000,
+            running: true,
+            request_count: 1,
+        }];
+        assert_eq!(
+            format_tray_tooltip_for_locale(&services, UiLocale::ZhCn),
+            "SimMock — 1 个 Mock 服务运行中"
+        );
+        assert_eq!(
+            format_tray_tooltip_for_locale(&services, UiLocale::EnUs),
+            "SimMock — 1 mock service(s) running"
+        );
+
+        let tray = TrayState::new();
+        assert_eq!(tray.current_locale(), UiLocale::ZhCn);
+        tray.set_locale(None, UiLocale::EnUs).expect("set en");
+        assert_eq!(tray.current_locale(), UiLocale::EnUs);
+        tray.set_locale(None, UiLocale::ZhCn).expect("set zh");
+        assert_eq!(tray.current_locale(), UiLocale::ZhCn);
     }
 }

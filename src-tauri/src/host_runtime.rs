@@ -46,7 +46,7 @@ use simmock_runner::{
 };
 use simmock_template::{
     DesktopLocalPolicy, GuardedHttpClient, OutboundCaller, OutboundContext, OutboundPolicy,
-    TemplateEngine,
+    TemplateEngine, VarExpandOptions,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -2051,18 +2051,25 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
             let substituted_url = substitute_url_path_params(&req.url, &req.path_params);
-            let mut rendered_url =
-                render_template_text_if_needed(&mut engine, &substituted_url, &tpl_ctx)?;
-            let mut rendered_headers = BTreeMap::new();
-            for (k, v) in &req.headers {
-                rendered_headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let mut rendered_url = render_template_field(
+                &mut engine,
+                "请求 URL",
+                "request URL",
+                &substituted_url,
+                &tpl_ctx,
+            )?;
+            let mut rendered_headers = render_template_map_fields(
+                &mut engine,
+                "请求头键名",
+                "request header name",
+                "请求头值",
+                "request header value",
+                &req.headers,
+                &tpl_ctx,
+            )?;
 
             if let Some(auth) = &req.auth {
                 apply_request_auth(
@@ -2093,7 +2100,13 @@ impl DesktopHostRuntime {
                 inferred_content_type = Some(mime);
                 Some(bytes)
             } else if let Some(body_str) = &req.body {
-                let rendered = render_template_text_if_needed(&mut engine, body_str, &tpl_ctx)?;
+                let rendered = render_template_field(
+                    &mut engine,
+                    "请求体",
+                    "request body",
+                    body_str,
+                    &tpl_ctx,
+                )?;
                 inferred_content_type = req.body_mode.and_then(default_content_type_for_body_mode);
                 Some(rendered.into_bytes())
             } else if let Some(b64) = &req.body_base64 {
@@ -2350,20 +2363,28 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
-            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
-            let mut headers = BTreeMap::new();
-            for (k, v) in &req.headers {
-                headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let url = render_template_field(&mut engine, "GraphQL URL", "GraphQL URL", &req.url, &tpl_ctx)?;
+            let headers = render_template_map_fields(
+                &mut engine,
+                "请求头键名",
+                "request header name",
+                "请求头值",
+                "request header value",
+                &req.headers,
+                &tpl_ctx,
+            )?;
             let variables = match &req.variables {
-                Some(val) if json_contains_template_expr(val) => {
-                    Some(engine.render_json(val, &tpl_ctx).map_err(DesktopHostError::from)?)
-                }
+                Some(val) if json_contains_template_expr(val) => Some(
+                    engine.render_json(val, &tpl_ctx).map_err(|err| {
+                        DesktopHostError::new(
+                            err.code,
+                            format!("GraphQL 变量 渲染失败：{}", err.zh),
+                            format!("Failed to render GraphQL variables: {}", err.en),
+                        )
+                    })?,
+                ),
                 other => other.clone(),
             };
 
@@ -2433,18 +2454,23 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
-            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
-            let mut headers = BTreeMap::new();
-            for (k, v) in &req.headers {
-                headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let url = render_template_field(&mut engine, "SSE URL", "SSE URL", &req.url, &tpl_ctx)?;
+            let headers = render_template_map_fields(
+                &mut engine,
+                "请求头键名",
+                "request header name",
+                "请求头值",
+                "request header value",
+                &req.headers,
+                &tpl_ctx,
+            )?;
             let body = match &req.body {
-                Some(b) => Some(render_template_text_if_needed(&mut engine, b, &tpl_ctx)?.into_bytes()),
+                Some(b) => Some(
+                    render_template_field(&mut engine, "SSE 请求体", "SSE request body", b, &tpl_ctx)?
+                        .into_bytes(),
+                ),
                 None => None,
             };
 
@@ -2535,16 +2561,18 @@ impl DesktopHostRuntime {
 
         let connect_res = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
-            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
-            let mut headers = BTreeMap::new();
-            for (k, v) in &req.headers {
-                headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let url = render_template_field(&mut engine, "WebSocket URL", "WebSocket URL", &req.url, &tpl_ctx)?;
+            let headers = render_template_map_fields(
+                &mut engine,
+                "请求头键名",
+                "request header name",
+                "请求头值",
+                "request header value",
+                &req.headers,
+                &tpl_ctx,
+            )?;
 
             let client = WsClient::new(
                 Arc::clone(&self.inner.outbound_policy) as Arc<dyn OutboundPolicy>,
@@ -2685,8 +2713,14 @@ impl DesktopHostRuntime {
 
         let rendered = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
-            let payload = render_template_text_if_needed(&mut engine, &req.frame.payload, &tpl_ctx)?;
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
+            let payload = render_template_field(
+                &mut engine,
+                "WebSocket 发送消息",
+                "WebSocket outbound frame",
+                &req.frame.payload,
+                &tpl_ctx,
+            )?;
             Ok::<_, DesktopHostError>(WsFrameMessage {
                 frame_type: req.frame.frame_type.clone(),
                 payload,
@@ -2751,21 +2785,29 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
-            let url = render_template_text_if_needed(&mut engine, &req.url, &tpl_ctx)?;
-            let mut headers = BTreeMap::new();
-            for (k, v) in &req.headers {
-                headers.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let url = render_template_field(&mut engine, "WebSocket URL", "WebSocket URL", &req.url, &tpl_ctx)?;
+            let headers = render_template_map_fields(
+                &mut engine,
+                "请求头键名",
+                "request header name",
+                "请求头值",
+                "request header value",
+                &req.headers,
+                &tpl_ctx,
+            )?;
             let mut outbound_frames = Vec::with_capacity(req.outbound_frames.len());
-            for frame in &req.outbound_frames {
+            for (idx, frame) in req.outbound_frames.iter().enumerate() {
                 outbound_frames.push(WsFrameMessage {
                     frame_type: frame.frame_type.clone(),
-                    payload: render_template_text_if_needed(&mut engine, &frame.payload, &tpl_ctx)?,
+                    payload: render_template_field(
+                        &mut engine,
+                        &format!("WebSocket 消息 #{}", idx + 1),
+                        &format!("WebSocket frame #{}", idx + 1),
+                        &frame.payload,
+                        &tpl_ctx,
+                    )?,
                 });
             }
 
@@ -2827,21 +2869,28 @@ impl DesktopHostRuntime {
 
         let result = async {
             let mut engine = self.new_template_engine(resolved_ctx.locale.as_deref(), local_port);
-            let tpl_ctx = json!({ "vars": resolved_ctx.vars });
+            let tpl_ctx = build_expanded_tpl_ctx(&mut engine, &resolved_ctx.vars)?;
 
-            let endpoint = render_template_text_if_needed(&mut engine, &req.endpoint, &tpl_ctx)?;
-            let mut metadata = BTreeMap::new();
-            for (k, v) in &req.metadata {
-                metadata.insert(
-                    k.clone(),
-                    render_template_text_if_needed(&mut engine, v, &tpl_ctx)?,
-                );
-            }
+            let endpoint = render_template_field(&mut engine, "gRPC 端点", "gRPC endpoint", &req.endpoint, &tpl_ctx)?;
+            let metadata = render_template_map_fields(
+                &mut engine,
+                "gRPC Metadata 键名",
+                "gRPC metadata key",
+                "gRPC Metadata 值",
+                "gRPC metadata value",
+                &req.metadata,
+                &tpl_ctx,
+            )?;
             let mut request_messages = Vec::with_capacity(req.request_messages.len());
-            for msg in &req.request_messages {
+            for (idx, msg) in req.request_messages.iter().enumerate() {
                 if json_contains_template_expr(msg) {
-                    request_messages
-                        .push(engine.render_json(msg, &tpl_ctx).map_err(DesktopHostError::from)?);
+                    request_messages.push(engine.render_json(msg, &tpl_ctx).map_err(|err| {
+                        DesktopHostError::new(
+                            err.code,
+                            format!("gRPC 请求消息 #{} 渲染失败：{}", idx + 1, err.zh),
+                            format!("Failed to render gRPC request message #{}: {}", idx + 1, err.en),
+                        )
+                    })?);
                 } else {
                     request_messages.push(msg.clone());
                 }
@@ -3077,17 +3126,20 @@ impl DesktopHostRuntime {
                 OutboundCaller::TemplateHttpFn,
             );
             let mut engine = TemplateEngine::new().with_http_client(guarded);
+            let expanded_ctx = engine
+                .expand_context_vars(&context_json, VarExpandOptions::default())
+                .map_err(DesktopHostError::from)?;
 
             let trimmed = source.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
                 if let Ok(parsed_ast) = serde_json::from_str::<Value>(trimmed) {
                     return engine
-                        .render_json(&parsed_ast, &context_json)
+                        .render_json(&parsed_ast, &expanded_ctx)
                         .map_err(DesktopHostError::from);
                 }
             }
             engine
-                .render_string(&source, &context_json)
+                .render_string(&source, &expanded_ctx)
                 .map_err(DesktopHostError::from)
         })
         .await
@@ -3989,6 +4041,8 @@ impl DesktopHostRuntime {
         extra_vars: &BTreeMap<String, Value>,
     ) -> Result<ResolvedDebugVars, DesktopHostError> {
         let mut vars = BTreeMap::new();
+        let mut global_map = serde_json::Map::new();
+        let mut interface_map = serde_json::Map::new();
         let mut secrets = Vec::new();
         let mut locale = None;
 
@@ -4024,12 +4078,20 @@ impl DesktopHostRuntime {
                             if !val.is_empty() {
                                 secrets.push(val.clone());
                             }
-                            vars.insert(symbol.to_string(), Value::String(val));
+                            let jv = Value::String(val);
+                            global_map.insert(symbol.to_string(), jv.clone());
+                            if symbol != "global" && symbol != "interface" {
+                                vars.insert(symbol.to_string(), jv);
+                            }
                             break;
                         }
                     }
                 } else if let Some(val) = &bank_var.value {
-                    vars.insert(symbol.to_string(), Value::String(val.clone()));
+                    let jv = Value::String(val.clone());
+                    global_map.insert(symbol.to_string(), jv.clone());
+                    if symbol != "global" && symbol != "interface" {
+                        vars.insert(symbol.to_string(), jv);
+                    }
                 }
             }
 
@@ -4061,12 +4123,20 @@ impl DesktopHostRuntime {
                                 if !val.is_empty() {
                                     secrets.push(val.clone());
                                 }
-                                vars.insert(env_var.key.clone(), Value::String(val));
+                                let jv = Value::String(val);
+                                global_map.insert(env_var.key.clone(), jv.clone());
+                                if env_var.key != "global" && env_var.key != "interface" {
+                                    vars.insert(env_var.key.clone(), jv);
+                                }
                                 break;
                             }
                         }
                     } else if let Some(val) = &env_var.default_value {
-                        vars.insert(env_var.key.clone(), Value::String(val.clone()));
+                        let jv = Value::String(val.clone());
+                        global_map.insert(env_var.key.clone(), jv.clone());
+                        if env_var.key != "global" && env_var.key != "interface" {
+                            vars.insert(env_var.key.clone(), jv);
+                        }
                     }
                 }
             }
@@ -4074,8 +4144,14 @@ impl DesktopHostRuntime {
 
         // 3. Explicit per-call extra_vars (highest precedence)
         for (k, v) in extra_vars {
-            vars.insert(k.clone(), v.clone());
+            interface_map.insert(k.clone(), v.clone());
+            if k != "global" && k != "interface" {
+                vars.insert(k.clone(), v.clone());
+            }
         }
+
+        vars.insert("global".to_string(), Value::Object(global_map));
+        vars.insert("interface".to_string(), Value::Object(interface_map));
 
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
@@ -4517,16 +4593,87 @@ fn is_port_in_use_error(err_en: &str, bind_addr: SocketAddr) -> bool {
     )
 }
 
-fn render_template_text_if_needed(
+fn build_expanded_tpl_ctx(
     engine: &mut TemplateEngine,
+    vars: &BTreeMap<String, Value>,
+) -> Result<Value, DesktopHostError> {
+    let ctx = json!({ "vars": vars });
+    engine
+        .expand_context_vars(&ctx, VarExpandOptions::default())
+        .map_err(DesktopHostError::from)
+}
+
+fn render_template_field(
+    engine: &mut TemplateEngine,
+    label_zh: &str,
+    label_en: &str,
     input: &str,
     ctx: &Value,
 ) -> Result<String, DesktopHostError> {
     if input.contains("${") {
-        engine.render_text(input, ctx).map_err(DesktopHostError::from)
+        engine.render_text(input, ctx).map_err(|err| {
+            DesktopHostError::new(
+                err.code,
+                format!("{label_zh} 渲染失败：{}", err.zh),
+                format!("Failed to render {label_en}: {}", err.en),
+            )
+        })
     } else {
         Ok(input.to_string())
     }
+}
+
+fn render_template_map_fields(
+    engine: &mut TemplateEngine,
+    key_label_zh: &str,
+    key_label_en: &str,
+    val_label_zh: &str,
+    val_label_en: &str,
+    entries: &BTreeMap<String, String>,
+    ctx: &Value,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    let mut rendered = BTreeMap::new();
+    for (k, v) in entries {
+        let rendered_key = render_template_field(
+            engine,
+            &format!("{key_label_zh} \"{k}\""),
+            &format!("{key_label_en} \"{k}\""),
+            k,
+            ctx,
+        )?;
+        let key_trimmed = rendered_key.trim();
+        if key_trimmed.is_empty() {
+            continue;
+        }
+        rendered.insert(
+            rendered_key,
+            render_template_field(
+                engine,
+                &format!("{val_label_zh} \"{k}\""),
+                &format!("{val_label_en} \"{k}\""),
+                v,
+                ctx,
+            )?,
+        );
+    }
+    Ok(rendered)
+}
+
+#[cfg(test)]
+fn render_template_map_if_needed(
+    engine: &mut TemplateEngine,
+    entries: &BTreeMap<String, String>,
+    ctx: &Value,
+) -> Result<BTreeMap<String, String>, DesktopHostError> {
+    render_template_map_fields(
+        engine,
+        "请求头键名",
+        "request header name",
+        "请求头值",
+        "request header value",
+        entries,
+        ctx,
+    )
 }
 
 fn json_contains_template_expr(val: &Value) -> bool {
@@ -4729,7 +4876,13 @@ fn apply_request_auth(
         RequestAuthKind::None => {}
         RequestAuthKind::Bearer => {
             if !has_header_ci(rendered_headers, "authorization") && !auth.token.trim().is_empty() {
-                let token = render_template_text_if_needed(engine, auth.token.trim(), tpl_ctx)?;
+                let token = render_template_field(
+                    engine,
+                    "Auth Bearer Token",
+                    "Auth Bearer token",
+                    auth.token.trim(),
+                    tpl_ctx,
+                )?;
                 if !token.is_empty() {
                     secrets.push(token.clone());
                     rendered_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
@@ -4740,8 +4893,20 @@ fn apply_request_auth(
             if !has_header_ci(rendered_headers, "authorization")
                 && (!auth.username.is_empty() || !auth.password.is_empty())
             {
-                let user = render_template_text_if_needed(engine, &auth.username, tpl_ctx)?;
-                let pass = render_template_text_if_needed(engine, &auth.password, tpl_ctx)?;
+                let user = render_template_field(
+                    engine,
+                    "Auth Basic 用户名",
+                    "Auth Basic username",
+                    &auth.username,
+                    tpl_ctx,
+                )?;
+                let pass = render_template_field(
+                    engine,
+                    "Auth Basic 密码",
+                    "Auth Basic password",
+                    &auth.password,
+                    tpl_ctx,
+                )?;
                 if !pass.is_empty() {
                     secrets.push(pass.clone());
                 }
@@ -4751,11 +4916,24 @@ fn apply_request_auth(
             }
         }
         RequestAuthKind::ApiKey => {
-            let key_name = auth.api_key_name.trim();
-            if !key_name.is_empty() && !auth.api_key_value.is_empty() {
-                let key_val =
-                    render_template_text_if_needed(engine, &auth.api_key_value, tpl_ctx)?;
-                if !key_val.is_empty() {
+            let raw_key_name = auth.api_key_name.trim();
+            if !raw_key_name.is_empty() && !auth.api_key_value.is_empty() {
+                let rendered_key_name = render_template_field(
+                    engine,
+                    "Auth API Key 键名",
+                    "Auth API Key name",
+                    raw_key_name,
+                    tpl_ctx,
+                )?;
+                let key_name = rendered_key_name.trim();
+                let key_val = render_template_field(
+                    engine,
+                    "Auth API Key 值",
+                    "Auth API Key value",
+                    &auth.api_key_value,
+                    tpl_ctx,
+                )?;
+                if !key_name.is_empty() && !key_val.is_empty() {
                     secrets.push(key_val.clone());
                     match auth.api_key_in {
                         ApiKeyLocation::Header => {
@@ -4850,7 +5028,18 @@ async fn build_multipart_body(
     let mut total_bytes = 0u64;
     let mut parts = Vec::new();
     for field in fields.iter().filter(|f| f.enabled) {
-        let key = field.key.trim();
+        let raw_key = field.key.trim();
+        if raw_key.is_empty() {
+            continue;
+        }
+        let rendered_key = render_template_field(
+            engine,
+            &format!("Multipart 字段键名 \"{raw_key}\""),
+            &format!("multipart field key \"{raw_key}\""),
+            raw_key,
+            tpl_ctx,
+        )?;
+        let key = rendered_key.trim();
         if key.is_empty() {
             continue;
         }
@@ -4858,7 +5047,13 @@ async fn build_multipart_body(
             .then(|| field.content_type.trim().to_string());
         match field.field_type {
             MultipartFieldKind::Text => {
-                let val = render_template_text_if_needed(engine, &field.value, tpl_ctx)?;
+                let val = render_template_field(
+                    engine,
+                    &format!("Multipart 字段 \"{raw_key}\" 的值"),
+                    &format!("multipart field \"{raw_key}\" value"),
+                    &field.value,
+                    tpl_ctx,
+                )?;
                 total_bytes = total_bytes.saturating_add(val.len() as u64);
                 if total_bytes > MAX_DEBUG_UPLOAD_BYTES {
                     return Err(DesktopHostError::new(
@@ -8432,5 +8627,73 @@ service Greeter {
         assert_eq!(res.events[0].data, "live-sse-1");
 
         runtime.shutdown_all().await;
+    }
+
+    #[test]
+    fn build_expanded_tpl_ctx_and_map_render_expand_vars_and_dynamic_keys() {
+        let mut engine = TemplateEngine::new();
+        let mut raw_vars = BTreeMap::new();
+        raw_vars.insert("base".to_string(), json!("desk"));
+        raw_vars.insert("token".to_string(), json!("${vars.base}-99"));
+        raw_vars.insert("hdr_name".to_string(), json!("Custom"));
+
+        let expanded = build_expanded_tpl_ctx(&mut engine, &raw_vars).expect("expand vars");
+        assert_eq!(expanded["vars"]["token"], json!("desk-99"));
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "X-${vars.hdr_name}".to_string(),
+            "Bearer ${vars.token}".to_string(),
+        );
+        let rendered =
+            render_template_map_if_needed(&mut engine, &headers, &expanded).expect("render map");
+        assert_eq!(
+            rendered.get("X-Custom").map(String::as_str),
+            Some("Bearer desk-99")
+        );
+
+        let mut cycle_vars = BTreeMap::new();
+        cycle_vars.insert("a".to_string(), json!("${vars.b}"));
+        cycle_vars.insert("b".to_string(), json!("${vars.a}"));
+        let err = build_expanded_tpl_ctx(&mut engine, &cycle_vars).expect_err("cycle fails");
+        assert_eq!(err.code, "template.var_cycle_detected");
+
+        let mut ns_vars = BTreeMap::new();
+        ns_vars.insert("token".to_string(), json!("tok-42"));
+        ns_vars.insert(
+            "global".to_string(),
+            json!({ "token": "tok-42" }),
+        );
+        ns_vars.insert("interface".to_string(), json!({ "order_id": "ord-9" }));
+        let ns_ctx = build_expanded_tpl_ctx(&mut engine, &ns_vars).expect("expand ns vars");
+        assert_eq!(
+            engine.render_text("${vars.global.token}", &ns_ctx).unwrap(),
+            "tok-42"
+        );
+        assert_eq!(
+            engine.render_text("${vars.token}", &ns_ctx).unwrap(),
+            "tok-42"
+        );
+        assert_eq!(
+            engine
+                .render_text("${default(vars.global.missing, 'fallback')}", &ns_ctx)
+                .unwrap(),
+            "fallback"
+        );
+        assert_eq!(
+            engine
+                .render_text("${vars.interface.order_id}", &ns_ctx)
+                .unwrap(),
+            "ord-9"
+        );
+
+        let mut bad_headers = BTreeMap::new();
+        bad_headers.insert("${request.method}".to_string(), "123".to_string());
+        let hdr_err = render_template_map_if_needed(&mut engine, &bad_headers, &ns_ctx)
+            .expect_err("request.method in outbound header key must fail");
+        assert_eq!(hdr_err.code, "template.undefined_variable");
+        assert!(hdr_err.message_zh.contains("请求头键名"), "zh={}", hdr_err.message_zh);
+        assert!(hdr_err.message_zh.contains("`request.method`"), "zh={}", hdr_err.message_zh);
+        assert!(hdr_err.message_zh.contains("request.*"), "zh={}", hdr_err.message_zh);
     }
 }

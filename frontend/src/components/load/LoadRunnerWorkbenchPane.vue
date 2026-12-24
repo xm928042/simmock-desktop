@@ -29,6 +29,8 @@ import {
 } from 'lucide-vue-next'
 import LoadMetricsChart from './LoadMetricsChart.vue'
 import LoadProfilePreviewChart from './LoadProfilePreviewChart.vue'
+import SmSelect from '../common/SmSelect.vue'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
 import { useLoadStore } from '../../stores/load.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
@@ -76,6 +78,105 @@ interface StageDraftState {
 const MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
 
 const { t } = useI18n()
+
+const envOverrideOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: planDefaultEnvLabel.value },
+  ...workspace.activeEnvironments.map((env) => ({
+    value: env.slug,
+    label: `[${env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal')}] ${env.name || env.slug} (${env.slug})`,
+  })),
+])
+
+const planScenarioOptions = computed<SmSelectOption[]>(() => {
+  const opts: SmSelectOption[] = [{ value: '', label: t('load.scenarioPlaceholder') }]
+  const cur = selectedPlan.value?.scenario_id
+  if (cur && !workspace.activeScenarios.some((s) => s.id === cur)) {
+    opts.push({ value: cur, label: t('load.scenarioMissingOption', { id: cur }) })
+  }
+  for (const sc of workspace.activeScenarios) {
+    opts.push({ value: sc.id, label: `${sc.name || sc.id} (${sc.id})` })
+  }
+  return opts
+})
+
+const planTargetEnvOptions = computed<SmSelectOption[]>(() => {
+  const opts: SmSelectOption[] = [{ value: '', label: t('load.targetEnvPlaceholder') }]
+  const cur = selectedPlan.value?.target_env_slug
+  if (cur && !workspace.activeEnvironments.some((e) => e.slug === cur)) {
+    opts.push({ value: cur, label: t('load.envMissingOption', { slug: cur }) })
+  }
+  for (const env of workspace.activeEnvironments) {
+    opts.push({
+      value: env.slug,
+      label: `[${env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal')}] ${env.name || env.slug} (${env.slug})`,
+    })
+  }
+  return opts
+})
+
+const profileModeOptions = computed<SmSelectOption[]>(() =>
+  LOAD_PROFILE_MODES.map((m) => ({
+    value: m,
+    label: modeDisplayLabel(m),
+  })),
+)
+
+function datasetAssetOptions(currentKey: string): SmSelectOption[] {
+  const opts: SmSelectOption[] = [{ value: '', label: t('load.datasetAssetPlaceholder') }]
+  if (currentKey && !workspace.activeCsvAssets.some((a) => a.asset_key === currentKey)) {
+    opts.push({
+      value: currentKey,
+      label: t('load.datasetMissingAssetOption', { key: currentKey }),
+    })
+  }
+  for (const asset of workspace.activeCsvAssets) {
+    opts.push({
+      value: asset.asset_key,
+      label: `${asset.asset_key} (${asset.relative_path})`,
+    })
+  }
+  return opts
+}
+
+const datasetSharingOptions = computed<SmSelectOption[]>(() =>
+  DATASET_SHARING_MODES.map((mode) => ({
+    value: mode,
+    label:
+      mode === 'sequential'
+        ? t('load.sharingSequential')
+        : mode === 'random'
+          ? t('load.sharingRandom')
+          : t('load.sharingUniqueOnce'),
+  })),
+)
+
+function slaMetricOptions(currentMetric: string): SmSelectOption[] {
+  const opts: SmSelectOption[] = []
+  if (
+    currentMetric &&
+    !SLA_METRICS.includes(currentMetric as (typeof SLA_METRICS)[number])
+  ) {
+    opts.push({ value: currentMetric, label: currentMetric })
+  }
+  for (const m of SLA_METRICS) {
+    opts.push({ value: m, label: slaMetricLabel(m) })
+  }
+  return opts
+}
+
+const slaOperatorOptions = computed<SmSelectOption[]>(() =>
+  SLA_OPERATORS.map((op) => ({
+    value: op,
+    label: slaOperatorLabel(op),
+  })),
+)
+
+const reportCompareOptions = computed<SmSelectOption[]>(() =>
+  load.reportSummaries.map((row) => ({
+    value: row.report_id,
+    label: `${row.plan_id} · ${formatTimestamp(row.started_at)} (${row.avg_rps.toFixed(1)} RPS)`,
+  })),
+)
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const load = useLoadStore()
@@ -1268,22 +1369,14 @@ function formatTimestamp(iso: string): string {
           <div class="load-header-actions">
             <label class="load-env-picker">
               <span class="sm-field-label">{{ t('load.targetEnvOverrideLabel') }}</span>
-              <select
+              <SmSelect
                 v-model="selectedEnvOverrideSlug"
-                class="sm-select load-env-select"
+                class="load-env-select"
+                :options="envOverrideOptions"
                 :disabled="isRunningAny"
                 data-testid="load-env-override-select"
-              >
-                <option value="">{{ planDefaultEnvLabel }}</option>
-                <option
-                  v-for="env in workspace.activeEnvironments"
-                  :key="env.slug"
-                  :value="env.slug"
-                >
-                  [{{ env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal') }}]
-                  {{ env.name || env.slug }} ({{ env.slug }})
-                </option>
-              </select>
+                :menu-min-width="220"
+              />
             </label>
 
             <span
@@ -1596,69 +1689,34 @@ function formatTimestamp(iso: string): string {
 
                   <label class="sm-field">
                     <span class="sm-field-label">{{ t('load.scenarioLabel') }}</span>
-                    <select
-                      class="sm-select sm-mono"
-                      :value="selectedPlan.scenario_id"
+                    <SmSelect
+                      class="sm-mono"
+                      :model-value="selectedPlan.scenario_id"
+                      :options="planScenarioOptions"
                       data-testid="load-plan-scenario-select"
+                      :menu-min-width="220"
                       @change="
                         updateSelectedPlan((draft) => {
-                          draft.scenario_id = ($event.target as HTMLSelectElement).value
+                          draft.scenario_id = $event
                         })
                       "
-                    >
-                      <option value="">{{ t('load.scenarioPlaceholder') }}</option>
-                      <option
-                        v-if="
-                          selectedPlan.scenario_id &&
-                          !workspace.activeScenarios.some((s) => s.id === selectedPlan?.scenario_id)
-                        "
-                        :value="selectedPlan.scenario_id"
-                      >
-                        {{ t('load.scenarioMissingOption', { id: selectedPlan.scenario_id }) }}
-                      </option>
-                      <option
-                        v-for="sc in workspace.activeScenarios"
-                        :key="sc.id"
-                        :value="sc.id"
-                      >
-                        {{ sc.name || sc.id }} ({{ sc.id }})
-                      </option>
-                    </select>
+                    />
                   </label>
 
                   <label class="sm-field">
                     <span class="sm-field-label">{{ t('load.targetEnvLabel') }}</span>
-                    <select
-                      class="sm-select sm-mono"
-                      :value="selectedPlan.target_env_slug"
+                    <SmSelect
+                      class="sm-mono"
+                      :model-value="selectedPlan.target_env_slug"
+                      :options="planTargetEnvOptions"
                       data-testid="load-plan-env-select"
+                      :menu-min-width="220"
                       @change="
                         updateSelectedPlan((draft) => {
-                          draft.target_env_slug = ($event.target as HTMLSelectElement).value
+                          draft.target_env_slug = $event
                         })
                       "
-                    >
-                      <option value="">{{ t('load.targetEnvPlaceholder') }}</option>
-                      <option
-                        v-if="
-                          selectedPlan.target_env_slug &&
-                          !workspace.activeEnvironments.some(
-                            (e) => e.slug === selectedPlan?.target_env_slug,
-                          )
-                        "
-                        :value="selectedPlan.target_env_slug"
-                      >
-                        {{ t('load.envMissingOption', { slug: selectedPlan.target_env_slug }) }}
-                      </option>
-                      <option
-                        v-for="env in workspace.activeEnvironments"
-                        :key="env.slug"
-                        :value="env.slug"
-                      >
-                        [{{ env.scope === 'server' ? t('workbench.envScopeServer') : t('workbench.envScopeLocal') }}]
-                        {{ env.name || env.slug }} ({{ env.slug }})
-                      </option>
-                    </select>
+                    />
                   </label>
                 </div>
 
@@ -1714,20 +1772,12 @@ function formatTimestamp(iso: string): string {
                     <div class="sm-field-grid">
                       <label class="sm-field">
                         <span class="sm-field-label">{{ t('load.profileModeLabel') }}</span>
-                        <select
-                          class="sm-select"
-                          :value="selectedPlan.profile.mode"
+                        <SmSelect
+                          :model-value="selectedPlan.profile.mode"
+                          :options="profileModeOptions"
                           data-testid="load-profile-mode-select"
-                          @change="
-                            handleProfileModeChange(
-                              ($event.target as HTMLSelectElement).value as LoadProfileMode,
-                            )
-                          "
-                        >
-                          <option v-for="m in LOAD_PROFILE_MODES" :key="m" :value="m">
-                            {{ modeDisplayLabel(m) }}
-                          </option>
-                        </select>
+                          @change="handleProfileModeChange($event as LoadProfileMode)"
+                        />
                       </label>
 
                       <label class="sm-field">
@@ -2077,57 +2127,30 @@ function formatTimestamp(iso: string): string {
 
                     <label class="sm-field">
                       <span class="sm-field-label">{{ t('load.datasetAssetLabel') }}</span>
-                      <select
-                        class="sm-select sm-mono"
-                        :value="ds.asset_key"
+                      <SmSelect
+                        class="sm-mono"
+                        :model-value="ds.asset_key"
+                        :options="datasetAssetOptions(ds.asset_key)"
+                        :menu-min-width="220"
                         @change="
                           handleUpdateDataset(idx, {
-                            asset_key: ($event.target as HTMLSelectElement).value,
+                            asset_key: $event,
                           })
                         "
-                      >
-                        <option value="">{{ t('load.datasetAssetPlaceholder') }}</option>
-                        <option
-                          v-if="
-                            ds.asset_key &&
-                            !workspace.activeCsvAssets.some((a) => a.asset_key === ds.asset_key)
-                          "
-                          :value="ds.asset_key"
-                        >
-                          {{ t('load.datasetMissingAssetOption', { key: ds.asset_key }) }}
-                        </option>
-                        <option
-                          v-for="asset in workspace.activeCsvAssets"
-                          :key="asset.asset_key"
-                          :value="asset.asset_key"
-                        >
-                          {{ asset.asset_key }} ({{ asset.relative_path }})
-                        </option>
-                      </select>
+                      />
                     </label>
 
                     <label class="sm-field">
                       <span class="sm-field-label">{{ t('load.datasetSharingLabel') }}</span>
-                      <select
-                        class="sm-select"
-                        :value="ds.sharing_mode"
+                      <SmSelect
+                        :model-value="ds.sharing_mode"
+                        :options="datasetSharingOptions"
                         @change="
                           handleUpdateDataset(idx, {
-                            sharing_mode: ($event.target as HTMLSelectElement)
-                              .value as DatasetSharingMode,
+                            sharing_mode: $event as DatasetSharingMode,
                           })
                         "
-                      >
-                        <option v-for="mode in DATASET_SHARING_MODES" :key="mode" :value="mode">
-                          {{
-                            mode === 'sequential'
-                              ? t('load.sharingSequential')
-                              : mode === 'random'
-                                ? t('load.sharingRandom')
-                                : t('load.sharingUniqueOnce')
-                          }}
-                        </option>
-                      </select>
+                      />
                     </label>
 
                     <div class="dataset-row-controls">
@@ -2272,43 +2295,30 @@ function formatTimestamp(iso: string): string {
                         :data-testid="`load-sla-row-${idx}`"
                       >
                         <td>
-                          <select
-                            class="sm-select sm-mono"
-                            :value="rule.metric"
+                          <SmSelect
+                            class="sm-mono"
+                            :model-value="rule.metric"
+                            :options="slaMetricOptions(rule.metric)"
+                            :menu-min-width="180"
                             @change="
                               handleUpdateSlaRule(idx, {
-                                metric: ($event.target as HTMLSelectElement).value,
+                                metric: $event,
                               })
                             "
-                          >
-                            <option
-                              v-if="
-                                rule.metric &&
-                                !SLA_METRICS.includes(rule.metric as (typeof SLA_METRICS)[number])
-                              "
-                              :value="rule.metric"
-                            >
-                              {{ rule.metric }}
-                            </option>
-                            <option v-for="m in SLA_METRICS" :key="m" :value="m">
-                              {{ slaMetricLabel(m) }}
-                            </option>
-                          </select>
+                          />
                         </td>
                         <td>
-                          <select
-                            class="sm-select sm-mono"
-                            :value="rule.operator"
+                          <SmSelect
+                            class="sm-mono"
+                            :model-value="rule.operator"
+                            :options="slaOperatorOptions"
+                            :menu-min-width="130"
                             @change="
                               handleUpdateSlaRule(idx, {
-                                operator: ($event.target as HTMLSelectElement).value as SlaOperator,
+                                operator: $event as SlaOperator,
                               })
                             "
-                          >
-                            <option v-for="op in SLA_OPERATORS" :key="op" :value="op">
-                              {{ slaOperatorLabel(op) }}
-                            </option>
-                          </select>
+                          />
                         </td>
                         <td>
                           <input
@@ -2640,36 +2650,24 @@ function formatTimestamp(iso: string): string {
               <div v-if="load.reportSummaries.length > 0" class="compare-bar">
                 <label class="sm-field compare-select-field">
                   <span class="sm-field-label">{{ t('load.baselineSelectLabel') }}</span>
-                  <select
+                  <SmSelect
                     v-model="compareBaselineId"
-                    class="sm-select sm-mono"
+                    class="sm-mono"
+                    :options="reportCompareOptions"
                     data-testid="load-compare-baseline-select"
-                  >
-                    <option
-                      v-for="row in load.reportSummaries"
-                      :key="row.report_id"
-                      :value="row.report_id"
-                    >
-                      {{ row.plan_id }} · {{ formatTimestamp(row.started_at) }} ({{ row.avg_rps.toFixed(1) }} RPS)
-                    </option>
-                  </select>
+                    :menu-min-width="260"
+                  />
                 </label>
 
                 <label class="sm-field compare-select-field">
                   <span class="sm-field-label">{{ t('load.candidateSelectLabel') }}</span>
-                  <select
+                  <SmSelect
                     v-model="compareCandidateId"
-                    class="sm-select sm-mono"
+                    class="sm-mono"
+                    :options="reportCompareOptions"
                     data-testid="load-compare-candidate-select"
-                  >
-                    <option
-                      v-for="row in load.reportSummaries"
-                      :key="row.report_id"
-                      :value="row.report_id"
-                    >
-                      {{ row.plan_id }} · {{ formatTimestamp(row.started_at) }} ({{ row.avg_rps.toFixed(1) }} RPS)
-                    </option>
-                  </select>
+                    :menu-min-width="260"
+                  />
                 </label>
 
                 <button

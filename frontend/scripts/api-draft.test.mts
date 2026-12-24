@@ -12,11 +12,13 @@ import {
   createDefaultExampleStub,
   createDefaultScenarioStep,
   createKvRow,
+  headersRecordFromKvRows,
   inferCompactSchema,
   isApiSpecEqual,
   isValidMockPort,
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
+  reconcileHeaderKvRows,
   summarizeImportReport,
 } from '../src/utils/apiDraft.ts'
 import { parseHostError } from '../src/utils/hostError.ts'
@@ -431,4 +433,37 @@ test('all zh-CN and en-US i18n messages compile without vue-i18n SyntaxError and
     assert.equal(instance.global.t('scenarios.stepOverrideBodyPlaceholder'), '{"orderId": "{{ vars.order_id }}"}')
     assert.ok(instance.global.t('load.csvContentPlaceholder').includes('alice@example.com'))
   }
+})
+
+test('headersRecordFromKvRows and reconcileHeaderKvRows preserve row IDs and draft rows across edits', () => {
+  const ct = createKvRow('content-type', 'application/json', true)
+  const disabled = createKvRow('x-disabled', 'off', false)
+  const blankDraft = createKvRow('', '${vars.TOKEN}', true)
+  const current = [ct, disabled, blankDraft]
+
+  assert.deepEqual(headersRecordFromKvRows(current), {
+    'content-type': 'application/json',
+  })
+
+  // Self-edit echoing identical enabled record returns the exact same array reference and IDs.
+  const same = reconcileHeaderKvRows(current, { 'content-type': 'application/json' }, false)
+  assert.equal(same, current)
+  assert.equal(same[2]?.id, blankDraft.id)
+
+  // External update (e.g. Content-Type field edit) reuses existing row ID for matching trimmed keys.
+  const updated = reconcileHeaderKvRows(
+    current,
+    { 'content-type': 'application/xml', 'x-trace': '1' },
+    false,
+  )
+  assert.equal(updated.length, 2)
+  assert.equal(updated[0]?.id, ct.id)
+  assert.equal(updated[0]?.value, 'application/xml')
+  assert.equal(updated[1]?.key, 'x-trace')
+  assert.notEqual(updated[1]?.id, ct.id)
+
+  // Switching stub (reset=true) generates fresh row IDs.
+  const resetRows = reconcileHeaderKvRows(updated, { 'content-type': 'application/xml' }, true)
+  assert.equal(resetRows.length, 1)
+  assert.notEqual(resetRows[0]?.id, ct.id)
 })

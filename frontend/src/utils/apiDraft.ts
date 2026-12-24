@@ -79,6 +79,59 @@ export function createKvRow(
   return row
 }
 
+export function headersRecordFromKvRows(rows: KvRow[]): Record<string, string> {
+  const nextHeaders: Record<string, string> = {}
+  for (const row of rows) {
+    if (!row.enabled) continue
+    const k = row.key.trim()
+    if (!k) continue
+    nextHeaders[k] = row.value
+  }
+  return nextHeaders
+}
+
+function areHeaderRecordsEqual(
+  a: Record<string, string>,
+  b: Record<string, string>,
+): boolean {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  for (const k of aKeys) {
+    if (!(k in b) || a[k] !== b[k]) return false
+  }
+  return true
+}
+
+export function reconcileHeaderKvRows(
+  current: KvRow[],
+  incoming: Record<string, string> | undefined,
+  reset: boolean,
+): KvRow[] {
+  const target = incoming ?? {}
+  if (!reset && areHeaderRecordsEqual(headersRecordFromKvRows(current), target)) {
+    return current
+  }
+  const poolByKey = new Map<string, KvRow[]>()
+  if (!reset) {
+    for (const row of current) {
+      const key = row.key.trim()
+      if (!key) continue
+      const bucket = poolByKey.get(key)
+      if (bucket) bucket.push(row)
+      else poolByKey.set(key, [row])
+    }
+  }
+  return Object.entries(target).map(([k, v]) => {
+    const bucket = poolByKey.get(k.trim())
+    const reused = bucket?.shift()
+    if (reused) {
+      return { ...reused, key: k, value: v, enabled: true }
+    }
+    return createKvRow(k, v, true)
+  })
+}
+
 export function defaultMethodForProtocol(protocol: ProtocolKind): string {
   switch (protocol) {
     case 'graphql':

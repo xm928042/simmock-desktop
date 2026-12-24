@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import { computed, nextTick, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { CheckSquare, Plus, Trash2 } from 'lucide-vue-next'
 import type { AssertionSpec, JsonValue, MatchOperator } from '../../types/host.ts'
 import { cloneValue, createDefaultAssertion } from '../../utils/apiDraft.ts'
 import { MATCH_OPERATOR_OPTIONS } from '../../utils/matchOps.ts'
+import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 import VarInput from '../common/VarInput.vue'
 
 const props = defineProps<{
@@ -24,6 +27,13 @@ const ALL_OPERATORS: Array<{ value: MatchOperator; labelKey: string }> =
     value: item.value as MatchOperator,
     labelKey: item.labelKey,
   }))
+
+const operatorOptions = computed<SmSelectOption[]>(() =>
+  ALL_OPERATORS.map((opt) => ({
+    value: opt.value,
+    label: `${t(opt.labelKey)} (${opt.value})`,
+  })),
+)
 
 function isExistenceOp(op: MatchOperator): boolean {
   return op === 'exists' || op === 'absent'
@@ -58,42 +68,137 @@ function parseExpectedValue(raw: string): JsonValue {
   return raw
 }
 
+const tableWrapRef = ref<HTMLElement | null>(null)
+const draftOperator = ref<MatchOperator>('equalTo')
+const assertionRowKeys = new WeakMap<AssertionSpec, string>()
+let assertionKeySeq = 0
+
+function nextAssertionRowKey(): string {
+  return `assert-row-${++assertionKeySeq}`
+}
+
+function getAssertionRowKey(row: AssertionSpec): string {
+  let key = assertionRowKeys.get(row)
+  if (!key) {
+    key = nextAssertionRowKey()
+    assertionRowKeys.set(row, key)
+  }
+  return key
+}
+
+const draftAssertionKey = ref(nextAssertionRowKey())
+
+interface DisplayAssertionRow {
+  row: AssertionSpec
+  index: number
+  rowKey: string
+  isDraft: boolean
+}
+
+const displayAssertions = computed<DisplayAssertionRow[]>(() => [
+  ...props.modelValue.map((row, index) => ({
+    row,
+    index,
+    rowKey: getAssertionRowKey(row),
+    isDraft: false,
+  })),
+  {
+    row: {
+      target: '',
+      operator: draftOperator.value,
+      expected: null,
+    },
+    index: props.modelValue.length,
+    rowKey: draftAssertionKey.value,
+    isDraft: true,
+  },
+])
+
+function cloneAssertionsPreservingKeys(): AssertionSpec[] {
+  const next = cloneValue(props.modelValue)
+  for (let i = 0; i < next.length; i += 1) {
+    assertionRowKeys.set(next[i], getAssertionRowKey(props.modelValue[i]))
+  }
+  return next
+}
+
+function promoteDraftAssertion(patch: {
+  target?: string
+  operator?: MatchOperator
+  expected?: JsonValue | null
+}): void {
+  const op = patch.operator ?? draftOperator.value
+  const promoted: AssertionSpec = {
+    target: patch.target ?? '',
+    operator: op,
+    expected: isExistenceOp(op) ? null : (patch.expected ?? null),
+  }
+  assertionRowKeys.set(promoted, draftAssertionKey.value)
+  draftAssertionKey.value = nextAssertionRowKey()
+  draftOperator.value = 'equalTo'
+  emit('update:modelValue', [...cloneAssertionsPreservingKeys(), promoted])
+  void nextTick(() => {
+    const wrap = tableWrapRef.value
+    if (!wrap) return
+    const draftEl = wrap.querySelector<HTMLTableRowElement>('tbody tr.assertion-draft-row')
+    if (draftEl) {
+      draftEl.scrollIntoView({ block: 'nearest' })
+    } else {
+      wrap.scrollTop = wrap.scrollHeight
+    }
+  })
+}
+
 function handleAdd(): void {
-  const next = [...cloneValue(props.modelValue), createDefaultAssertion()]
+  const next = [...cloneAssertionsPreservingKeys(), createDefaultAssertion()]
   emit('update:modelValue', next)
 }
 
 function handleRemove(index: number): void {
-  const next = cloneValue(props.modelValue)
+  const next = cloneAssertionsPreservingKeys()
   next.splice(index, 1)
   emit('update:modelValue', next)
 }
 
-function handleTargetChange(index: number, target: string): void {
-  const next = cloneValue(props.modelValue)
-  if (!next[index]) return
-  next[index].target = target
+function handleTargetChange(item: DisplayAssertionRow, target: string): void {
+  if (item.isDraft) {
+    if (target.length === 0) return
+    promoteDraftAssertion({ target })
+    return
+  }
+  const next = cloneAssertionsPreservingKeys()
+  if (!next[item.index]) return
+  next[item.index].target = target
   emit('update:modelValue', next)
 }
 
-function handleApplyPreset(index: number, preset: string): void {
-  handleTargetChange(index, preset)
+function handleApplyPreset(item: DisplayAssertionRow, preset: string): void {
+  handleTargetChange(item, preset)
 }
 
-function handleOperatorChange(index: number, operator: MatchOperator): void {
-  const next = cloneValue(props.modelValue)
-  if (!next[index]) return
-  next[index].operator = operator
+function handleOperatorChange(item: DisplayAssertionRow, operator: MatchOperator): void {
+  if (item.isDraft) {
+    draftOperator.value = operator
+    return
+  }
+  const next = cloneAssertionsPreservingKeys()
+  if (!next[item.index]) return
+  next[item.index].operator = operator
   if (isExistenceOp(operator)) {
-    next[index].expected = null
+    next[item.index].expected = null
   }
   emit('update:modelValue', next)
 }
 
-function handleExpectedChange(index: number, raw: string): void {
-  const next = cloneValue(props.modelValue)
-  if (!next[index]) return
-  next[index].expected = raw === '' ? null : parseExpectedValue(raw)
+function handleExpectedChange(item: DisplayAssertionRow, raw: string): void {
+  if (item.isDraft) {
+    if (raw === '') return
+    promoteDraftAssertion({ expected: parseExpectedValue(raw) })
+    return
+  }
+  const next = cloneAssertionsPreservingKeys()
+  if (!next[item.index]) return
+  next[item.index].expected = raw === '' ? null : parseExpectedValue(raw)
   emit('update:modelValue', next)
 }
 </script>
@@ -112,7 +217,7 @@ function handleExpectedChange(index: number, raw: string): void {
       </button>
     </div>
 
-    <div class="assertions-table-wrap sm-scroll">
+    <div ref="tableWrapRef" class="assertions-table-wrap sm-scroll">
       <table class="sm-table assertions-table">
         <thead>
           <tr>
@@ -123,18 +228,19 @@ function handleExpectedChange(index: number, raw: string): void {
           </tr>
         </thead>
         <tbody>
-          <tr v-if="modelValue.length === 0">
-            <td colspan="4" class="empty-cell">{{ t('api.assertionsEmpty') }}</td>
-          </tr>
-          <tr v-for="(item, idx) in modelValue" :key="idx">
+          <tr
+            v-for="item in displayAssertions"
+            :key="item.rowKey"
+            :class="{ 'assertion-draft-row': item.isDraft }"
+          >
             <td class="col-target">
               <div class="target-cell">
                 <input
                   type="text"
                   class="sm-input sm-mono cell-input"
-                  :value="item.target"
+                  :value="item.row.target"
                   :placeholder="t('api.assertionTargetPlaceholder')"
-                  @input="handleTargetChange(idx, ($event.target as HTMLInputElement).value)"
+                  @input="handleTargetChange(item, ($event.target as HTMLInputElement).value)"
                 />
                 <div class="preset-chips">
                   <button
@@ -142,8 +248,8 @@ function handleExpectedChange(index: number, raw: string): void {
                     :key="preset"
                     type="button"
                     class="preset-chip sm-mono"
-                    :class="{ 'is-active': item.target === preset }"
-                    @click="handleApplyPreset(idx, preset)"
+                    :class="{ 'is-active': !item.isDraft && item.row.target === preset }"
+                    @click="handleApplyPreset(item, preset)"
                   >
                     {{ preset }}
                   </button>
@@ -151,37 +257,37 @@ function handleExpectedChange(index: number, raw: string): void {
               </div>
             </td>
             <td class="col-op">
-              <select
-                class="sm-select cell-select"
-                :value="item.operator"
-                @change="handleOperatorChange(idx, ($event.target as HTMLSelectElement).value as MatchOperator)"
-              >
-                <option v-for="opt in ALL_OPERATORS" :key="opt.value" :value="opt.value">
-                  {{ t(opt.labelKey) }} ({{ opt.value }})
-                </option>
-              </select>
+              <SmSelect
+                class="cell-select"
+                :model-value="item.row.operator"
+                :options="operatorOptions"
+                :menu-min-width="200"
+                @change="handleOperatorChange(item, $event as MatchOperator)"
+              />
             </td>
             <td class="col-exp">
               <VarInput
                 input-class="sm-input sm-mono cell-input"
-                :model-value="isExistenceOp(item.operator) ? '' : formatExpectedValue(item.expected)"
-                :disabled="isExistenceOp(item.operator)"
+                :model-value="isExistenceOp(item.row.operator) ? '' : formatExpectedValue(item.row.expected)"
+                :disabled="isExistenceOp(item.row.operator)"
                 :placeholder="
-                  isExistenceOp(item.operator)
+                  isExistenceOp(item.row.operator)
                     ? t('api.assertionDisabledHint')
                     : t('api.assertionExpectedPlaceholder')
                 "
                 :interface-vars="interfaceVars"
-                @update:model-value="handleExpectedChange(idx, $event)"
+                scene="assertion"
+                @update:model-value="handleExpectedChange(item, $event)"
               />
             </td>
             <td class="col-act">
               <button
+                v-if="!item.isDraft"
                 type="button"
                 class="sm-btn sm-btn--ghost sm-btn--icon sm-btn--sm del-btn"
                 :title="t('env.delete')"
                 :aria-label="t('env.delete')"
-                @click="handleRemove(idx)"
+                @click="handleRemove(item.index)"
               >
                 <Trash2 :size="13" />
               </button>
@@ -275,11 +381,21 @@ function handleExpectedChange(index: number, raw: string): void {
   color: var(--sm-wb-accent);
 }
 
-.empty-cell {
-  text-align: center;
-  padding: 20px 10px;
-  color: var(--sm-wb-text-muted);
-  font-size: 12px;
+.assertion-draft-row :deep(.cell-input),
+.assertion-draft-row .cell-input,
+.assertion-draft-row :deep(.cell-select) {
+  background: transparent;
+  border-color: var(--sm-wb-border-subtle);
+}
+
+.assertion-draft-row:hover :deep(.cell-input),
+.assertion-draft-row:hover .cell-input,
+.assertion-draft-row:hover :deep(.cell-select),
+.assertion-draft-row:focus-within :deep(.cell-input),
+.assertion-draft-row:focus-within .cell-input,
+.assertion-draft-row:focus-within :deep(.cell-select) {
+  background: var(--sm-wb-input-bg);
+  border-color: var(--sm-wb-border);
 }
 
 .del-btn:hover:not(:disabled) {

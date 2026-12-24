@@ -27,6 +27,8 @@ import {
   type ResponseSaveSnapshot,
 } from '../../utils/mockBridge.ts'
 import { defaultPathForProtocol, extractUrlPath } from '../../utils/requestDraft.ts'
+import { httpMethodTone, type SmSelectOption } from '../../utils/selectMenu.ts'
+import SmSelect from '../common/SmSelect.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 
 type TargetMode = 'append' | 'create'
@@ -82,6 +84,26 @@ const snapshot = computed<ResponseSaveSnapshot>(() => extractResponseSnapshot(pr
 
 const sameProtocolRoutes = computed<ApiSpec[]>(() =>
   workspace.activeApis.filter((api) => api.protocol === props.state.protocol),
+)
+
+const appendRouteOptions = computed<SmSelectOption[]>(() =>
+  sameProtocolRoutes.value.map((route) => ({
+    value: computeApiKey(route),
+    label: `${route.method} ${route.path} — ${route.name || route.path} (${route.examples.length})`,
+  })),
+)
+
+const directorySelectOptions = computed<SmSelectOption[]>(() => [
+  { value: '', label: t('workbench.rootDirectory') },
+  ...directoryOptions.value.map((dir) => ({ value: dir, label: dir })),
+])
+
+const httpMethodOptions = computed<SmSelectOption[]>(() =>
+  HTTP_METHODS.map((m) => ({ value: m, label: m, tone: httpMethodTone(m) })),
+)
+
+const matchTypeOptions = computed<SmSelectOption[]>(() =>
+  MATCH_TYPES.map((mt) => ({ value: mt, label: mt })),
 )
 
 const selectedAppendApi = computed<ApiSpec | null>(
@@ -494,17 +516,12 @@ onBeforeUnmount(() => {
             <div v-if="targetMode === 'append'" class="route-box">
               <label class="sm-field">
                 <span class="sm-field-label">{{ t('saveToMock.selectRouteLabel') }}</span>
-                <select v-model="selectedAppendKey" class="sm-select sm-mono">
-                  <option
-                    v-for="route in sameProtocolRoutes"
-                    :key="computeApiKey(route)"
-                    :value="computeApiKey(route)"
-                  >
-                    {{ route.method }} {{ route.path }} — {{ route.name || route.path }} ({{
-                      route.examples.length
-                    }})
-                  </option>
-                </select>
+                <SmSelect
+                  v-model="selectedAppendKey"
+                  class="sm-mono"
+                  :options="appendRouteOptions"
+                  :menu-min-width="260"
+                />
               </label>
             </div>
 
@@ -523,21 +540,22 @@ onBeforeUnmount(() => {
 
                 <label class="sm-field">
                   <span class="sm-field-label">{{ t('saveToMock.directoryLabel') }}</span>
-                  <select v-model="createDirectory" class="sm-select">
-                    <option value="">{{ t('workbench.rootDirectory') }}</option>
-                    <option v-for="dir in directoryOptions" :key="dir" :value="dir">
-                      {{ dir }}
-                    </option>
-                  </select>
+                  <SmSelect
+                    v-model="createDirectory"
+                    :options="directorySelectOptions"
+                  />
                 </label>
               </div>
 
               <div class="form-row-3">
                 <label v-if="state.protocol === 'http' || state.protocol === 'sse'" class="sm-field">
                   <span class="sm-field-label">{{ t('saveToMock.methodLabel') }}</span>
-                  <select v-model="createMethod" class="sm-select sm-mono">
-                    <option v-for="m in HTTP_METHODS" :key="m" :value="m">{{ m }}</option>
-                  </select>
+                  <SmSelect
+                    v-model="createMethod"
+                    class="sm-mono"
+                    :options="httpMethodOptions"
+                    :menu-min-width="112"
+                  />
                 </label>
 
                 <label class="sm-field path-field">
@@ -553,9 +571,11 @@ onBeforeUnmount(() => {
 
                 <label class="sm-field">
                   <span class="sm-field-label">{{ t('mock.apiMatchTypeLabel') }}</span>
-                  <select v-model="createMatchType" class="sm-select">
-                    <option v-for="mt in MATCH_TYPES" :key="mt" :value="mt">{{ mt }}</option>
-                  </select>
+                  <SmSelect
+                    :model-value="createMatchType"
+                    :options="matchTypeOptions"
+                    @change="createMatchType = $event as MatchType"
+                  />
                 </label>
               </div>
 
@@ -652,6 +672,7 @@ onBeforeUnmount(() => {
                 :rows="8"
                 textarea-class="sm-textarea sm-mono body-preview-textarea"
                 mode="mock"
+                scene="mock_body"
               />
               <VarTextArea
                 v-else
@@ -660,6 +681,7 @@ onBeforeUnmount(() => {
                 textarea-class="sm-textarea sm-mono body-preview-textarea"
                 :placeholder="templatizeLoading ? t('traffic.templatizing') : ''"
                 mode="mock"
+                scene="mock_body"
               />
             </div>
 

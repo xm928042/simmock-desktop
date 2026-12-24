@@ -3,18 +3,19 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Lock } from 'lucide-vue-next'
 import { useTemplateVarContext } from '../../composables/useTemplateVarContext.ts'
+import VarSuggestPopup from './VarSuggestPopup.vue'
+import { charOffsetAt, placeHoverCard, spanAtOffset } from '../../utils/varHover.ts'
 import {
   autoCloseTemplateBrace,
   buildVarSuggestions,
-  findVarSpanAtOffset,
   insertSuggestion,
   resolveStaticSuggestions,
   resolveVarPreview,
   typedTemplateFragment,
   type ResolvedVarPreview,
   type VarSuggestionItem,
-  type VarSuggestionKind,
   type VarSuggestMode,
+  type VarSuggestScene,
 } from '../../utils/varSuggest.ts'
 
 defineOptions({ inheritAttrs: false })
@@ -31,6 +32,7 @@ const props = withDefaults(
     ariaLabel?: string
     dataTestid?: string
     mode?: VarSuggestMode
+    scene?: VarSuggestScene
     interfaceVars?: string[]
     apiKey?: string | null
     staticSuggestions?: string[]
@@ -47,6 +49,7 @@ const props = withDefaults(
     ariaLabel: undefined,
     dataTestid: undefined,
     mode: 'request',
+    scene: undefined,
     interfaceVars: () => [],
     apiKey: null,
     staticSuggestions: () => [],
@@ -65,13 +68,13 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const { suggestContext, ensureLoaded } = useTemplateVarContext({
   mode: () => props.mode,
+  scene: () => props.scene,
   interfaceVars: () => props.interfaceVars,
   apiKey: () => props.apiKey,
 })
 
 const inputRef = ref<HTMLInputElement | null>(null)
-const suggestEl = ref<HTMLElement | null>(null)
-const listEl = ref<HTMLElement | null>(null)
+const popupRef = ref<InstanceType<typeof VarSuggestPopup> | null>(null)
 const suggestions = ref<VarSuggestionItem[]>([])
 const activeIndex = ref(0)
 const isFocused = ref(false)
@@ -82,6 +85,55 @@ let lastCaret = localText.length
 let lastSelEnd = lastCaret
 let blurTimer: ReturnType<typeof setTimeout> | null = null
 let hoverTimer: ReturnType<typeof setTimeout> | null = null
+let isComposing = false
+let isPopupScrollbarDragging = false
+
+function clearBlurTimer(): void {
+  if (blurTimer) {
+    clearTimeout(blurTimer)
+    blurTimer = null
+  }
+}
+
+function handlePopupScrollbarMouseUp(): void {
+  isPopupScrollbarDragging = false
+  void nextTick(() => {
+    const target = inputRef.value
+    if (!target || props.readonly || props.disabled) return
+    target.focus({ preventScroll: true })
+    const maxLen = target.value.length
+    const start = Math.max(0, Math.min(lastCaret, maxLen))
+    const end = Math.max(start, Math.min(lastSelEnd, maxLen))
+    target.setSelectionRange(start, end)
+  })
+}
+
+function cleanupScrollbarDrag(): void {
+  isPopupScrollbarDragging = false
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('mouseup', handlePopupScrollbarMouseUp)
+  }
+}
+
+function handlePopupScrollbarMousedown(): void {
+  isPopupScrollbarDragging = true
+  clearBlurTimer()
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('mouseup', handlePopupScrollbarMouseUp)
+    window.addEventListener('mouseup', handlePopupScrollbarMouseUp, { once: true })
+  }
+}
+
+function handleCompositionStart(): void {
+  isComposing = true
+}
+
+function handleCompositionEnd(ev: Event): void {
+  isComposing = false
+  const el = ev.target as HTMLInputElement
+  localText = el.value
+  refreshSuggestions(localText)
+}
 
 const hoverPreview = ref<ResolvedVarPreview | null>(null)
 const hoverPos = ref({ left: 0, top: 0 })
@@ -103,25 +155,6 @@ watch(
   },
 )
 
-function badgeLabel(kind: VarSuggestionKind): string {
-  switch (kind) {
-    case 'env':
-      return t('varSuggest.badgeEnv')
-    case 'global':
-      return t('varSuggest.badgeGlobal')
-    case 'interface':
-      return t('varSuggest.badgeInterface')
-    case 'context':
-      return t('varSuggest.badgeContext')
-    case 'faker':
-      return t('varSuggest.badgeFaker')
-    case 'function':
-      return t('varSuggest.badgeFunction')
-    case 'preset':
-      return t('varSuggest.badgePreset')
-  }
-}
-
 function updateSuggestPos(): void {
   const el = inputRef.value
   if (!el || typeof window === 'undefined') return
@@ -131,20 +164,13 @@ function updateSuggestPos(): void {
   const width = Math.max(280, Math.min(Math.max(rect.width, 320), vw - 16))
   const left = Math.max(8, Math.min(rect.left, vw - width - 8))
   const estHeight = Math.min(268, suggestions.value.length * 29 + 34)
-  const h = suggestEl.value?.offsetHeight || estHeight
+  const h = popupRef.value?.getHeight() || estHeight
   let top = rect.bottom + 4
   if (top + h > vh - 8 && rect.top - h - 4 >= 8) {
     top = rect.top - h - 4
   }
   top = Math.max(8, Math.min(top, vh - h - 8))
   suggestPos.value = { left, top, width }
-}
-
-function scrollActiveIntoView(): void {
-  const container = listEl.value
-  if (!container) return
-  const el = container.querySelector('.is-active') as HTMLElement | null
-  el?.scrollIntoView({ block: 'nearest' })
 }
 
 function closeSuggest(): void {
@@ -198,15 +224,34 @@ function handleInput(ev: Event): void {
   const el = ev.target as HTMLInputElement
   const raw = el.value
   const caret = el.selectionStart ?? raw.length
+  const composing = isComposing || Boolean((ev as InputEvent).isComposing)
   const closed =
-    props.templateSuggest ? autoCloseTemplateBrace(localText, raw, caret) : null
+    !composing && props.templateSuggest ? autoCloseTemplateBrace(localText, raw, caret) : null
   if (closed) {
+    const hadFocus = document.activeElement === el
     localText = closed.text
+    lastCaret = closed.caret
+    lastSelEnd = closed.caret
     el.value = closed.text
     el.setSelectionRange(closed.caret, closed.caret)
     hideHover()
     emit('update:modelValue', localText)
     refreshSuggestions(localText)
+    void nextTick(() => {
+      const target = inputRef.value
+      if (!target) return
+      if (hadFocus && document.activeElement !== target) {
+        target.focus({ preventScroll: true })
+      }
+      if (
+        document.activeElement === target &&
+        target.value === closed.text &&
+        (target.selectionStart !== closed.caret || target.selectionEnd !== closed.caret)
+      ) {
+        target.setSelectionRange(closed.caret, closed.caret)
+        refreshSuggestions(closed.text)
+      }
+    })
     return
   }
   localText = raw
@@ -217,12 +262,13 @@ function handleInput(ev: Event): void {
 
 function handleInsertVarTrigger(): void {
   if (props.readonly || props.disabled || !props.templateSuggest) return
+  clearBlurTimer()
   const el = inputRef.value
   const hasDomFocus = el && document.activeElement === el
   const caret = hasDomFocus ? (el.selectionStart ?? localText.length) : localText.length
   const selEnd = hasDomFocus ? (el.selectionEnd ?? caret) : caret
   if (typedTemplateFragment(localText.slice(0, caret)) !== null) {
-    if (el) el.focus()
+    if (el) el.focus({ preventScroll: true })
     refreshSuggestions(localText)
     return
   }
@@ -236,17 +282,14 @@ function handleInsertVarTrigger(): void {
   void nextTick(() => {
     const target = inputRef.value
     if (!target) return
-    target.focus()
+    target.focus({ preventScroll: true })
     target.setSelectionRange(nextCaret, nextCaret)
     refreshSuggestions(nextText)
   })
 }
 
 function handleFocus(ev: FocusEvent): void {
-  if (blurTimer) {
-    clearTimeout(blurTimer)
-    blurTimer = null
-  }
+  clearBlurTimer()
   isFocused.value = true
   emit('focus', ev)
   const el = inputRef.value
@@ -259,9 +302,10 @@ function handleFocus(ev: FocusEvent): void {
 }
 
 function handleBlur(ev: FocusEvent): void {
+  if (isPopupScrollbarDragging) return
   isFocused.value = false
   hideHover()
-  if (blurTimer) clearTimeout(blurTimer)
+  clearBlurTimer()
   blurTimer = setTimeout(() => {
     closeSuggest()
     blurTimer = null
@@ -283,6 +327,7 @@ function handleClick(): void {
 }
 
 function handleKeyup(ev: KeyboardEvent): void {
+  if (isComposing || ev.isComposing || ev.keyCode === 229) return
   if (
     ev.key === 'ArrowDown' ||
     ev.key === 'ArrowUp' ||
@@ -301,6 +346,7 @@ function handleKeyup(ev: KeyboardEvent): void {
 
 function handleKeydown(ev: KeyboardEvent): void {
   if (props.readonly || props.disabled) return
+  if (isComposing || ev.isComposing || ev.keyCode === 229) return
 
   if (ev.key === 'Escape' && suggestions.value.length > 0) {
     ev.preventDefault()
@@ -314,14 +360,14 @@ function handleKeydown(ev: KeyboardEvent): void {
       ev.preventDefault()
       ev.stopPropagation()
       activeIndex.value = (activeIndex.value + 1) % suggestions.value.length
-      void nextTick(scrollActiveIntoView)
+      void nextTick(() => popupRef.value?.scrollActiveIntoView())
       return
     }
     if (ev.key === 'ArrowUp') {
       ev.preventDefault()
       ev.stopPropagation()
       activeIndex.value = (activeIndex.value - 1 + suggestions.value.length) % suggestions.value.length
-      void nextTick(scrollActiveIntoView)
+      void nextTick(() => popupRef.value?.scrollActiveIntoView())
       return
     }
     if (ev.key === 'Enter' || ev.key === 'Tab') {
@@ -346,6 +392,7 @@ function handleKeydown(ev: KeyboardEvent): void {
 function pickSuggestion(index: number): void {
   const item = suggestions.value[index]
   if (!item || props.readonly || props.disabled) return
+  clearBlurTimer()
 
   if (item.isPreset) {
     localText = item.insertText
@@ -354,7 +401,7 @@ function pickSuggestion(index: number): void {
     void nextTick(() => {
       const el = inputRef.value
       if (!el) return
-      el.focus()
+      el.focus({ preventScroll: true })
       el.setSelectionRange(localText.length, localText.length)
     })
     return
@@ -372,8 +419,8 @@ function pickSuggestion(index: number): void {
   void nextTick(() => {
     const target = inputRef.value
     if (!target) return
-    target.focus()
-    target.setSelectionRange(res.caret, res.caret)
+    target.focus({ preventScroll: true })
+    target.setSelectionRange(res.caret, res.selectEnd ?? res.caret)
     if (res.reopenSuggest) {
       refreshSuggestions(res.text)
     }
@@ -398,27 +445,25 @@ function handleMouseMove(ev: MouseEvent): void {
   const clientY = ev.clientY
   hoverTimer = setTimeout(() => {
     hoverTimer = null
-    const span = findVarSpanAtOffset(localText, Math.floor(localText.length / 2))
-    const firstClosed =
-      span && span.closed
-        ? span
-        : (() => {
-            const open = localText.indexOf('${')
-            const close = open >= 0 ? localText.indexOf('}', open + 2) : -1
-            if (open < 0 || close < 0) return null
-            return { inner: localText.slice(open + 2, close), closed: true }
-          })()
-    if (!firstClosed || !firstClosed.closed) {
+    const el = inputRef.value
+    if (!el) {
       hoverPreview.value = null
       return
     }
-    const pv = resolveVarPreview(firstClosed.inner, suggestContext.value)
+    const offset = charOffsetAt(el, { clientX, clientY })
+    if (offset === null) {
+      hoverPreview.value = null
+      return
+    }
+    const span = spanAtOffset(localText, offset)
+    if (!span || !span.closed) {
+      hoverPreview.value = null
+      return
+    }
+    const pv = resolveVarPreview(span.inner, suggestContext.value)
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1024
     const vh = typeof window !== 'undefined' ? window.innerHeight : 768
-    hoverPos.value = {
-      left: Math.max(8, Math.min(clientX + 12, vw - 350)),
-      top: Math.max(8, Math.min(clientY + 14, vh - 110)),
-    }
+    hoverPos.value = placeHoverCard(clientX, clientY, vw, vh)
     hoverPreview.value = pv
   }, 250)
 }
@@ -457,7 +502,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (blurTimer) clearTimeout(blurTimer)
+  clearBlurTimer()
+  cleanupScrollbarDrag()
   hideHover()
   if (typeof window !== 'undefined') {
     window.removeEventListener('scroll', onViewportChange, true)
@@ -496,6 +542,8 @@ defineExpose({
       @click="handleClick"
       @keyup="handleKeyup"
       @keydown="handleKeydown"
+      @compositionstart="handleCompositionStart"
+      @compositionend="handleCompositionEnd"
     />
     <button
       v-if="templateSuggest && !readonly && !disabled"
@@ -505,55 +553,20 @@ defineExpose({
       :aria-label="t('varSuggest.insertVarTrigger')"
       tabindex="-1"
       @mousedown.prevent="handleInsertVarTrigger"
+      @click.stop.prevent
     >{x}</button>
 
-    <Teleport to="body">
-      <div
-        v-if="suggestions.length > 0"
-        ref="suggestEl"
-        class="sm-var-suggest"
-        role="listbox"
-        :style="{
-          left: `${suggestPos.left}px`,
-          top: `${suggestPos.top}px`,
-          width: `${suggestPos.width}px`,
-        }"
-      >
-        <div ref="listEl" class="sm-var-suggest-list sm-scroll">
-          <button
-            v-for="(item, idx) in suggestions"
-            :key="item.id"
-            type="button"
-            role="option"
-            :aria-selected="idx === activeIndex"
-            class="sm-var-suggest-item"
-            :class="{ 'is-active': idx === activeIndex }"
-            @mouseenter="activeIndex = idx"
-            @mousedown.prevent="pickSuggestion(idx)"
-          >
-            <span class="sm-var-suggest-main">
-              <span class="sm-var-suggest-badge" :class="`is-${item.kind}`">
-                {{ badgeLabel(item.kind) }}
-              </span>
-              <span class="sm-var-suggest-label">{{ item.label }}</span>
-              <Lock v-if="item.isSecret" :size="11" class="sm-var-suggest-lock" aria-hidden="true" />
-            </span>
-            <span v-if="item.isSecret" class="sm-var-suggest-detail">
-              {{ t('varSuggest.secretMasked') }}
-            </span>
-            <span v-else-if="item.signature" class="sm-var-suggest-detail sm-mono">
-              {{ item.signature }}
-            </span>
-            <span v-else-if="item.detail" class="sm-var-suggest-detail">
-              {{ item.detail }}
-            </span>
-          </button>
-        </div>
-        <div class="sm-var-suggest-footer">
-          <span>{{ t('varSuggest.kbdHint') }}</span>
-        </div>
-      </div>
+    <VarSuggestPopup
+      ref="popupRef"
+      :items="suggestions"
+      :active-index="activeIndex"
+      :pos="suggestPos"
+      @update:active-index="activeIndex = $event"
+      @pick="pickSuggestion"
+      @scrollbar-mousedown="handlePopupScrollbarMousedown"
+    />
 
+    <Teleport to="body">
       <div
         v-if="hoverPreview"
         class="sm-var-hover-card"

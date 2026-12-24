@@ -10,6 +10,8 @@ export interface FunctionMeta {
   description: string
   description_en?: string
   example: string
+  cn_only?: boolean
+  default_args?: string | null
 }
 
 export function localizedText(zh: string, en?: string): string {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Eye, EyeOff, KeyRound, Lock, ShieldCheck } from 'lucide-vue-next'
+import { Eye, EyeOff, Lock, ShieldCheck } from 'lucide-vue-next'
 import KvTableEditor from './KvTableEditor.vue'
 import type { KvRow } from '../../utils/apiDraft.ts'
 import {
@@ -18,6 +18,7 @@ defineProps<{
 
 const emit = defineEmits<{
   (event: 'update:modelValue', rows: KvRow[]): void
+  (event: 'clear'): void
   (event: 'toggle-auto-header', keyLower: string, enabled: boolean): void
   (event: 'jump-to-auth'): void
 }>()
@@ -38,44 +39,43 @@ function formatAutoValue(row: AutoHeaderRow): string {
 
 <template>
   <div class="headers-editor">
-    <div class="headers-toolbar">
-      <div class="headers-toolbar-lead">
-        <span class="headers-title">{{ t('api.headersListTitle') }}</span>
-        <span class="headers-secret-inline">
-          <KeyRound :size="12" class="headers-secret-icon" aria-hidden="true" />
-          <span>{{ t('api.secretVarHint') }}</span>
-        </span>
-      </div>
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--sm"
-        :aria-pressed="showAutoHeaders"
-        data-testid="toggle-auto-headers-btn"
-        @click="showAutoHeaders = !showAutoHeaders"
-      >
-        <EyeOff v-if="showAutoHeaders" :size="13" />
-        <Eye v-else :size="13" />
-        <span>
-          {{
-            showAutoHeaders
-              ? t('api.hideAutoHeaders', { n: autoHeaders.length })
-              : t('api.showAutoHeaders', { n: autoHeaders.length })
-          }}
-        </span>
-      </button>
-    </div>
-
     <KvTableEditor
       :model-value="modelValue"
       :show-description="true"
-      :show-secret-hint="false"
+      :show-secret-hint="true"
       :has-prepended-rows="showAutoHeaders && autoHeaders.length > 0"
       :allow-bulk-edit="true"
       :key-suggestions="COMMON_HEADER_NAMES"
       :value-suggestions-for-key="getHeaderValueSuggestions"
       :interface-vars="interfaceVars"
+      scene="outbound_request"
+      @clear="emit('clear')"
       @update:model-value="emit('update:modelValue', $event)"
     >
+      <template #toolbar-left>
+        <span class="headers-title">{{ t('api.headersListTitle') }}</span>
+      </template>
+
+      <template #toolbar-actions>
+        <button
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--sm"
+          :aria-pressed="showAutoHeaders"
+          data-testid="toggle-auto-headers-btn"
+          @click="showAutoHeaders = !showAutoHeaders"
+        >
+          <EyeOff v-if="showAutoHeaders" :size="13" />
+          <Eye v-else :size="13" />
+          <span>
+            {{
+              showAutoHeaders
+                ? t('api.hideAutoHeaders', { n: autoHeaders.length })
+                : t('api.showAutoHeaders', { n: autoHeaders.length })
+            }}
+          </span>
+        </button>
+      </template>
+
       <template v-if="showAutoHeaders && autoHeaders.length > 0" #prepend-rows>
         <tr
           v-for="row in autoHeaders"
@@ -150,44 +150,11 @@ function formatAutoValue(row: AutoHeaderRow): string {
   min-height: 0;
 }
 
-.headers-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.headers-toolbar-lead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
 .headers-title {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--sm-wb-text-secondary);
   white-space: nowrap;
-}
-
-.headers-secret-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: var(--sm-wb-radius-sm);
-  border: 1px solid var(--sm-wb-accent-border);
-  background: var(--sm-wb-accent-soft);
-  color: var(--sm-wb-accent);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-.headers-secret-icon {
-  flex-shrink: 0;
 }
 
 .auto-header-row {

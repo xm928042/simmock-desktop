@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { KeyRound, List, Rows3, Trash2 } from 'lucide-vue-next'
+import { KeyRound, List, Plus, Rows3, Trash2 } from 'lucide-vue-next'
 import { createKvRow, type KvRow } from '../../utils/apiDraft.ts'
 import { parseBulkKvText, serializeBulkKvText } from '../../utils/httpDebugHelpers.ts'
-import type { VarSuggestMode } from '../../utils/varSuggest.ts'
+import type { VarSuggestMode, VarSuggestScene } from '../../utils/varSuggest.ts'
 import VarInput from '../common/VarInput.vue'
 import VarTextArea from '../common/VarTextArea.vue'
 
@@ -15,6 +15,7 @@ const props = withDefaults(
     valuePlaceholder?: string
     showDescription?: boolean
     showSecretHint?: boolean
+    showClear?: boolean
     hasPrependedRows?: boolean
     readonly?: boolean
     emptyText?: string
@@ -25,12 +26,14 @@ const props = withDefaults(
     interfaceVars?: string[]
     apiKey?: string | null
     mode?: VarSuggestMode
+    scene?: VarSuggestScene
   }>(),
   {
     keyPlaceholder: '',
     valuePlaceholder: '',
     showDescription: false,
     showSecretHint: false,
+    showClear: true,
     hasPrependedRows: false,
     readonly: false,
     emptyText: '',
@@ -41,16 +44,19 @@ const props = withDefaults(
     interfaceVars: () => [],
     apiKey: null,
     mode: 'request',
+    scene: undefined,
   },
 )
 
 const emit = defineEmits<{
   (event: 'update:modelValue', rows: KvRow[]): void
+  (event: 'clear'): void
 }>()
 
 const { t } = useI18n()
 const bulkMode = ref(false)
 const bulkDraft = ref('')
+const bulkDirty = ref(false)
 const bulkRows = computed(() =>
   Math.max(10, Math.min(24, bulkDraft.value.split('\n').length + 2)),
 )
@@ -93,15 +99,20 @@ function toggleBulkMode(): void {
   if (props.readonly) return
   if (!bulkMode.value) {
     bulkDraft.value = serializeBulkKvText(props.modelValue)
+    bulkDirty.value = false
     bulkMode.value = true
   } else {
-    emit('update:modelValue', parseBulkKvText(bulkDraft.value))
+    if (bulkDirty.value) {
+      emit('update:modelValue', parseBulkKvText(bulkDraft.value))
+    }
+    bulkDirty.value = false
     bulkMode.value = false
   }
 }
 
 function handleBulkInput(val: string): void {
   bulkDraft.value = val
+  bulkDirty.value = true
   emit('update:modelValue', parseBulkKvText(val))
 }
 
@@ -120,9 +131,24 @@ function handleToggle(index: number, checked: boolean): void {
 function handleUpdateField(index: number, field: 'key' | 'value' | 'description', val: string): void {
   if (props.readonly) return
   const next = cloneRows(props.modelValue)
-  if (!next[index]) return
-  next[index][field] = val
+  const row = next[index]
+  if (!row) return
+  const wasEmpty = !row.key && !row.value && !(row.description ?? '')
+  row[field] = val
+  if (wasEmpty && !row.enabled && val.length > 0) {
+    row.enabled = true
+  }
   emit('update:modelValue', next)
+}
+
+function handleAddRow(): void {
+  if (props.readonly) return
+  emit('update:modelValue', [...cloneRows(props.modelValue), createKvRow('', '', false)])
+  void nextTick(() => {
+    const wrap = tableWrapRef.value
+    if (!wrap) return
+    wrap.scrollTop = wrap.scrollHeight
+  })
 }
 
 function promoteDraftRow(field: 'key' | 'value' | 'description', val: string): void {
@@ -168,17 +194,59 @@ function handleRemoveRow(index: number): void {
   emit('update:modelValue', next)
 }
 
+const hasBulkDraft = computed(() => bulkMode.value && bulkDraft.value.length > 0)
+const canClear = computed(() => props.modelValue.length > 0 || hasBulkDraft.value)
+
+function resetBulkDraft(): void {
+  bulkDraft.value = ''
+  bulkDirty.value = false
+}
+
 function handleClearAll(): void {
-  if (props.readonly || props.modelValue.length === 0) return
+  if (props.readonly || !canClear.value) return
+  if (bulkMode.value) {
+    resetBulkDraft()
+  }
+  emit('clear')
   emit('update:modelValue', [])
 }
+
+defineExpose({
+  hasBulkDraft,
+  resetBulkDraft,
+})
 </script>
 
 <template>
   <div class="kv-editor">
-    <div v-if="showSecretHint" class="kv-secret-hint">
-      <KeyRound :size="13" class="kv-secret-icon" />
-      <span>{{ t('api.secretVarHint') }}</span>
+    <div
+      v-if="$slots['toolbar-left'] || showSecretHint || $slots['toolbar-actions'] || (!readonly && showClear)"
+      class="kv-toolbar"
+    >
+      <div v-if="$slots['toolbar-left'] || showSecretHint" class="kv-toolbar-lead">
+        <slot name="toolbar-left" />
+        <span v-if="showSecretHint" class="kv-secret-hint">
+          <KeyRound :size="12" class="kv-secret-icon" aria-hidden="true" />
+          <span>{{ t('api.secretVarHint') }}</span>
+        </span>
+      </div>
+      <div
+        v-if="$slots['toolbar-actions'] || (!readonly && showClear)"
+        class="kv-toolbar-actions"
+      >
+        <slot name="toolbar-actions" />
+        <button
+          v-if="!readonly && showClear"
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--sm"
+          :disabled="!canClear"
+          :title="t('api.clearRows')"
+          @click="handleClearAll"
+        >
+          <Trash2 :size="12" />
+          <span>{{ t('api.clearRows') }}</span>
+        </button>
+      </div>
     </div>
 
     <div v-if="bulkMode" class="kv-bulk-wrap">
@@ -189,6 +257,7 @@ function handleClearAll(): void {
         :aria-label="t('api.bulkEdit')"
         :rows="bulkRows"
         :mode="mode"
+        :scene="scene"
         :interface-vars="interfaceVars"
         :api-key="apiKey"
         @update:model-value="handleBulkInput"
@@ -245,6 +314,7 @@ function handleClearAll(): void {
                 :interface-vars="interfaceVars"
                 :api-key="apiKey"
                 :mode="mode"
+                :scene="scene"
                 @update:model-value="handleCellUpdate(item, 'key', $event)"
               />
             </td>
@@ -259,6 +329,7 @@ function handleClearAll(): void {
                 :interface-vars="interfaceVars"
                 :api-key="apiKey"
                 :mode="mode"
+                :scene="scene"
                 @update:model-value="handleCellUpdate(item, 'value', $event)"
               />
             </td>
@@ -289,8 +360,17 @@ function handleClearAll(): void {
       </table>
     </div>
 
-    <div v-if="!readonly && (allowBulkEdit || modelValue.length > 0)" class="kv-footer">
+    <div v-if="!readonly" class="kv-footer">
       <div class="kv-footer-left">
+        <button
+          v-if="!bulkMode"
+          type="button"
+          class="sm-btn sm-btn--ghost sm-btn--sm"
+          @click="handleAddRow"
+        >
+          <Plus :size="13" />
+          <span>{{ t('api.addRow') }}</span>
+        </button>
         <button
           v-if="allowBulkEdit"
           type="button"
@@ -302,14 +382,6 @@ function handleClearAll(): void {
           <span>{{ bulkMode ? t('api.kvEdit') : t('api.bulkEdit') }}</span>
         </button>
       </div>
-      <button
-        v-if="modelValue.length > 0"
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--sm"
-        @click="handleClearAll"
-      >
-        {{ t('api.clearRows') }}
-      </button>
     </div>
   </div>
 </template>
@@ -323,16 +395,40 @@ function handleClearAll(): void {
   min-height: 0;
 }
 
-.kv-secret-hint {
+.kv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kv-toolbar-lead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.kv-toolbar-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.kv-secret-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
   border-radius: var(--sm-wb-radius-sm);
   border: 1px solid var(--sm-wb-accent-border);
   background: var(--sm-wb-accent-soft);
   color: var(--sm-wb-accent);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.4;
 }
 
@@ -345,6 +441,10 @@ function handleClearAll(): void {
   border-radius: var(--sm-wb-radius-md);
   background: var(--sm-wb-panel);
   overflow: auto;
+}
+
+.kv-table {
+  table-layout: fixed;
 }
 
 .kv-table td {
@@ -426,6 +526,11 @@ function handleClearAll(): void {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.kv-footer-left .sm-btn {
+  min-width: 90px;
+  justify-content: flex-start;
 }
 
 .kv-bulk-wrap {
