@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { computed, watchEffect } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
@@ -33,6 +36,7 @@ import type {
   WsFrameMessage,
 } from '../src/types/host.ts'
 import { computeApiKey, createDefaultApiSpec, createKvRow } from '../src/utils/apiDraft.ts'
+import { buildTabBreadcrumbSegments, placeTabTooltip } from '../src/utils/tabTooltip.ts'
 
 test('workspace store handles CRUD, secret-leak protection on save, port_in_use conflict, and external reload draft protection', async () => {
   setActivePinia(createPinia())
@@ -1858,4 +1862,250 @@ test('tabs and debug stores deduplicate history tabs, reuse clean preview tabs, 
   assert.equal(openBAgain.tab.id, openB.tab.id)
   assert.equal(tabs.activeTabId, openB.tab.id)
   assert.equal(tabs.tabs.length, 3)
+})
+
+test('tabs store renameTab updates title with customTitle and rejects empty or unknown targets', () => {
+  setActivePinia(createPinia())
+  const tabs = useTabsStore()
+
+  const quick = tabs.openQuickRequestTab('http')
+  const originalTitle = quick.title
+  assert.equal(quick.customTitle, undefined)
+
+  assert.equal(tabs.renameTab(quick.id, '   '), false)
+  assert.equal(quick.title, originalTitle)
+  assert.equal(quick.customTitle, undefined)
+
+  assert.equal(tabs.renameTab('missing-tab-id', 'Valid Name'), false)
+
+  assert.equal(tabs.renameTab(quick.id, '  Get Orders Detail  '), true)
+  assert.equal(quick.title, 'Get Orders Detail')
+  assert.equal(quick.customTitle, true)
+})
+
+test('placeTabTooltip positions below by default, clamps horizontally, and flips above near viewport bottom', () => {
+  // Normal below-tab placement
+  assert.deepEqual(
+    placeTabTooltip(
+      { left: 120, top: 40, right: 260, bottom: 72, width: 140, height: 32 },
+      1280,
+      800,
+      200,
+      36,
+    ),
+    { left: 120, top: 78 },
+  )
+
+  // Right-edge clamping
+  assert.deepEqual(
+    placeTabTooltip(
+      { left: 1180, top: 40, right: 1270, bottom: 72, width: 90, height: 32 },
+      1280,
+      800,
+      300,
+      36,
+    ),
+    { left: 972, top: 78 },
+  )
+
+  // Left-edge clamping
+  assert.deepEqual(
+    placeTabTooltip(
+      { left: -24, top: 40, right: 120, bottom: 72, width: 144, height: 32 },
+      1280,
+      800,
+      220,
+      36,
+    ),
+    { left: 8, top: 78 },
+  )
+
+  // Bottom-edge flip above
+  assert.deepEqual(
+    placeTabTooltip(
+      { left: 200, top: 740, right: 340, bottom: 772, width: 140, height: 32 },
+      1280,
+      800,
+      220,
+      60,
+    ),
+    { left: 200, top: 674 },
+  )
+})
+
+test('buildTabBreadcrumbSegments formats folder path, root fallback, quick, and history labels', () => {
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'saved_request',
+      directoryPath: '',
+      rootDirectoryLabel: 'Root Requests',
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['Root Requests'],
+  )
+
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'saved_request',
+      directoryPath: ' /orders//v2/ ',
+      rootDirectoryLabel: 'Root Requests',
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['orders', 'v2'],
+  )
+
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'api',
+      directoryPath: 'orders\\v2',
+      rootDirectoryLabel: 'Root APIs',
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['orders', 'v2'],
+  )
+
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'api',
+      directoryPath: '   ',
+      rootDirectoryLabel: 'Root APIs',
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['Root APIs'],
+  )
+
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'quick_request',
+      directoryPath: 'ignored/dir',
+      rootDirectoryLabel: 'Root Requests',
+      hasHistoryId: false,
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['Quick Request'],
+  )
+
+  assert.deepEqual(
+    buildTabBreadcrumbSegments({
+      kind: 'quick_request',
+      directoryPath: 'ignored/dir',
+      rootDirectoryLabel: 'Root Requests',
+      hasHistoryId: true,
+      quickLabel: 'Quick Request',
+      historyLabel: 'History',
+    }),
+    ['History'],
+  )
+})
+
+test('workspace store removeWorkspace removes inactive and active workspaces and prunes secretKeyCache', async () => {
+  setActivePinia(createPinia())
+  const store = useWorkspaceStore()
+  store.setClient(new HostClient(createBrowserDemoTransport()))
+
+  const initialList = await store.refreshWorkspaces()
+  const demoId = initialList[0].record.id
+  const wsA = await store.createWorkspace('/demo/rm-a', 'rm-a', 'Remove A', 9301)
+  const wsB = await store.createWorkspace('/demo/rm-b', 'rm-b', 'Remove B', 9302)
+  assert.ok(wsA && wsB)
+
+  // Active workspace is wsB; removing inactive wsA preserves active wsB and removes wsA from list
+  await store.setSecretValue(`env:${wsA.record.id}:local-mock`, 'KEY_A', 'val-a')
+  await store.setSecretValue(`env:${wsB.record.id}:local-mock`, 'KEY_B', 'val-b')
+  assert.equal(await store.removeWorkspace(wsA.record.id), true)
+  assert.equal(store.activeWorkspaceId, wsB.record.id)
+  assert.equal(store.workspaces.some((w) => w.record.id === wsA.record.id), false)
+  assert.equal(store.secretKeyCache[`env:${wsA.record.id}:local-mock`], undefined)
+  assert.deepEqual(store.secretKeyCache[`env:${wsB.record.id}:local-mock`], ['KEY_B'])
+
+  // Removing active wsB clears active state, prunes secretKeyCache, and removes wsB from list
+  assert.equal(await store.removeWorkspace(wsB.record.id), true)
+  assert.equal(store.activeWorkspaceId, null)
+  assert.equal(store.snapshot, null)
+  assert.equal(store.draftProject, null)
+  assert.equal(store.isDirty, false)
+  assert.equal(store.workspaces.some((w) => w.record.id === wsB.record.id), false)
+  assert.equal(store.secretKeyCache[`env:${wsB.record.id}:local-mock`], undefined)
+  assert.ok(store.workspaces.some((w) => w.record.id === demoId))
+})
+
+test('TopWorkbenchBar removes standalone open-folder button and exposes reveal-dir, remove, and path tooltip in dropdown', () => {
+  const thisDir = dirname(fileURLToPath(import.meta.url))
+  const topbarSource = readFileSync(
+    resolve(thisDir, '../src/components/workbench/TopWorkbenchBar.vue'),
+    'utf8',
+  )
+  assert.equal(topbarSource.includes('handleOpenFolder'), false)
+  assert.equal(topbarSource.includes('handleCloseWorkspace'), false)
+  assert.ok(topbarSource.includes('data-testid="ws-reveal-dir-btn"'))
+  assert.ok(topbarSource.includes('data-testid="ws-remove-btn"'))
+  assert.ok(topbarSource.includes('handleRemoveWorkspace'))
+  assert.ok(topbarSource.includes('handleRevealWorkspaceDir'))
+  assert.ok(topbarSource.includes('ws-path-tooltip'))
+  assert.ok(topbarSource.includes('item.record.root_path'))
+})
+
+test('workbench requestConfirm resolves accept/cancel, supersedes stale prompts, and wires all destructive actions', async () => {
+  setActivePinia(createPinia())
+  const wb = useWorkbenchStore()
+
+  // Accept resolves true and clears modal state
+  const p1 = wb.requestConfirm({
+    title: 'Delete',
+    message: 'Are you sure?',
+    detail: 'DELETE /items/1',
+    confirmText: 'Delete',
+    tone: 'danger',
+  })
+  assert.equal(wb.hasOpenModal, true)
+  assert.equal(wb.confirmDialog?.title, 'Delete')
+  assert.equal(wb.confirmDialog?.detail, 'DELETE /items/1')
+  assert.equal(wb.confirmDialog?.tone, 'danger')
+  wb.resolveConfirm(true)
+  assert.equal(await p1, true)
+  assert.equal(wb.confirmDialog, null)
+  assert.equal(wb.hasOpenModal, false)
+
+  // Cancel resolves false
+  const p2 = wb.requestConfirm({ title: 'Clear', message: 'Clear history?' })
+  assert.equal(wb.hasOpenModal, true)
+  wb.resolveConfirm(false)
+  assert.equal(await p2, false)
+  assert.equal(wb.confirmDialog, null)
+
+  // Overlapping prompt supersedes previous promise with false
+  const pFirst = wb.requestConfirm({ title: 'First', message: 'First prompt' })
+  const pSecond = wb.requestConfirm({ title: 'Second', message: 'Second prompt' })
+  assert.equal(await pFirst, false)
+  assert.equal(wb.confirmDialog?.title, 'Second')
+  wb.resolveConfirm(true)
+  assert.equal(await pSecond, true)
+  assert.equal(wb.hasOpenModal, false)
+
+  // Source wiring checks
+  const thisDir = dirname(fileURLToPath(import.meta.url))
+  const appSource = readFileSync(resolve(thisDir, '../src/App.vue'), 'utf8')
+  const topbarSource = readFileSync(
+    resolve(thisDir, '../src/components/workbench/TopWorkbenchBar.vue'),
+    'utf8',
+  )
+  const reqSidebarSource = readFileSync(
+    resolve(thisDir, '../src/components/workbench/RequestCollectionSidebar.vue'),
+    'utf8',
+  )
+  const mockSidebarSource = readFileSync(
+    resolve(thisDir, '../src/components/mock/MockRoutesSidebar.vue'),
+    'utf8',
+  )
+  assert.ok(appSource.includes('<ConfirmDialogModal />'))
+  assert.ok(topbarSource.includes('workbench.requestConfirm('))
+  assert.ok(reqSidebarSource.includes('workbench.requestConfirm('))
+  assert.ok(reqSidebarSource.includes("formatShortcut('Z')"))
+  assert.ok(mockSidebarSource.includes('workbench.requestConfirm('))
+  assert.equal(reqSidebarSource.includes('window.confirm('), false)
 })

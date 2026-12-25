@@ -6,13 +6,34 @@ import type { WorkspaceTrafficNotification } from '../types/host.ts'
 export type ActivityModule =
   | 'api_caller'
   | 'mock_service'
+  | 'traffic_capture'
   | 'scenarios'
   | 'load'
   | 'bank'
   | 'sync'
+export type SettingsModalTab = 'general' | 'capture' | 'keychain' | 'shortcuts'
 export type SplitDirection = 'horizontal' | 'vertical'
 export type WorkbenchTheme = 'dark' | 'light'
 export type WorkbenchLocale = 'zh-CN' | 'en-US'
+export type ConfirmDialogTone = 'danger' | 'warning' | 'primary'
+
+export interface ConfirmDialogOptions {
+  title: string
+  message: string
+  detail?: string
+  confirmText?: string
+  cancelText?: string
+  tone?: ConfirmDialogTone
+}
+
+export interface ConfirmDialogState {
+  title: string
+  message: string
+  detail: string
+  confirmText: string
+  cancelText: string
+  tone: ConfirmDialogTone
+}
 
 export const MAX_LIVE_TRAFFIC = 500
 export const SIDEBAR_MIN_WIDTH = 210
@@ -146,9 +167,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const importExportModalOpen = ref<boolean>(false)
   const parseErrorDrawerOpen = ref<boolean>(false)
   const settingsModalOpen = ref<boolean>(false)
+  const settingsModalTab = ref<SettingsModalTab>('general')
   const createWorkspaceModalOpen = ref<boolean>(false)
   const envManagerModalOpen = ref<boolean>(false)
   const saveToMockModalOpen = ref<boolean>(false)
+  const confirmDialog = ref<ConfirmDialogState | null>(null)
+  let confirmResolver: ((accepted: boolean) => void) | null = null
 
   const hasOpenModal = computed<boolean>(
     () =>
@@ -158,7 +182,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       settingsModalOpen.value ||
       createWorkspaceModalOpen.value ||
       envManagerModalOpen.value ||
-      saveToMockModalOpen.value,
+      saveToMockModalOpen.value ||
+      confirmDialog.value !== null,
   )
 
   const theme = ref<WorkbenchTheme>(initial.theme ?? 'dark')
@@ -256,6 +281,15 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     settingsModalOpen.value = open
   }
 
+  function openSettingsModal(tab: SettingsModalTab = 'general'): void {
+    settingsModalTab.value = tab
+    settingsModalOpen.value = true
+  }
+
+  function setSettingsModalTab(tab: SettingsModalTab): void {
+    settingsModalTab.value = tab
+  }
+
   function setCreateWorkspaceModalOpen(open: boolean): void {
     createWorkspaceModalOpen.value = open
   }
@@ -274,6 +308,32 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   function setSaveToMockModalOpen(open: boolean): void {
     saveToMockModalOpen.value = open
+  }
+
+  function requestConfirm(options: ConfirmDialogOptions): Promise<boolean> {
+    if (confirmResolver) {
+      const prev = confirmResolver
+      confirmResolver = null
+      prev(false)
+    }
+    confirmDialog.value = {
+      title: options.title,
+      message: options.message,
+      detail: options.detail ?? '',
+      confirmText: options.confirmText ?? '',
+      cancelText: options.cancelText ?? '',
+      tone: options.tone ?? 'danger',
+    }
+    return new Promise<boolean>((resolve) => {
+      confirmResolver = resolve
+    })
+  }
+
+  function resolveConfirm(accepted: boolean): void {
+    confirmDialog.value = null
+    const resolver = confirmResolver
+    confirmResolver = null
+    resolver?.(accepted)
   }
 
   async function hydratePreferences(): Promise<void> {
@@ -379,9 +439,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     importExportModalOpen,
     parseErrorDrawerOpen,
     settingsModalOpen,
+    settingsModalTab,
     createWorkspaceModalOpen,
     envManagerModalOpen,
     saveToMockModalOpen,
+    confirmDialog,
     hasOpenModal,
     theme,
     locale,
@@ -405,11 +467,15 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     setImportExportModalOpen,
     setParseErrorDrawerOpen,
     setSettingsModalOpen,
+    openSettingsModal,
+    setSettingsModalTab,
     setCreateWorkspaceModalOpen,
     openCreateWorkspaceModal,
     closeCreateWorkspaceModal,
     setEnvManagerModalOpen,
     setSaveToMockModalOpen,
+    requestConfirm,
+    resolveConfirm,
     hydratePreferences,
     setTheme,
     toggleTheme,

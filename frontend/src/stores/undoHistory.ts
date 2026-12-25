@@ -1,20 +1,26 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { AssertionSpec, ProtocolKind } from '../types/host.ts'
+import { hostClient, type HostClient } from '../services/hostClient.ts'
+import type { AssertionSpec, DebugHistoryRecord, ProtocolKind } from '../types/host.ts'
 import { cloneValue } from '../utils/apiDraft.ts'
 import { buildSavedRequestFromDebugState } from '../utils/requestDraft.ts'
 import {
   createUndoStack,
   DEFAULT_COALESCE_MS,
   DEFAULT_UNDO_LIMIT,
+  estimateDebugHistoryRecordsBytes,
   estimateTabSnapshotBytes,
+  HISTORY_UNDO_MAX_BYTES,
   LARGE_SNAPSHOT_BYTES,
   LARGE_SNAPSHOT_LIMIT,
   pushUndoEntry,
   redoStackStep,
   resolveUndoRoute,
+  trimUndoStackByBytes,
   undoStackStep,
+  type SidebarUndoScope,
   type UndoEntry,
+  type UndoRoute,
   type UndoStackState,
 } from '../utils/undoStack.ts'
 import {
@@ -44,8 +50,12 @@ export interface UndoToastState {
   text: string
 }
 
+export interface DebugHistoryDeletionSnapshot {
+  records: DebugHistoryRecord[]
+}
+
 export interface UndoNextAction {
-  scope: 'tab' | 'tree'
+  scope: UndoRoute
   labelKey: string
   labelParams?: Record<string, string | number>
 }
@@ -94,6 +104,7 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
   const tabs = useTabsStore()
   const workspace = useWorkspaceStore()
 
+  let client: HostClient = hostClient
   let entryIdSeq = 0
   let globalTimelineSeq = 0
   let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -107,10 +118,20 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
   let treeWorkspaceId: string | null = null
   let treeStack: UndoStackState<RequestTreeSnapshot> = createUndoStack<RequestTreeSnapshot>()
 
+  let debugHistoryScopeWorkspaceId: string | null = workspace.activeWorkspaceId ?? null
+  let debugHistoryStack: UndoStackState<DebugHistoryDeletionSnapshot> =
+    createUndoStack<DebugHistoryDeletionSnapshot>()
+
   const historyVersion = ref(0)
   const treeUndoBusy = ref(false)
+  const historyUndoBusy = ref(false)
+  const debugHistoryRevision = ref(0)
   const isReplaying = ref(false)
   const toast = ref<UndoToastState | null>(null)
+
+  function setClient(nextClient: HostClient): void {
+    client = nextClient
+  }
 
   function bumpVersion(): void {
     historyVersion.value += 1
@@ -275,6 +296,39 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
     bumpVersion()
   }
 
+  function recordDebugHistoryDeletion(
+    workspaceId: string | null,
+    deletedRecords: DebugHistoryRecord[],
+    labelKey: string,
+    labelParams?: Record<string, string | number>,
+  ): void {
+    if (isReplaying.value || deletedRecords.length === 0) return
+    const scopeWs = workspaceId ?? null
+    if (debugHistoryScopeWorkspaceId !== scopeWs) {
+      debugHistoryScopeWorkspaceId = scopeWs
+      debugHistoryStack = createUndoStack<DebugHistoryDeletionSnapshot>()
+    }
+    const entry: UndoEntry<DebugHistoryDeletionSnapshot> = {
+      id: ++entryIdSeq,
+      seq: ++globalTimelineSeq,
+      labelKey,
+      labelParams,
+      before: { records: cloneValue(deletedRecords) },
+      after: { records: [] },
+      timestamp: Date.now(),
+    }
+    const pushed = pushUndoEntry(debugHistoryStack, entry, {
+      maxSteps: DEFAULT_UNDO_LIMIT,
+      canCoalesce: false,
+    })
+    debugHistoryStack = trimUndoStackByBytes(
+      pushed,
+      (item) => estimateDebugHistoryRecordsBytes(item.before.records),
+      HISTORY_UNDO_MAX_BYTES,
+    )
+    bumpVersion()
+  }
+
   function peekSeq(
     stack: UndoStackState<unknown>,
     direction: 'undo' | 'redo',
@@ -294,25 +348,38 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
 
   function getNextAction(
     direction: 'undo' | 'redo',
-    options: { activeTabId: string | null; focusInSidebar: boolean },
+    options: {
+      activeTabId: string | null
+      focusInSidebar: boolean
+      sidebarScope?: SidebarUndoScope
+    },
   ): UndoNextAction | null {
     void historyVersion.value
     const tabStack = options.activeTabId ? tabStacks.get(options.activeTabId) ?? null : null
     const tabTopSeq = tabStack ? peekSeq(tabStack, direction) : null
+    const activeWs = workspace.activeWorkspaceId ?? null
     const treeTopSeq =
-      workspace.activeWorkspaceId && treeWorkspaceId === workspace.activeWorkspaceId
-        ? peekSeq(treeStack, direction)
-        : null
+      activeWs && treeWorkspaceId === activeWs ? peekSeq(treeStack, direction) : null
+    const historyTopSeq =
+      activeWs === debugHistoryScopeWorkspaceId ? peekSeq(debugHistoryStack, direction) : null
 
     const route = resolveUndoRoute({
       focusInSidebar: options.focusInSidebar,
+      sidebarScope: options.sidebarScope,
       tabTopSeq,
       treeTopSeq,
+      historyTopSeq,
       direction,
     })
     if (route === 'tab' && tabStack) {
       const top = peekEntry(tabStack, direction)
       return top ? { scope: 'tab', labelKey: top.labelKey, labelParams: top.labelParams } : null
+    }
+    if (route === 'debug_history') {
+      const top = peekEntry(debugHistoryStack, direction)
+      return top
+        ? { scope: 'debug_history', labelKey: top.labelKey, labelParams: top.labelParams }
+        : null
     }
     if (route === 'tree') {
       const top = peekEntry(treeStack, direction)
@@ -434,25 +501,81 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
     }
   }
 
+  async function applyDebugHistoryStep(
+    direction: 'undo' | 'redo',
+    translate: UndoTranslateFn,
+  ): Promise<boolean> {
+    const activeWs = workspace.activeWorkspaceId ?? null
+    if (activeWs !== debugHistoryScopeWorkspaceId || historyUndoBusy.value) return false
+
+    const prevStack = debugHistoryStack
+    const stepped =
+      direction === 'undo'
+        ? undoStackStep(debugHistoryStack)
+        : redoStackStep(debugHistoryStack)
+    if (!stepped.entry) return false
+
+    historyUndoBusy.value = true
+    isReplaying.value = true
+    try {
+      debugHistoryStack = stepped.nextStack
+      bumpVersion()
+
+      if (direction === 'undo') {
+        await client.debugHistoryRestore(stepped.entry.before.records)
+      } else {
+        await client.debugHistoryDeleteBatch(stepped.entry.before.records.map((r) => r.id))
+      }
+
+      debugHistoryRevision.value += 1
+      const actionLabel = translate(stepped.entry.labelKey, stepped.entry.labelParams)
+      showUndoToast(
+        'info',
+        translate(direction === 'undo' ? 'undo.undoneToast' : 'undo.redoneToast', {
+          action: actionLabel,
+        }),
+      )
+      return true
+    } catch {
+      debugHistoryStack = prevStack
+      bumpVersion()
+      showUndoToast(
+        'danger',
+        translate(
+          direction === 'undo' ? 'undo.historyPersistFailed' : 'undo.historyRedoPersistFailed',
+        ),
+        4000,
+      )
+      return false
+    } finally {
+      isReplaying.value = false
+      historyUndoBusy.value = false
+    }
+  }
+
   async function runDirection(
     direction: 'undo' | 'redo',
     options: {
       activeTabId: string | null
       focusInSidebar: boolean
+      sidebarScope?: SidebarUndoScope
       translate: UndoTranslateFn
     },
   ): Promise<boolean> {
     const tabStack = options.activeTabId ? tabStacks.get(options.activeTabId) ?? null : null
     const tabTopSeq = tabStack ? peekSeq(tabStack, direction) : null
+    const activeWs = workspace.activeWorkspaceId ?? null
     const treeTopSeq =
-      workspace.activeWorkspaceId && treeWorkspaceId === workspace.activeWorkspaceId
-        ? peekSeq(treeStack, direction)
-        : null
+      activeWs && treeWorkspaceId === activeWs ? peekSeq(treeStack, direction) : null
+    const historyTopSeq =
+      activeWs === debugHistoryScopeWorkspaceId ? peekSeq(debugHistoryStack, direction) : null
 
     const route = resolveUndoRoute({
       focusInSidebar: options.focusInSidebar,
+      sidebarScope: options.sidebarScope,
       tabTopSeq,
       treeTopSeq,
+      historyTopSeq,
       direction,
     })
     if (!route) return false
@@ -475,12 +598,17 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
       return true
     }
 
+    if (route === 'debug_history') {
+      return applyDebugHistoryStep(direction, options.translate)
+    }
+
     return applyTreeStep(direction, options.translate)
   }
 
   function executeUndo(options: {
     activeTabId: string | null
     focusInSidebar: boolean
+    sidebarScope?: SidebarUndoScope
     translate: UndoTranslateFn
   }): Promise<boolean> {
     return runDirection('undo', options)
@@ -489,6 +617,7 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
   function executeRedo(options: {
     activeTabId: string | null
     focusInSidebar: boolean
+    sidebarScope?: SidebarUndoScope
     translate: UndoTranslateFn
   }): Promise<boolean> {
     return runDirection('redo', options)
@@ -514,6 +643,8 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
     sealedTabs.clear()
     treeWorkspaceId = workspace.activeWorkspaceId
     treeStack = createUndoStack<RequestTreeSnapshot>()
+    debugHistoryScopeWorkspaceId = workspace.activeWorkspaceId ?? null
+    debugHistoryStack = createUndoStack<DebugHistoryDeletionSnapshot>()
     dismissToast()
     bumpVersion()
   }
@@ -521,8 +652,11 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
   return {
     historyVersion,
     treeUndoBusy,
+    historyUndoBusy,
+    debugHistoryRevision,
     isReplaying,
     toast,
+    setClient,
     setQuickAssertionsHooks,
     initTabBaseline,
     hasTabBaseline,
@@ -530,6 +664,7 @@ export const useUndoHistoryStore = defineStore('undoHistory', () => {
     sealCoalesce,
     recordTabEdit,
     recordTreeMutation,
+    recordDebugHistoryDeletion,
     getNextAction,
     executeUndo,
     executeRedo,

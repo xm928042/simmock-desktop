@@ -16,6 +16,7 @@ const props = withDefaults(
     theme?: 'dark' | 'light'
     minHeight?: number
     wordWrap?: 'on' | 'off'
+    folding?: boolean
     scene?: VarSuggestScene
   }>(),
   {
@@ -25,6 +26,7 @@ const props = withDefaults(
     theme: undefined,
     minHeight: 240,
     wordWrap: 'on',
+    folding: true,
     scene: undefined,
   },
 )
@@ -49,12 +51,15 @@ const monacoFailed = ref(false)
 
 let editor: MonacoType.editor.IStandaloneCodeEditor | null = null
 let monacoMod: typeof MonacoType | null = null
+let resizeObserver: ResizeObserver | null = null
+let layoutRafId: number | null = null
+let disposed = false
 let suppressingChange = false
 let varDecoIds: string[] = []
 let varDecoTimer: ReturnType<typeof setTimeout> | null = null
 
 function refreshVarDecorations(): void {
-  if (!editor || !monacoMod) return
+  if (isEditorReadOnly() || !editor || !monacoMod) return
   const model = editor.getModel()
   if (!model) return
   const text = model.getValue()
@@ -110,8 +115,62 @@ function refreshVarDecorations(): void {
 }
 
 function scheduleVarDecorations(): void {
+  if (isEditorReadOnly()) return
   if (varDecoTimer) clearTimeout(varDecoTimer)
   varDecoTimer = setTimeout(refreshVarDecorations, 250)
+}
+
+function ensureMonacoEnvironment(): void {
+  if (typeof window === 'undefined') return
+  const win = window as unknown as { MonacoEnvironment?: unknown }
+  if (!win.MonacoEnvironment) {
+    win.MonacoEnvironment = {
+      getWorker: () =>
+        ({
+          postMessage: () => {},
+          terminate: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          onmessage: null,
+          onerror: null,
+        }) as unknown as Worker,
+    }
+  }
+}
+
+let monacoReadyPromise: Promise<typeof MonacoType> | null = null
+
+function ensureMonacoInitialized(): Promise<typeof MonacoType> {
+  if (!monacoReadyPromise) {
+    ensureMonacoEnvironment()
+    monacoReadyPromise = (async () => {
+      const m = await import('monaco-editor')
+      if (!m.languages.getLanguages().some((l) => l.id === LANG_ID)) {
+        m.languages.register({ id: LANG_ID })
+        m.languages.setLanguageConfiguration(LANG_ID, {
+          brackets: [
+            ['{', '}'],
+            ['[', ']'],
+          ],
+          autoClosingPairs: [
+            { open: '{', close: '}' },
+            { open: '[', close: ']' },
+            { open: '"', close: '"' },
+          ],
+        })
+      }
+      registerTemplateTokenizer(m)
+      defineThemes(m)
+      registerTplCompletion(m, {
+        loadFunctions: () => loadTemplateFunctionCatalog(),
+      })
+      return m
+    })().catch((err) => {
+      monacoReadyPromise = null
+      throw err
+    })
+  }
+  return monacoReadyPromise
 }
 
 function defineThemes(m: typeof MonacoType): void {
@@ -253,38 +312,100 @@ function effectiveLanguage(): string {
   return props.language === 'json' ? LANG_ID : props.language
 }
 
+function clearVarDecorations(): void {
+  if (varDecoTimer) {
+    clearTimeout(varDecoTimer)
+    varDecoTimer = null
+  }
+  if (editor && varDecoIds.length > 0) {
+    varDecoIds = editor.deltaDecorations(varDecoIds, [])
+  }
+}
+
+function scheduleLayout(): void {
+  if (disposed || !editor || !hostRef.value) return
+  if (layoutRafId !== null) return
+  layoutRafId = requestAnimationFrame(() => {
+    layoutRafId = null
+    if (disposed || !editor || !hostRef.value) return
+    const width = hostRef.value.clientWidth
+    const height = hostRef.value.clientHeight
+    if (width > 0 && height > 0) {
+      editor.layout({ width, height })
+    }
+  })
+}
+
+function buildReadOnlyOptions(
+  readOnly: boolean,
+  folding: boolean,
+  wordWrap: 'on' | 'off' = props.wordWrap,
+): MonacoType.editor.IEditorOptions {
+  if (readOnly) {
+    return {
+      readOnly: true,
+      renderLineHighlight: 'none',
+      folding,
+      matchBrackets: folding ? 'near' : 'never',
+      stopRenderingLineAfter: wordWrap === 'on' ? -1 : 100_000,
+      wrappingIndent: 'none',
+      wrappingStrategy: 'simple',
+      links: false,
+      colorDecorators: false,
+      occurrencesHighlight: 'off',
+      selectionHighlight: false,
+      renderValidationDecorations: 'off',
+      unicodeHighlight: {
+        ambiguousCharacters: false,
+        invisibleCharacters: false,
+        nonBasicASCII: false,
+      },
+      hover: { enabled: false },
+      quickSuggestions: false,
+      suggestOnTriggerCharacters: false,
+      parameterHints: { enabled: false },
+      codeLens: false,
+      stickyScroll: { enabled: false },
+      guides: { indentation: folding, bracketPairs: false },
+      renderWhitespace: 'selection',
+      renderControlCharacters: false,
+    }
+  }
+  return {
+    readOnly: false,
+    renderLineHighlight: 'line',
+    folding,
+    matchBrackets: 'always',
+    links: true,
+    colorDecorators: true,
+    occurrencesHighlight: 'singleFile',
+    selectionHighlight: true,
+    hover: { enabled: true },
+    quickSuggestions: { other: true, comments: false, strings: true },
+    suggestOnTriggerCharacters: true,
+    parameterHints: { enabled: true },
+    guides: { indentation: true, bracketPairs: false },
+  }
+}
+
 onMounted(async () => {
   if (!hostRef.value) return
   try {
-    const m = await import('monaco-editor')
+    const m = await ensureMonacoInitialized()
+    if (disposed || !hostRef.value) return
     monacoMod = m
-    if (!m.languages.getLanguages().some((l) => l.id === LANG_ID)) {
-      m.languages.register({ id: LANG_ID })
-      m.languages.setLanguageConfiguration(LANG_ID, {
-        brackets: [
-          ['{', '}'],
-          ['[', ']'],
-        ],
-        autoClosingPairs: [
-          { open: '{', close: '}' },
-          { open: '[', close: ']' },
-          { open: '"', close: '"' },
-        ],
-      })
-    }
-    registerTemplateTokenizer(m)
-    defineThemes(m)
-    registerTplCompletion(m, {
-      loadFunctions: () => loadTemplateFunctionCatalog(),
-    })
+
+    const readOnly = isEditorReadOnly()
+    const initialModel = m.editor.createModel(props.modelValue, effectiveLanguage())
+    applySceneToModel(initialModel)
 
     editor = m.editor.create(hostRef.value, {
-      value: props.modelValue,
-      language: effectiveLanguage(),
+      model: initialModel,
       theme: activeThemeName(),
-      readOnly: isEditorReadOnly(),
-      automaticLayout: true,
+      automaticLayout: false,
       fixedOverflowWidgets: true,
+      largeFileOptimizations: true,
+      maxTokenizationLineLength: readOnly ? 4000 : 20000,
       minimap: { enabled: false },
       contextmenu: false,
       fontFamily: "JetBrains Mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
@@ -293,38 +414,70 @@ onMounted(async () => {
       tabSize: 2,
       scrollBeyondLastLine: false,
       scrollbar: { alwaysConsumeMouseWheel: false },
-      folding: true,
-      renderLineHighlight: isEditorReadOnly() ? 'none' : 'line',
       wordWrap: props.wordWrap,
-      quickSuggestions: { other: true, comments: false, strings: true },
-      suggestOnTriggerCharacters: true,
+      wordWrapOverride1: props.wordWrap,
       acceptSuggestionOnEnter: 'on',
       wordBasedSuggestions: 'off',
       suggest: { showWords: false, showStatusBar: true, showInlineDetails: true },
+      ...buildReadOnlyOptions(readOnly, props.folding, props.wordWrap),
     })
-    applySceneToModel(editor.getModel())
+
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        scheduleLayout()
+      })
+      resizeObserver.observe(hostRef.value)
+    }
+    scheduleLayout()
 
     editor.onDidChangeModelContent(() => {
+      if (isEditorReadOnly()) return
       scheduleVarDecorations()
       if (suppressingChange || !editor) return
       emit('update:modelValue', editor.getValue())
     })
-    refreshVarDecorations()
+    if (!readOnly) {
+      refreshVarDecorations()
+    }
   } catch {
-    monacoFailed.value = true
+    if (!disposed) {
+      monacoFailed.value = true
+    }
   }
 })
 
 watch(
-  () => props.modelValue,
-  (val) => {
-    if (!editor) return
-    if (editor.getValue() === val) return
-    suppressingChange = true
-    try {
-      editor.setValue(val)
-    } finally {
-      suppressingChange = false
+  () => [props.modelValue, props.language, props.scene] as const,
+  ([val]) => {
+    if (!editor || !monacoMod) return
+    const model = editor.getModel()
+    if (!model) return
+    const targetLang = effectiveLanguage()
+    const langChanged = model.getLanguageId() !== targetLang
+    const valueChanged = model.getValue() !== val
+
+    // When switching to plaintext (raw mode), switch language FIRST so Monaco
+    // never tokenizes the new raw payload with the previous HTML/JSON grammar.
+    if (langChanged && targetLang === 'plaintext') {
+      monacoMod.editor.setModelLanguage(model, 'plaintext')
+    }
+
+    if (valueChanged) {
+      suppressingChange = true
+      try {
+        model.setValue(val)
+      } finally {
+        suppressingChange = false
+      }
+    }
+
+    if (langChanged && targetLang !== 'plaintext') {
+      monacoMod.editor.setModelLanguage(model, targetLang)
+    }
+
+    applySceneToModel(model)
+    if (valueChanged && !isEditorReadOnly()) {
+      scheduleVarDecorations()
     }
   },
 )
@@ -341,35 +494,76 @@ watch(
 watch(
   () => isEditorReadOnly(),
   (ro) => {
-    editor?.updateOptions({ readOnly: ro })
+    editor?.updateOptions(buildReadOnlyOptions(ro, props.folding, props.wordWrap))
+    if (ro) {
+      clearVarDecorations()
+    } else {
+      scheduleVarDecorations()
+    }
   },
 )
 
 watch(
   () => props.wordWrap,
   (wrap) => {
-    editor?.updateOptions({ wordWrap: wrap })
+    if (!editor) return
+    const anchorLine = editor.getVisibleRanges()[0]?.startLineNumber ?? 1
+    const readOnly = isEditorReadOnly()
+    editor.updateOptions({
+      wordWrap: wrap,
+      wordWrapOverride1: wrap,
+      ...(readOnly
+        ? { stopRenderingLineAfter: wrap === 'on' ? -1 : 100_000 }
+        : {}),
+    })
+    if (wrap === 'on') {
+      editor.setScrollLeft(0)
+    }
+    editor.setScrollTop(editor.getTopForLineNumber(anchorLine))
   },
 )
 
 watch(
-  () => [props.language, props.scene],
-  () => {
-    const model = editor?.getModel()
-    if (monacoMod && model) {
-      monacoMod.editor.setModelLanguage(model, effectiveLanguage())
-      applySceneToModel(model)
-    }
+  () => props.folding,
+  (folding) => {
+    const readOnly = isEditorReadOnly()
+    editor?.updateOptions({
+      folding,
+      matchBrackets: readOnly ? (folding ? 'near' : 'never') : 'always',
+      guides: { indentation: readOnly ? folding : true, bracketPairs: false },
+    })
   },
 )
 
+defineExpose({
+  getScrollTop: (): number => editor?.getScrollTop() ?? 0,
+  setScrollTop: (top: number): void => {
+    editor?.setScrollTop(top)
+  },
+  focus: (): void => {
+    editor?.focus()
+  },
+  layout: (): void => {
+    scheduleLayout()
+  },
+})
+
 onBeforeUnmount(() => {
+  disposed = true
   if (varDecoTimer) {
     clearTimeout(varDecoTimer)
     varDecoTimer = null
   }
+  if (layoutRafId !== null) {
+    cancelAnimationFrame(layoutRafId)
+    layoutRafId = null
+  }
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  const model = editor?.getModel() ?? null
   editor?.dispose()
   editor = null
+  model?.dispose()
 })
 </script>
 

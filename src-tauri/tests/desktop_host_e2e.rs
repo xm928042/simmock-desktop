@@ -139,11 +139,40 @@ async fn e2e_workspace_creation_git_layout_and_secret_hard_gate() {
         .await
         .expect("create workspace");
     let ws_id = snap.record.id.clone();
+    let data_dir = std::path::PathBuf::from(&snap.record.root_path);
 
-    assert!(ws_dir.join("simmock.project.json").is_file());
-    assert!(ws_dir.join(".gitignore").is_file());
-    let gitignore_text = fs::read_to_string(ws_dir.join(".gitignore")).expect("read .gitignore");
+    assert_eq!(
+        data_dir,
+        fs::canonicalize(ws_dir.join("E2E Studio")).expect("canonical named workspace dir")
+    );
+    assert!(!ws_dir.join("simmock.project.json").exists());
+    assert!(!ws_dir.join(".gitignore").exists());
+    assert!(!ws_dir.join("apis").exists());
+    assert!(!ws_dir.join("environments").exists());
+    assert!(data_dir.join("simmock.project.json").is_file());
+    assert!(data_dir.join(".gitignore").is_file());
+    let gitignore_text = fs::read_to_string(data_dir.join(".gitignore")).expect("read .gitignore");
     assert!(gitignore_text.contains(".simmock-cache"));
+
+    // Reopening via parent dir or direct named dir must hit the exact same workspace.
+    assert_eq!(
+        runtime
+            .open_workspace(&ws_dir)
+            .await
+            .expect("reopen via parent")
+            .record
+            .id,
+        ws_id
+    );
+    assert_eq!(
+        runtime
+            .open_workspace(&data_dir)
+            .await
+            .expect("reopen via named folder")
+            .record
+            .id,
+        ws_id
+    );
 
     // Attempt to save a project with a plaintext secret inside an `is_secret: true` env variable.
     let mut forbidden_project = snap.project.clone();
@@ -162,10 +191,10 @@ async fn e2e_workspace_creation_git_layout_and_secret_hard_gate() {
 
     // Verify disk remains completely unpolluted by the rejected plaintext secret.
     let manifest_raw =
-        fs::read_to_string(ws_dir.join("simmock.project.json")).expect("read manifest");
+        fs::read_to_string(data_dir.join("simmock.project.json")).expect("read manifest");
     assert!(!manifest_raw.contains("plaintext-forbidden-secret-999"));
     let env_raw =
-        fs::read_to_string(ws_dir.join("environments/local-mock.env.json")).expect("read env file");
+        fs::read_to_string(data_dir.join("environments/local-mock.env.json")).expect("read env file");
     assert!(!env_raw.contains("plaintext-forbidden-secret-999"));
 
     // Clean save with secret placeholder (`default_value: None`) succeeds and updates search index.
@@ -226,6 +255,7 @@ async fn e2e_external_edit_triggers_hot_reload_without_restarting_port() {
         .await
         .expect("create workspace");
     let ws_id = snap.record.id.clone();
+    let data_dir = std::path::PathBuf::from(&snap.record.root_path);
 
     let mut project = snap.project;
     project.apis.push(ApiSpec {
@@ -272,7 +302,7 @@ async fn e2e_external_edit_triggers_hot_reload_without_restarting_port() {
     let mut reload_rx = runtime.subscribe_workspace_reloads();
 
     let template_path =
-        find_first_template_file(&ws_dir.join("apis/status")).expect("template file exists");
+        find_first_template_file(&data_dir.join("apis/status")).expect("template file exists");
     fs::write(&template_path, r#"{"stage":"hot-reloaded-on-disk"}"#)
         .expect("external template edit");
 
@@ -318,9 +348,10 @@ async fn e2e_single_port_five_protocols_and_self_loop_guard() {
         .await
         .expect("create workspace");
     let ws_id = snap.record.id.clone();
+    let data_dir = std::path::PathBuf::from(&snap.record.root_path);
 
-    fs::create_dir_all(ws_dir.join("protos")).expect("create protos dir");
-    fs::write(ws_dir.join("protos/greeter.proto"), GREETER_PROTO).expect("write greeter.proto");
+    fs::create_dir_all(data_dir.join("protos")).expect("create protos dir");
+    fs::write(data_dir.join("protos/greeter.proto"), GREETER_PROTO).expect("write greeter.proto");
 
     // Start mock first to allocate an ephemeral local port, then wire upstream_proxy to that port.
     let initial_status = runtime
@@ -690,6 +721,7 @@ async fn e2e_wal_traffic_scrubbing_and_example_snapshot_cap_and_rollback() {
         .await
         .expect("create workspace");
     let ws_id = snap.record.id.clone();
+    let data_dir = std::path::PathBuf::from(&snap.record.root_path);
 
     let stable_stub = make_stub("primary", 200, r#"{"release":"stable"}"#);
     let mut project = snap.project;
@@ -834,7 +866,7 @@ async fn e2e_wal_traffic_scrubbing_and_example_snapshot_cap_and_rollback() {
 
     // Verify both on-disk template and live running Mock reverted immediately.
     let template_path =
-        find_first_template_file(&ws_dir.join("apis/items")).expect("template file exists");
+        find_first_template_file(&data_dir.join("apis/items")).expect("template file exists");
     let disk_body = fs::read_to_string(&template_path).expect("read template on disk");
     assert!(disk_body.contains("stable"));
 
@@ -870,8 +902,9 @@ async fn e2e_sqlite_data_bank_and_three_phase_scenario() {
         .await
         .expect("create workspace");
     let ws_id = snap.record.id.clone();
+    let data_dir = std::path::PathBuf::from(&snap.record.root_path);
 
-    let sqlite_file = ws_dir.join("datasets/bank_e2e.sqlite");
+    let sqlite_file = data_dir.join("datasets/bank_e2e.sqlite");
     fs::create_dir_all(sqlite_file.parent().expect("datasets parent")).expect("create datasets");
     {
         let opts = sqlx::sqlite::SqliteConnectOptions::new()

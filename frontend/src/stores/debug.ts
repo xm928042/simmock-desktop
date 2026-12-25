@@ -1,9 +1,10 @@
-import { ref } from 'vue'
+import { markRaw, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type {
   ApiSpec,
   AssertionSpec,
+  CaptureEntryDetail,
   DebugGraphQlResult,
   DebugGrpcResult,
   DebugHistoryRecord,
@@ -55,6 +56,7 @@ import {
   isMaskedSecretPlaceholder,
   parseHistorySnapshot,
 } from '../utils/historyHelpers.ts'
+import { buildDebugRequestFromCaptureDetail } from '../utils/captureHelpers.ts'
 
 export const MAX_STREAM_ITEMS = 500
 export const MAX_CONSOLE_ITEMS = 200
@@ -87,6 +89,7 @@ export type DebugResponseTab =
   | 'timing'
   | 'schema_diff'
   | 'schema'
+  | 'code_snippet'
 
 export type WsStreamDirection = 'in' | 'out' | 'system'
 export type WsSystemEventKind = 'connected' | 'disconnected' | 'abnormal_close' | 'error'
@@ -614,6 +617,39 @@ export const useDebugStore = defineStore('debug', () => {
     return applyHydratedDebugRequest(tabId, buildDebugRequestFromTrafficItem(item, mockPort))
   }
 
+  function hydrateFromCaptureDetail(
+    tabId: string,
+    detail: CaptureEntryDetail,
+  ): TabDebugState {
+    const draft = buildDebugRequestFromCaptureDetail(detail)
+    const contentType =
+      draft.headers.find((h) => h.key.toLowerCase() === 'content-type')?.value ?? ''
+    const bodyMode =
+      draft.body.length > 0
+        ? normalizeBodyMode(inferBodyModeFromContentType(contentType))
+        : 'none'
+    return applyHydratedDebugRequest(tabId, {
+      title: draft.title,
+      protocol: draft.protocol,
+      method: draft.method,
+      url: draft.url,
+      params: parseQueryParamsFromUrl(draft.url),
+      headers: draft.headers.map((h) => createKvRow(h.key, h.value, h.enabled)),
+      bodyMode,
+      bodyText: draft.body,
+      graphqlQuery: '',
+      graphqlVariables: '{}',
+      graphqlOperationName: '',
+      grpcService: '',
+      grpcMethod: '',
+      grpcCallType: 'unary',
+      grpcMessageJson: '{}',
+      grpcMetadata: [],
+      wsSendText: '',
+      wsFrameType: 'text',
+    })
+  }
+
   function hydrateFromHistory(tabId: string, rec: DebugHistoryRecord): TabDebugState {
     const existing = tabStates.value[tabId]
     if (existing?.running && existing.activeRequestId) {
@@ -707,7 +743,7 @@ export const useDebugStore = defineStore('debug', () => {
             record_history: true,
           })
           if (!isCurrentRequest(tabId, state, reqId)) return
-          state.httpResult = result
+          state.httpResult = markRaw(result)
           state.activeResponseTab = 'body'
           pushConsoleEntry({
             id: requestId,
@@ -745,7 +781,7 @@ export const useDebugStore = defineStore('debug', () => {
             headers,
           })
           if (!isCurrentRequest(tabId, state, reqId)) return
-          state.graphqlResult = result
+          state.graphqlResult = markRaw(result)
           state.activeResponseTab = 'body'
           break
         }
@@ -794,7 +830,7 @@ export const useDebugStore = defineStore('debug', () => {
             },
           )
           if (!isCurrentRequest(tabId, state, reqId)) return
-          state.sseResult = result
+          state.sseResult = markRaw(result)
           if (state.sseEvents.length === 0 && result.events.length > 0) {
             for (const ev of result.events) {
               appendBounded(state.sseEvents, ev, MAX_STREAM_ITEMS)
@@ -860,7 +896,7 @@ export const useDebugStore = defineStore('debug', () => {
             },
           )
           if (!isCurrentRequest(tabId, state, reqId)) return
-          state.wsResult = result
+          state.wsResult = markRaw(result)
           if (state.wsFrames.length === 0 && result.received_frames.length > 0) {
             for (const frame of result.received_frames) {
               appendBounded(state.wsFrames, frame, MAX_STREAM_ITEMS)
@@ -905,7 +941,7 @@ export const useDebugStore = defineStore('debug', () => {
             workspaceId,
           )
           if (!isCurrentRequest(tabId, state, reqId)) return
-          state.grpcResult = result
+          state.grpcResult = markRaw(result)
           state.activeResponseTab = 'body'
           break
         }
@@ -966,7 +1002,10 @@ export const useDebugStore = defineStore('debug', () => {
         headers: rowsToRecord(state.headers),
       })
       if (!isCurrentRequest(tabId, state, reqId)) return null
-      state.graphqlSchema = result.data
+      state.graphqlSchema =
+        result.data !== null && typeof result.data === 'object'
+          ? markRaw(result.data)
+          : result.data
       state.activeResponseTab = 'schema'
       return result.data
     } catch (err: unknown) {
@@ -1171,7 +1210,7 @@ export const useDebugStore = defineStore('debug', () => {
               closeReason: ev.reason,
             })
             if (state.wsHandshakeInfo) {
-              state.wsResult = {
+              state.wsResult = markRaw({
                 status_code: state.wsHandshakeInfo.status_code,
                 negotiated_subprotocol: state.wsHandshakeInfo.negotiated_subprotocol,
                 response_headers: state.wsHandshakeInfo.response_headers,
@@ -1179,7 +1218,7 @@ export const useDebugStore = defineStore('debug', () => {
                 closed_cleanly: ev.closed_cleanly,
                 timed_out: false,
                 total_ms: state.wsHandshakeInfo.handshake_ms,
-              }
+              })
             }
           }
         },
@@ -1192,7 +1231,7 @@ export const useDebugStore = defineStore('debug', () => {
       }
 
       state.wsHandshakeInfo = res
-      state.wsResult = {
+      state.wsResult = markRaw({
         status_code: res.status_code,
         negotiated_subprotocol: res.negotiated_subprotocol,
         response_headers: res.response_headers,
@@ -1200,7 +1239,7 @@ export const useDebugStore = defineStore('debug', () => {
         closed_cleanly: earlyClosedCleanly,
         timed_out: false,
         total_ms: res.handshake_ms,
-      }
+      })
       if (state.wsSessionId === sessionId) {
         state.wsStatus = 'connected'
         state.running = false
@@ -1376,6 +1415,7 @@ export const useDebugStore = defineStore('debug', () => {
     hydrateFromSavedRequest,
     hydrateFromMockRoute,
     hydrateFromTrafficItem,
+    hydrateFromCaptureDetail,
     hydrateFromHistory,
     cloneTabState,
     syncUrlFromParams,

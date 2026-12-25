@@ -7,12 +7,10 @@ import {
   Check,
   ChevronDown,
   Cloud,
-  Columns2,
   FolderOpen,
   Play,
   Plus,
   RefreshCw,
-  Rows2,
   Search,
   Settings2,
   Square,
@@ -26,7 +24,19 @@ import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { EnvironmentSpec } from '../../types/host.ts'
 import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-import { formatShortcut } from '../../utils/shortcut.ts'
+import { formatShortcut, detectClientPlatform } from '../../utils/shortcut.ts'
+
+interface HoveredWorkspaceTooltip {
+  id: string
+  rootPath: string
+  top: number
+  left: number
+}
+
+const WS_PATH_TOOLTIP_WIDTH = 300
+const WS_PATH_TOOLTIP_HEIGHT = 64
+const WS_PATH_TOOLTIP_GAP = 8
+const WS_PATH_TOOLTIP_MARGIN = 10
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -43,10 +53,19 @@ const busyMock = ref(false)
 const actionError = ref('')
 
 const wsDropdownRef = ref<HTMLElement | null>(null)
+const wsMenuRef = ref<HTMLElement | null>(null)
 const envDropdownRef = ref<HTMLElement | null>(null)
 const portDropdownRef = ref<HTMLElement | null>(null)
+const hoveredWorkspace = ref<HoveredWorkspaceTooltip | null>(null)
 
 const searchShortcut = computed(() => formatShortcut('K'))
+
+const revealDirLabel = computed(() => {
+  const os = detectClientPlatform()
+  if (os === 'macos') return t('workbench.workspaceRevealInFinder')
+  if (os === 'windows') return t('workbench.workspaceRevealInExplorer')
+  return t('workbench.workspaceRevealInFileManager')
+})
 
 const activeWorkspaceLabel = computed(() => {
   if (workspace.snapshot) {
@@ -127,11 +146,54 @@ watch(
   { immediate: true },
 )
 
+function clearHoveredWorkspace(): void {
+  hoveredWorkspace.value = null
+}
+
+function showWorkspacePathTooltip(event: MouseEvent | FocusEvent, workspaceId: string, rootPath: string): void {
+  const itemEl = event.currentTarget as HTMLElement | null
+  if (!itemEl || !rootPath) {
+    clearHoveredWorkspace()
+    return
+  }
+  const itemRect = itemEl.getBoundingClientRect()
+  const menuRect = wsMenuRef.value?.getBoundingClientRect()
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  const anchorRight = menuRect ? menuRect.right : itemRect.right
+  const anchorLeft = menuRect ? menuRect.left : itemRect.left
+  const left =
+    anchorRight + WS_PATH_TOOLTIP_GAP + WS_PATH_TOOLTIP_WIDTH <= vw - WS_PATH_TOOLTIP_MARGIN
+      ? anchorRight + WS_PATH_TOOLTIP_GAP
+      : Math.max(WS_PATH_TOOLTIP_MARGIN, anchorLeft - WS_PATH_TOOLTIP_WIDTH - WS_PATH_TOOLTIP_GAP)
+  const top = Math.max(
+    WS_PATH_TOOLTIP_MARGIN,
+    Math.min(vh - WS_PATH_TOOLTIP_HEIGHT - WS_PATH_TOOLTIP_MARGIN, itemRect.top),
+  )
+  hoveredWorkspace.value = { id: workspaceId, rootPath, top, left }
+}
+
+function handleWorkspaceFocusOut(event: FocusEvent): void {
+  const itemEl = event.currentTarget as HTMLElement | null
+  const nextTarget = event.relatedTarget as Node | null
+  if (itemEl && nextTarget && itemEl.contains(nextTarget)) {
+    return
+  }
+  clearHoveredWorkspace()
+}
+
 function closeAllMenus(): void {
   wsMenuOpen.value = false
   envMenuOpen.value = false
   portPopoverOpen.value = false
+  clearHoveredWorkspace()
 }
+
+watch(wsMenuOpen, (open) => {
+  if (!open) {
+    clearHoveredWorkspace()
+  }
+})
 
 function handleDocumentClick(event: MouseEvent): void {
   const target = event.target as Node | null
@@ -153,6 +215,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', handleDocumentClick)
+  clearHoveredWorkspace()
 })
 
 function toggleWsMenu(): void {
@@ -181,6 +244,7 @@ function togglePortPopover(): void {
 
 async function handleSelectWorkspace(workspaceId: string): Promise<void> {
   wsMenuOpen.value = false
+  clearHoveredWorkspace()
   actionError.value = ''
   if (workspaceId === workspace.activeWorkspaceId) {
     return
@@ -203,50 +267,53 @@ async function handleSelectWorkspace(workspaceId: string): Promise<void> {
   }
 }
 
-async function handleCloseWorkspace(workspaceId: string): Promise<void> {
+async function handleRemoveWorkspace(workspaceId: string): Promise<void> {
   actionError.value = ''
-  if (
-    workspaceId === workspace.activeWorkspaceId &&
-    workspace.hasUnsavedChanges &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDiscardUnsavedClose'))
-  ) {
+  const target = workspace.workspaces.find((w) => w.record.id === workspaceId)
+  const wsName = target?.record.name || target?.record.project_code || workspaceId
+  const wsPath = target?.record.root_path || ''
+  const wasActive = workspaceId === workspace.activeWorkspaceId
+  clearHoveredWorkspace()
+  wsMenuOpen.value = false
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.removeWorkspaceTitle'),
+    message:
+      wasActive && workspace.hasUnsavedChanges
+        ? t('confirm.removeWorkspaceUnsavedMessage', { name: wsName })
+        : t('confirm.removeWorkspaceMessage', { name: wsName }),
+    detail: wsPath || undefined,
+    confirmText: t('confirm.removeAction'),
+    tone: 'danger',
+  })
+  if (!accepted) {
     return
   }
-  const ok = await workspace.closeWorkspace(workspaceId)
+  const ok = await workspace.removeWorkspace(workspaceId)
   if (ok) {
     tabs.closeWorkspaceTabs(workspaceId)
+    if (wasActive) {
+      if (workspace.workspaces.length > 0) {
+        const nextSnap = await workspace.selectWorkspace(workspace.workspaces[0].record.id)
+        if (!nextSnap && workspace.lastError) {
+          actionError.value = formatHostError(workspace.lastError, workbench.locale)
+        }
+      } else {
+        wsMenuOpen.value = false
+      }
+    }
   } else if (workspace.lastError) {
     actionError.value = formatHostError(workspace.lastError, workbench.locale)
   }
 }
 
-async function handleOpenFolder(): Promise<void> {
+async function handleRevealWorkspaceDir(workspaceId: string): Promise<void> {
   actionError.value = ''
-  closeAllMenus()
   if (!isTauriRuntime()) {
-    actionError.value = t('workbench.browserPreviewPickFolderHint')
+    actionError.value = t('workbench.browserPreviewRevealDirHint')
     return
   }
-  if (
-    workspace.hasUnsavedChanges &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
-  ) {
-    return
-  }
-  const prevWorkspaceId = workspace.activeWorkspaceId
   try {
-    const picked = await hostClient.pickFolder()
-    if (!picked) return
-    const snap = await workspace.openWorkspace(picked)
-    if (snap) {
-      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
-        tabs.closeWorkspaceTabs(prevWorkspaceId)
-      }
-    } else if (workspace.lastError) {
-      actionError.value = formatHostError(workspace.lastError, workbench.locale)
-    }
+    await hostClient.workspaceOpenInFileManager(workspaceId)
   } catch (err: unknown) {
     actionError.value = formatHostError(err, workbench.locale)
   }
@@ -334,7 +401,14 @@ function handleOpenEnvManager(): void {
         </button>
 
         <Transition name="sm-popover">
-          <div v-if="wsMenuOpen" class="popover-menu popover-menu--ws sm-scroll" role="menu" data-tauri-drag-region="false">
+          <div
+            v-if="wsMenuOpen"
+            ref="wsMenuRef"
+            class="popover-menu popover-menu--ws sm-scroll"
+            role="menu"
+            data-tauri-drag-region="false"
+            @scroll="clearHoveredWorkspace"
+          >
           <div v-if="workspace.workspaces.length === 0" class="popover-empty">
             {{ t('workbench.noRegisteredWorkspaces') }}
           </div>
@@ -345,12 +419,16 @@ function handleOpenEnvManager(): void {
             :class="{ 'is-selected': item.record.id === workspace.activeWorkspaceId }"
             role="menuitem"
             @click="handleSelectWorkspace(item.record.id)"
+            @mouseenter="showWorkspacePathTooltip($event, item.record.id, item.record.root_path)"
+            @mouseleave="clearHoveredWorkspace"
+            @focusin="showWorkspacePathTooltip($event, item.record.id, item.record.root_path)"
+            @focusout="handleWorkspaceFocusOut"
           >
             <span
               class="sm-status-dot"
               :class="{ 'sm-status-dot--running': item.mock_running }"
             />
-            <div class="popover-item-meta">
+            <div class="popover-item-meta" :title="item.record.root_path">
               <div class="popover-item-title">
                 <span class="truncate">{{ item.record.name || item.record.project_code }}</span>
                 <span v-if="item.mock_running && item.mock_port !== null" class="port-tag sm-mono">
@@ -366,18 +444,44 @@ function handleOpenEnvManager(): void {
               :size="14"
               class="check-icon"
             />
-            <button
-              type="button"
-              class="item-close-btn"
-              :title="t('workbench.workspaceClose')"
-              :aria-label="t('workbench.workspaceClose')"
-              @click.stop="handleCloseWorkspace(item.record.id)"
-            >
-              <X :size="13" />
-            </button>
+            <div class="popover-item-actions">
+              <button
+                type="button"
+                class="item-action-btn"
+                data-testid="ws-reveal-dir-btn"
+                :title="revealDirLabel"
+                :aria-label="revealDirLabel"
+                @click.stop="handleRevealWorkspaceDir(item.record.id)"
+              >
+                <FolderOpen :size="13" />
+              </button>
+              <button
+                type="button"
+                class="item-close-btn"
+                data-testid="ws-remove-btn"
+                :title="t('workbench.workspaceRemove')"
+                :aria-label="t('workbench.workspaceRemove')"
+                @click.stop="handleRemoveWorkspace(item.record.id)"
+              >
+                <X :size="13" />
+              </button>
+            </div>
           </div>
           </div>
         </Transition>
+
+        <Teleport to="body">
+          <div
+            v-if="wsMenuOpen && hoveredWorkspace"
+            class="ws-path-tooltip"
+            role="tooltip"
+            data-tauri-drag-region="false"
+            :style="{ left: `${hoveredWorkspace.left}px`, top: `${hoveredWorkspace.top}px` }"
+          >
+            <div class="ws-path-tooltip-label">{{ t('workbench.workspacePathLabel') }}</div>
+            <div class="ws-path-tooltip-value sm-mono">{{ hoveredWorkspace.rootPath }}</div>
+          </div>
+        </Teleport>
       </div>
 
       <button
@@ -388,16 +492,6 @@ function handleOpenEnvManager(): void {
         @click="workbench.openCreateWorkspaceModal()"
       >
         <Plus :size="15" />
-      </button>
-
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--icon"
-        :title="t('workbench.workspaceOpen')"
-        :aria-label="t('workbench.workspaceOpen')"
-        @click="handleOpenFolder"
-      >
-        <FolderOpen :size="15" />
       </button>
 
       <span class="bar-divider" aria-hidden="true" />
@@ -600,25 +694,6 @@ function handleOpenEnvManager(): void {
       >
         <ArrowLeftRight :size="14" />
         <span class="btn-label">{{ t('topbar.importExport') }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="sm-btn sm-btn--ghost sm-btn--icon"
-        :title="
-          workbench.splitDirection === 'horizontal'
-            ? t('workbench.splitVertical')
-            : t('workbench.splitHorizontal')
-        "
-        :aria-label="
-          workbench.splitDirection === 'horizontal'
-            ? t('workbench.splitVertical')
-            : t('workbench.splitHorizontal')
-        "
-        @click="workbench.toggleSplitDirection()"
-      >
-        <Rows2 v-if="workbench.splitDirection === 'horizontal'" :size="15" />
-        <Columns2 v-else :size="15" />
       </button>
     </div>
 
@@ -903,6 +978,11 @@ function handleOpenEnvManager(): void {
   transform-origin: top left;
 }
 
+.popover-menu--ws {
+  min-width: 280px;
+  max-width: 340px;
+}
+
 .popover-menu--env {
   left: auto;
   right: 0;
@@ -1067,6 +1147,14 @@ function handleOpenEnvManager(): void {
   flex-shrink: 0;
 }
 
+.popover-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.item-action-btn,
 .item-close-btn {
   width: 24px;
   height: 24px;
@@ -1080,9 +1168,42 @@ function handleOpenEnvManager(): void {
   flex-shrink: 0;
 }
 
+.item-action-btn:hover {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
+}
+
 .item-close-btn:hover {
   background: var(--sm-wb-danger-soft);
   color: var(--sm-wb-danger);
+}
+
+.ws-path-tooltip {
+  position: fixed;
+  z-index: var(--sm-wb-z-popover);
+  width: 300px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 10px;
+  border-radius: var(--sm-wb-radius-md);
+  border: 1px solid var(--sm-wb-border-strong);
+  background: var(--sm-wb-elevated);
+  box-shadow: var(--sm-wb-shadow-popover);
+  color: var(--sm-wb-text);
+  pointer-events: none;
+}
+
+.ws-path-tooltip-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sm-wb-text-muted);
+  margin-bottom: 3px;
+}
+
+.ws-path-tooltip-value {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--sm-wb-text-regular);
+  word-break: break-all;
 }
 
 .port-edit-row {

@@ -29,18 +29,31 @@ tauri-plugin-opener = "2"
 aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
+brotli = "9"
+bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "client-legacy"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 notify = "6"
 rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring", "x509-parser"] }
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "tls-rustls-ring-webpki"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"

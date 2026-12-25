@@ -889,40 +889,19 @@ impl DesktopHostRuntime {
         root_path: &Path,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
         self.ensure_not_shutdown()?;
-        if !root_path.exists() {
-            return Err(DesktopHostError::not_found(
-                format!("工作区目录 `{}`", root_path.display()),
-                format!("Workspace directory `{}`", root_path.display()),
-            ));
-        }
-        let canonical_root = fs::canonicalize(root_path).map_err(|err| {
-            DesktopHostError::io(
-                format!("无法规范化工作区路径 `{}`", root_path.display()),
-                format!(
-                    "Failed to canonicalize workspace path `{}`",
-                    root_path.display()
-                ),
-                err,
+        let requested_path = root_path.to_path_buf();
+        let (canonical_root, load_result) = tokio::task::spawn_blocking(move || {
+            let resolved_root = workspace_store::resolve_open_workspace_data_root(&requested_path)?;
+            let loaded = workspace_store::load_workspace(&resolved_root)?;
+            Ok::<_, DesktopHostError>((resolved_root, loaded))
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("加载工作区后台任务异常中断：{err}"),
+                format!("Workspace load blocking task failed: {err}"),
             )
-        })?;
-        if !canonical_root.is_dir() {
-            return Err(DesktopHostError::new(
-                "desktop.invalid_workspace_path",
-                format!("工作区路径 `{}` 不是目录", root_path.display()),
-                format!("Workspace path `{}` is not a directory", root_path.display()),
-            ));
-        }
-
-        let load_path = canonical_root.clone();
-        let load_result =
-            tokio::task::spawn_blocking(move || workspace_store::load_workspace(&load_path))
-                .await
-                .map_err(|err| {
-                    DesktopHostError::internal(
-                        format!("加载工作区后台任务异常中断：{err}"),
-                        format!("Workspace load blocking task failed: {err}"),
-                    )
-                })??;
+        })??;
 
         let canonical_str = canonical_root.to_string_lossy().into_owned();
         let existing = self.inner.db.get_workspace_by_path(&canonical_str).await?;
@@ -1010,7 +989,8 @@ impl DesktopHostRuntime {
         })
     }
 
-    /// Initializes a new Git-friendly workspace directory and opens it immediately.
+    /// Initializes a new Git-friendly workspace directory under `<root_path>/<workspace_name>`
+    /// (reusing an existing uninitialized folder of the same name without nesting) and opens it immediately.
     pub async fn create_workspace(
         &self,
         root_path: &Path,
@@ -1019,25 +999,19 @@ impl DesktopHostRuntime {
         default_port: u16,
     ) -> Result<WorkspaceSnapshot, DesktopHostError> {
         self.ensure_not_shutdown()?;
-        if root_path.join("simmock.project.json").exists() {
-            return Err(DesktopHostError::new(
-                "desktop.workspace_already_exists",
-                format!(
-                    "目录 `{}` 已存在 `simmock.project.json`，请改用打开工作区",
-                    root_path.display()
-                ),
-                format!(
-                    "Directory `{}` already contains `simmock.project.json`; open it instead",
-                    sanitize_ascii(&root_path.display().to_string())
-                ),
-            ));
-        }
-
         let project = workspace_store::create_default_project(code, name, default_port);
-        let write_root = root_path.to_path_buf();
+        let requested_root = root_path.to_path_buf();
+        let workspace_name = name.to_string();
+        let project_code = code.to_string();
         let tracker = self.inner.watcher.tracker();
-        tokio::task::spawn_blocking(move || {
-            workspace_store::save_workspace(&write_root, &project, Some(&tracker))
+        let target_root = tokio::task::spawn_blocking(move || {
+            let resolved_root = workspace_store::resolve_create_workspace_data_root(
+                &requested_root,
+                &workspace_name,
+                &project_code,
+            )?;
+            workspace_store::save_workspace(&resolved_root, &project, Some(&tracker))?;
+            Ok::<_, DesktopHostError>(resolved_root)
         })
         .await
         .map_err(|err| {
@@ -1047,7 +1021,27 @@ impl DesktopHostRuntime {
             )
         })??;
 
-        self.open_workspace(root_path).await
+        self.open_workspace(&target_root).await
+    }
+
+    /// Probes `folder_path` read-only for a root `simmock.project.json` manifest without mutating
+    /// disk or scanning subdirectories.
+    pub async fn inspect_workspace_folder(
+        &self,
+        folder_path: &Path,
+    ) -> Result<workspace_store::WorkspaceFolderInspection, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        let requested_path = folder_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            workspace_store::inspect_workspace_folder(&requested_path)
+        })
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("探测工作区目录后台任务异常中断：{err}"),
+                format!("Workspace folder inspect blocking task failed: {err}"),
+            )
+        })?
     }
 
     /// Saves `project` atomically to the workspace directory with self-write suppression,
@@ -1196,6 +1190,45 @@ impl DesktopHostRuntime {
         let mut guard = self.inner.open_workspaces.write().await;
         guard.remove(workspace_id);
         Ok(())
+    }
+
+    /// Closes any active mock server/watcher for `workspace_id` and unregisters the workspace
+    /// from [`RuntimeDb`] without deleting any files from disk.
+    pub async fn remove_workspace(&self, workspace_id: &str) -> Result<bool, DesktopHostError> {
+        self.ensure_not_shutdown()?;
+        self.close_workspace(workspace_id).await?;
+        self.inner.db.delete_workspace(workspace_id).await
+    }
+
+    /// Authoritatively resolves the disk root directory for a registered workspace and verifies
+    /// that it still exists as a directory.
+    pub async fn resolve_workspace_root_path(
+        &self,
+        workspace_id: &str,
+    ) -> Result<PathBuf, DesktopHostError> {
+        let record = self
+            .inner
+            .db
+            .get_workspace(workspace_id)
+            .await?
+            .ok_or_else(|| {
+                DesktopHostError::not_found(
+                    format!("工作区 `{workspace_id}`"),
+                    format!("workspace `{workspace_id}`"),
+                )
+            })?;
+        let path = PathBuf::from(&record.root_path);
+        if !path.is_dir() {
+            return Err(DesktopHostError::new(
+                "desktop.not_found",
+                format!("工作区目录不存在或已被移动：{}", record.root_path),
+                format!(
+                    "Workspace directory does not exist or was moved: {}",
+                    record.root_path
+                ),
+            ));
+        }
+        Ok(path)
     }
 
     /// Lists all workspaces registered in [`RuntimeDb`] enriched with live open and mock statuses.
@@ -1809,6 +1842,34 @@ impl DesktopHostRuntime {
         self.inner.db.clear_debug_history(workspace_id).await
     }
 
+    /// Atomically clears debug history for a workspace (`None` clears all buckets) and returns
+    /// the deleted records for session undo.
+    pub async fn clear_debug_history_returning(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+        self.inner
+            .db
+            .clear_debug_history_returning(workspace_id)
+            .await
+    }
+
+    /// Restores debug history records verbatim without running the 500-row cap prune.
+    pub async fn restore_debug_history(
+        &self,
+        records: &[DebugHistoryRecord],
+    ) -> Result<usize, DesktopHostError> {
+        self.inner.db.restore_debug_history(records).await
+    }
+
+    /// Deletes a specific batch of debug history records by ID (used for Redo of clear/delete).
+    pub async fn delete_debug_history_batch(
+        &self,
+        ids: &[String],
+    ) -> Result<u64, DesktopHostError> {
+        self.inner.db.delete_debug_history_batch(ids).await
+    }
+
     /// Writes exact decoded response bytes to `path` for the response "Save to File" action.
     pub async fn save_response_file(
         &self,
@@ -2189,7 +2250,7 @@ impl DesktopHostRuntime {
             let content_type = resp.headers.get("content-type").cloned();
             let is_binary_response = std::str::from_utf8(&resp.body).is_err()
                 || is_binary_content_type(content_type.as_deref());
-            let body_base64 = if is_binary_response || !resp.body.is_empty() && resp.body.len() <= 8 * 1024 * 1024 {
+            let body_base64 = if is_binary_response && !resp.body.is_empty() && resp.body.len() <= 16 * 1024 * 1024 {
                 Some(BASE64.encode(&resp.body))
             } else {
                 None
@@ -5671,10 +5732,11 @@ service Greeter {
             .create_workspace(&ws_dir, "five-proto", "Five Proto Studio", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
         // Place real `.proto` file inside workspace `protos/`.
-        fs::create_dir_all(ws_dir.join("protos")).expect("create protos dir");
-        fs::write(ws_dir.join("protos/greeter.proto"), GREETER_PROTO).expect("write proto");
+        fs::create_dir_all(data_dir.join("protos")).expect("create protos dir");
+        fs::write(data_dir.join("protos/greeter.proto"), GREETER_PROTO).expect("write proto");
 
         let mut project = snap.project;
         project.directories = vec![
@@ -6081,6 +6143,7 @@ service Greeter {
             .create_workspace(&ws_dir, "hot-reload", "Hot Reload Studio", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
         let mut project = snap.project;
         project.apis.push(ApiSpec {
@@ -6127,7 +6190,7 @@ service Greeter {
         let mut reload_rx = runtime.subscribe_workspace_reloads();
 
         // Externally modify the stub template file on disk.
-        let stubs_dir = ws_dir.join("apis/health");
+        let stubs_dir = data_dir.join("apis/health");
         let template_path = find_first_template_file(&stubs_dir).expect("template file exists");
         fs::write(&template_path, r#"{"stage":"hot-reloaded"}"#).expect("external edit template");
 
@@ -6288,9 +6351,10 @@ service Greeter {
             .create_workspace(&ws_dir, "bank-scen", "Bank Scenario Studio", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
         // Create a real local SQLite file inside the workspace directory.
-        let sqlite_file = ws_dir.join("datasets/orders.sqlite");
+        let sqlite_file = data_dir.join("datasets/orders.sqlite");
         fs::create_dir_all(sqlite_file.parent().expect("parent")).expect("create datasets dir");
         {
             let opts = sqlx::sqlite::SqliteConnectOptions::new()
@@ -7387,7 +7451,7 @@ service Greeter {
 
         // External file edit triggers watcher reload — must also preserve sync hashes & settings.
         let mut reload_rx = runtime.subscribe_workspace_reloads();
-        let manifest_path = ws_dir.join("simmock.project.json");
+        let manifest_path = PathBuf::from(&snap.record.root_path).join("simmock.project.json");
         let raw = fs::read_to_string(&manifest_path).expect("read manifest");
         let modified = raw.replace("Preserve Meta Updated", "Preserve Meta External");
         tokio::time::sleep(Duration::from_millis(650)).await;
@@ -7468,6 +7532,85 @@ service Greeter {
             .await
             .expect_err("save after shutdown must fail");
         assert_eq!(err_save.code, "desktop.runtime_shutdown");
+    }
+
+    #[tokio::test]
+    async fn remove_workspace_unregisters_stops_mock_and_preserves_disk_files() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("remove-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "remove-test", "Remove Test", 0)
+            .await
+            .expect("create workspace");
+        let ws_id = snap.record.id.clone();
+
+        let status = runtime
+            .start_mock_server(&ws_id, Some(0))
+            .await
+            .expect("start mock server");
+        assert!(status.running);
+        assert!(runtime.running_mock_port(&ws_id).is_some());
+
+        let removed = runtime
+            .remove_workspace(&ws_id)
+            .await
+            .expect("remove workspace");
+        assert!(removed);
+        assert!(!runtime
+            .remove_workspace(&ws_id)
+            .await
+            .expect("remove idempotent"));
+        assert!(runtime.running_mock_port(&ws_id).is_none());
+
+        let listed = runtime.list_workspaces().await.expect("list workspaces");
+        assert!(listed.iter().all(|w| w.record.id != ws_id));
+
+        let actual_root = PathBuf::from(&snap.record.root_path);
+        let manifest_path = actual_root.join("simmock.project.json");
+        assert!(
+            manifest_path.is_file(),
+            "remove_workspace must never delete workspace files on disk"
+        );
+
+        let reopened = runtime
+            .open_workspace(&actual_root)
+            .await
+            .expect("reopen preserved workspace from disk");
+        assert_eq!(reopened.record.project_code, "remove-test");
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_workspace_root_path_validates_existence() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("reveal-ws");
+        let snap = runtime
+            .create_workspace(&ws_dir, "reveal-test", "Reveal Test", 0)
+            .await
+            .expect("create workspace");
+        let ws_id = snap.record.id.clone();
+
+        let resolved = runtime
+            .resolve_workspace_root_path(&ws_id)
+            .await
+            .expect("resolve existing workspace dir");
+        assert_eq!(resolved, PathBuf::from(&snap.record.root_path));
+
+        let missing_err = runtime
+            .resolve_workspace_root_path("non-existent-id")
+            .await
+            .expect_err("unknown workspace id must fail");
+        assert_eq!(missing_err.code, "desktop.not_found");
+
+        std::fs::remove_dir_all(&ws_dir).expect("remove temp workspace dir");
+        let deleted_err = runtime
+            .resolve_workspace_root_path(&ws_id)
+            .await
+            .expect_err("deleted workspace dir must fail");
+        assert_eq!(deleted_err.code, "desktop.not_found");
+
+        runtime.shutdown_all().await;
     }
 
     #[tokio::test]
@@ -7864,10 +8007,11 @@ service Greeter {
             .create_workspace(&ws_dir, "csv-preview", "CSV Preview", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
         let csv_body = "\u{FEFF}id,display_name,note\r\n1,\"Alice, Jr.\",\"quoted \"\"vip\"\"\"\r\n2,Bob,plain\r\n3,Carol,extra\r\n";
-        fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
-        fs::write(ws_dir.join("datasets/users.csv"), csv_body.as_bytes()).expect("write csv");
+        fs::create_dir_all(data_dir.join("datasets")).expect("create datasets dir");
+        fs::write(data_dir.join("datasets/users.csv"), csv_body.as_bytes()).expect("write csv");
 
         snap.project.assets_manifest.push(AssetManifestEntry {
             asset_key: "users_csv".to_string(),
@@ -7910,10 +8054,11 @@ service Greeter {
             .create_workspace(&ws_dir, "csv-sec", "CSV Security", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
         // Non-CSV asset (Proto) must be rejected by preview_csv_asset.
-        fs::create_dir_all(ws_dir.join("protos")).expect("create protos dir");
-        fs::write(ws_dir.join("protos/demo.proto"), GREETER_PROTO).expect("write proto");
+        fs::create_dir_all(data_dir.join("protos")).expect("create protos dir");
+        fs::write(data_dir.join("protos/demo.proto"), GREETER_PROTO).expect("write proto");
         snap.project.assets_manifest.push(AssetManifestEntry {
             asset_key: "demo_proto".to_string(),
             kind: AssetKind::Proto,
@@ -7960,8 +8105,8 @@ service Greeter {
 
         #[cfg(unix)]
         {
-            fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
-            let link_path = ws_dir.join("datasets/escape.csv");
+            fs::create_dir_all(data_dir.join("datasets")).expect("create datasets dir");
+            let link_path = data_dir.join("datasets/escape.csv");
             std::os::unix::fs::symlink(&outside_csv, &link_path).expect("create symlink");
             {
                 let mut guard = runtime.inner.open_workspaces.write().await;
@@ -8013,7 +8158,8 @@ service Greeter {
             format!("{:x}", Sha256::digest(csv_content.as_bytes()))
         );
         assert_eq!(
-            fs::read_to_string(ws_dir.join("datasets/users.csv")).expect("read saved csv"),
+            fs::read_to_string(PathBuf::from(&snap.record.root_path).join("datasets/users.csv"))
+                .expect("read saved csv"),
             csv_content
         );
 
@@ -8097,8 +8243,9 @@ service Greeter {
             .create_workspace(&ws_dir, "csv-utf8", "CSV UTF8", 0)
             .await
             .expect("create workspace");
+        let data_dir = PathBuf::from(&snap.record.root_path);
 
-        fs::create_dir_all(ws_dir.join("datasets")).expect("create datasets dir");
+        fs::create_dir_all(data_dir.join("datasets")).expect("create datasets dir");
 
         // Build >256 KiB CSV where a 3-byte UTF-8 char ('中', E4 B8 AD) straddles the 256 KiB boundary.
         let mut split_bytes = b"id,label\n".to_vec();
@@ -8108,14 +8255,15 @@ service Greeter {
         split_bytes.extend(std::iter::repeat_n(b'a', pad_len));
         split_bytes.extend_from_slice("中\n2,after\n".as_bytes());
         assert!(split_bytes.len() > MAX_CSV_PREVIEW_BYTES);
-        fs::write(ws_dir.join("datasets/boundary.csv"), &split_bytes).expect("write boundary csv");
+        fs::write(data_dir.join("datasets/boundary.csv"), &split_bytes)
+            .expect("write boundary csv");
 
         // Build >256 KiB CSV containing an invalid UTF-8 byte sequence before the boundary.
         let mut malformed_bytes = b"id,label\n1,".to_vec();
         malformed_bytes.push(0xFF);
         malformed_bytes.push(b'\n');
         malformed_bytes.extend(std::iter::repeat_n(b'x', MAX_CSV_PREVIEW_BYTES));
-        fs::write(ws_dir.join("datasets/malformed.csv"), &malformed_bytes)
+        fs::write(data_dir.join("datasets/malformed.csv"), &malformed_bytes)
             .expect("write malformed csv");
 
         snap.project.assets_manifest.push(AssetManifestEntry {
@@ -8415,6 +8563,16 @@ service Greeter {
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         return;
                     }
+                    if raw.contains("GET /image ") {
+                        let png_bytes: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_bytes.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(png_bytes).await;
+                        return;
+                    }
                     let body = serde_json::json!({
                         "token": "tok_extracted_123",
                         "echo_has_multipart": raw.to_ascii_lowercase().contains("multipart/form-data"),
@@ -8464,6 +8622,10 @@ service Greeter {
             .expect("multipart execute succeeds");
 
         let json_body = mp_res.body_json.expect("json body");
+        assert!(
+            mp_res.body_base64.is_none(),
+            "UTF-8 JSON response must not allocate redundant body_base64"
+        );
         assert_eq!(json_body["echo_has_multipart"], true);
         assert_eq!(json_body["echo_has_file"], true);
         assert_eq!(json_body["echo_has_auth"], true);
@@ -8492,6 +8654,21 @@ service Greeter {
             .await
             .expect("binary execute succeeds");
         assert_eq!(bin_res.body_json.unwrap()["echo_has_file"], true);
+        assert!(bin_res.body_base64.is_none());
+
+        // 2b. Binary image response retains body_base64 for preview/download
+        let img_res = runtime
+            .execute_http(DebugHttpRequest {
+                method: "GET".to_string(),
+                url: format!("http://{addr}/image"),
+                ..Default::default()
+            })
+            .await
+            .expect("image execute succeeds");
+        assert!(
+            img_res.body_base64.is_some(),
+            "Binary image response must retain body_base64"
+        );
 
         // 3. Missing file error
         let missing_err = runtime
@@ -8695,5 +8872,141 @@ service Greeter {
         assert!(hdr_err.message_zh.contains("请求头键名"), "zh={}", hdr_err.message_zh);
         assert!(hdr_err.message_zh.contains("`request.method`"), "zh={}", hdr_err.message_zh);
         assert!(hdr_err.message_zh.contains("request.*"), "zh={}", hdr_err.message_zh);
+    }
+
+    #[tokio::test]
+    async fn workspace_named_folder_dedups_open_reuses_and_handles_multi_workspace() {
+        let (temp, runtime) = setup_runtime().await;
+        let ws_dir = temp.path().join("workspaces");
+        fs::create_dir_all(&ws_dir).expect("mkdir ws_dir");
+
+        // 1. Create under parent directory -> only `Container Demo` created in parent root
+        let created = runtime
+            .create_workspace(&ws_dir, "container-demo", "Container Demo", 0)
+            .await
+            .expect("create named workspace");
+        let expected_data_dir =
+            fs::canonicalize(ws_dir.join("Container Demo")).expect("canon data dir");
+        assert_eq!(PathBuf::from(&created.record.root_path), expected_data_dir);
+
+        let entries: Vec<String> = fs::read_dir(&ws_dir)
+            .expect("read parent dir")
+            .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["Container Demo".to_string()]);
+        assert!(expected_data_dir.join("simmock.project.json").is_file());
+        assert!(expected_data_dir.join(".gitignore").is_file());
+
+        // 2. Single workspace: opening via parent or named dir returns the exact same record without dupes
+        let opened_parent = runtime
+            .open_workspace(&ws_dir)
+            .await
+            .expect("open via parent");
+        let opened_data = runtime
+            .open_workspace(&expected_data_dir)
+            .await
+            .expect("open via named folder");
+        assert_eq!(opened_parent.record.id, created.record.id);
+        assert_eq!(opened_data.record.id, created.record.id);
+        assert_eq!(runtime.list_workspaces().await.expect("list").len(), 1);
+
+        // 3. Re-creating same workspace name fails without overwriting manifest
+        let manifest_path = expected_data_dir.join("simmock.project.json");
+        let before_manifest = fs::read_to_string(&manifest_path).expect("read manifest before");
+        let dup_err = runtime
+            .create_workspace(&ws_dir, "overwrite", "Container Demo", 9999)
+            .await
+            .expect_err("re-create must fail");
+        assert_eq!(dup_err.code, "desktop.workspace_already_exists");
+        assert_eq!(
+            fs::read_to_string(&manifest_path).expect("read manifest after"),
+            before_manifest
+        );
+
+        // 4. Creating a second workspace under the same parent succeeds; opening parent becomes ambiguous
+        let second = runtime
+            .create_workspace(&ws_dir, "second-service", "Second Service", 0)
+            .await
+            .expect("create second workspace in same parent");
+        let expected_second_dir =
+            fs::canonicalize(ws_dir.join("Second Service")).expect("canon second dir");
+        assert_eq!(PathBuf::from(&second.record.root_path), expected_second_dir);
+        let ambig_err = runtime
+            .open_workspace(&ws_dir)
+            .await
+            .expect_err("opening parent with two workspaces must be ambiguous");
+        assert_eq!(ambig_err.code, "desktop.workspace_selection_ambiguous");
+        assert_eq!(
+            runtime
+                .open_workspace(&expected_second_dir)
+                .await
+                .expect("open second workspace directly")
+                .record
+                .id,
+            second.record.id
+        );
+
+        // 5. Pre-existing empty same-named subdir is reused without nesting
+        let reuse_parent = temp.path().join("reuse-empty");
+        let reuse_data = reuse_parent.join("Reuse Empty");
+        fs::create_dir_all(&reuse_data).expect("mkdir reuse_data");
+        let reused = runtime
+            .create_workspace(&reuse_parent, "reuse-empty", "Reuse Empty", 0)
+            .await
+            .expect("reuse empty named folder");
+        let expected_reuse_data = fs::canonicalize(&reuse_data).expect("canon reuse_data");
+        assert_eq!(PathBuf::from(&reused.record.root_path), expected_reuse_data);
+        assert!(!reuse_data.join("Reuse Empty").exists());
+
+        // 6. Passing a directory already named after the workspace also does not nest
+        let direct_data = temp.path().join("direct-parent").join("Direct Data");
+        fs::create_dir_all(&direct_data).expect("mkdir direct_data");
+        let direct = runtime
+            .create_workspace(&direct_data, "direct-data", "Direct Data", 0)
+            .await
+            .expect("create directly inside named folder");
+        let expected_direct_data = fs::canonicalize(&direct_data).expect("canon direct_data");
+        assert_eq!(PathBuf::from(&direct.record.root_path), expected_direct_data);
+        assert!(!direct_data.join("Direct Data").exists());
+
+        runtime.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn inspect_workspace_folder_reports_existing_workspace_and_keeps_parent_empty() {
+        let (temp, runtime) = setup_runtime().await;
+        let parent_dir = temp.path().join("parent-workspaces");
+        fs::create_dir_all(&parent_dir).expect("mkdir parent_dir");
+
+        let created = runtime
+            .create_workspace(&parent_dir, "billing-api", "Billing API", 9321)
+            .await
+            .expect("create billing workspace");
+        let actual_dir = PathBuf::from(&created.record.root_path);
+
+        let child_inspection = runtime
+            .inspect_workspace_folder(&actual_dir)
+            .await
+            .expect("inspect workspace folder");
+        assert_eq!(
+            child_inspection.status,
+            workspace_store::WorkspaceFolderInspectStatus::ExistingWorkspace
+        );
+        assert_eq!(PathBuf::from(&child_inspection.resolved_path), actual_dir);
+        assert_eq!(child_inspection.project_code.as_deref(), Some("billing-api"));
+        assert_eq!(child_inspection.name.as_deref(), Some("Billing API"));
+        assert_eq!(child_inspection.default_port, Some(9321));
+
+        let parent_inspection = runtime
+            .inspect_workspace_folder(&parent_dir)
+            .await
+            .expect("inspect parent folder");
+        assert_eq!(
+            parent_inspection.status,
+            workspace_store::WorkspaceFolderInspectStatus::EmptyOrNew
+        );
+        assert!(parent_inspection.project_code.is_none());
+
+        runtime.shutdown_all().await;
     }
 }

@@ -1,16 +1,45 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Clock, MoreHorizontal, Pin, PinOff, Plus, X, Zap } from 'lucide-vue-next'
+import { Clock, Columns2, MoreHorizontal, Pencil, Pin, PinOff, Plus, Rows2, X, Zap } from 'lucide-vue-next'
+import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore, type WorkbenchTab } from '../../stores/tabs.ts'
-import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
+import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
+import { useWorkbenchStore } from '../../stores/workbench.ts'
+import { useWorkspaceStore } from '../../stores/workspace.ts'
+import { computeApiKey, protocolDisplayBadge } from '../../utils/apiDraft.ts'
+import {
+  buildTabBreadcrumbSegments,
+  placeTabTooltip,
+  type TabTooltipRect,
+} from '../../utils/tabTooltip.ts'
+
+const TOOLTIP_INITIAL_DELAY_MS = 220
+const TOOLTIP_SWITCH_GRACE_MS = 180
 
 const { t } = useI18n()
 const tabs = useTabsStore()
+const requests = useRequestsStore()
+const workbench = useWorkbenchStore()
+const workspace = useWorkspaceStore()
+const undoHistory = useUndoHistoryStore()
 
 const scrollerRef = ref<HTMLElement | null>(null)
 const overflowMenuRef = ref<HTMLElement | null>(null)
 const overflowOpen = ref(false)
+
+const renamingTabId = ref<string | null>(null)
+const renameInputValue = ref('')
+const renameInputRef = ref<HTMLInputElement | null>(null)
+
+const hoveredTabId = ref<string | null>(null)
+const hoverAnchorRect = ref<TabTooltipRect | null>(null)
+const tooltipRef = ref<HTMLElement | null>(null)
+const tooltipInstant = ref(false)
+const tooltipPos = ref({ left: 0, top: 0 })
+
+let tooltipShowTimer: ReturnType<typeof setTimeout> | null = null
+let tooltipGraceTimer: ReturnType<typeof setTimeout> | null = null
 
 const contextMenu = ref<{
   open: boolean
@@ -24,12 +53,148 @@ const contextMenu = ref<{
   tabId: '',
 })
 
+const visibleTooltipTab = computed<WorkbenchTab | null>(() => {
+  if (!hoveredTabId.value) return null
+  return tabs.tabs.find((item) => item.id === hoveredTabId.value) ?? null
+})
+
+const visibleTooltipTitle = computed<string>(() => {
+  const tab = visibleTooltipTab.value
+  if (!tab) return ''
+  if (renamingTabId.value === tab.id) {
+    return renameInputValue.value || formatTabTitle(tab)
+  }
+  return formatTabTitle(tab)
+})
+
+const visibleTooltipBadge = computed(() => {
+  const tab = visibleTooltipTab.value
+  if (!tab) return null
+  return protocolDisplayBadge(tab.protocol, tab.method)
+})
+
+const visibleTooltipPathSegments = computed<string[]>(() => {
+  const tab = visibleTooltipTab.value
+  if (!tab) return []
+
+  let directoryPath = ''
+  if (tab.workspaceId && tab.workspaceId === workspace.activeWorkspaceId) {
+    if (tab.kind === 'saved_request' && tab.requestId) {
+      directoryPath =
+        requests.activeRequests.find((item) => item.id === tab.requestId)?.directory_path ?? ''
+    } else if (tab.kind === 'api' && tab.apiKey) {
+      directoryPath =
+        workspace.activeApis.find((item) => computeApiKey(item) === tab.apiKey)?.directory_path ?? ''
+    }
+  }
+
+  return buildTabBreadcrumbSegments({
+    kind: tab.kind,
+    directoryPath,
+    rootDirectoryLabel:
+      tab.kind === 'api' ? t('workbench.ungroupedApis') : t('workbench.ungroupedRequests'),
+    hasHistoryId: Boolean(tab.historyId),
+    quickLabel: t('workbench.quickRequest'),
+    historyLabel: t('workbench.sidebarHistory'),
+  })
+})
+
+const visibleTooltipSubtitle = computed<string>(() => {
+  const tab = visibleTooltipTab.value
+  if (!tab || renamingTabId.value === tab.id) return ''
+  const sub = tab.tooltip?.trim() || ''
+  return sub && sub !== visibleTooltipTitle.value ? sub : ''
+})
+
+function bindRenameInput(el: unknown): void {
+  renameInputRef.value = el instanceof HTMLInputElement ? el : null
+}
+
+function clearTooltipShowTimer(): void {
+  if (tooltipShowTimer !== null) {
+    clearTimeout(tooltipShowTimer)
+    tooltipShowTimer = null
+  }
+}
+
+function clearTooltipGraceTimer(): void {
+  if (tooltipGraceTimer !== null) {
+    clearTimeout(tooltipGraceTimer)
+    tooltipGraceTimer = null
+  }
+}
+
+function clearHoverTooltip(): void {
+  clearTooltipShowTimer()
+  clearTooltipGraceTimer()
+  tooltipInstant.value = false
+  hoveredTabId.value = null
+  hoverAnchorRect.value = null
+}
+
+function updateTooltipPosition(useEstimate = false): void {
+  if (!hoverAnchorRect.value || !visibleTooltipTab.value) return
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+  const measured = useEstimate ? null : tooltipRef.value?.getBoundingClientRect()
+  const width = measured && measured.width > 0 ? measured.width : 280
+  const height = measured && measured.height > 0 ? measured.height : 40
+  tooltipPos.value = placeTabTooltip(hoverAnchorRect.value, vw, vh, width, height, 8, 4)
+}
+
+function handleTabMouseEnter(tabId: string, event: MouseEvent): void {
+  if (contextMenu.value.open || overflowOpen.value) return
+  const el = event.currentTarget as HTMLElement | null
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  hoverAnchorRect.value = {
+    left: rect.left,
+    top: rect.top,
+    right: rect.right,
+    bottom: rect.bottom,
+    width: rect.width,
+    height: rect.height,
+  }
+
+  clearTooltipShowTimer()
+  const instant = hoveredTabId.value !== null || tooltipGraceTimer !== null
+  clearTooltipGraceTimer()
+
+  if (instant) {
+    tooltipInstant.value = true
+    hoveredTabId.value = tabId
+    updateTooltipPosition(true)
+    void nextTick(() => updateTooltipPosition())
+    return
+  }
+
+  tooltipInstant.value = false
+  tooltipShowTimer = setTimeout(() => {
+    tooltipShowTimer = null
+    if (contextMenu.value.open || overflowOpen.value) return
+    hoveredTabId.value = tabId
+    updateTooltipPosition(true)
+    void nextTick(() => updateTooltipPosition())
+  }, TOOLTIP_INITIAL_DELAY_MS)
+}
+
+function handleTabMouseLeave(tabId: string): void {
+  clearTooltipShowTimer()
+  if (hoveredTabId.value === tabId) {
+    hoveredTabId.value = null
+    clearTooltipGraceTimer()
+    tooltipGraceTimer = setTimeout(() => {
+      tooltipGraceTimer = null
+    }, TOOLTIP_SWITCH_GRACE_MS)
+  }
+}
+
 function handleTabClick(tabId: string): void {
   tabs.setActiveTab(tabId)
 }
 
 function formatTabTitle(tab: WorkbenchTab): string {
-  if (tab.kind === 'quick_request' && !tab.historyId && /^Quick\s+/.test(tab.title)) {
+  if (!tab.customTitle && tab.kind === 'quick_request' && !tab.historyId && /^Quick\s+/.test(tab.title)) {
     return t('workbench.quickTabTitle', { badge: protocolDisplayBadge(tab.protocol, tab.method).label })
   }
   return tab.title
@@ -42,14 +207,72 @@ function handleTabAuxClick(event: MouseEvent, tabId: string): void {
   }
 }
 
-function handleTabDblClick(tabId: string): void {
-  tabs.togglePinTab(tabId)
+function startRenameTab(tab: WorkbenchTab): void {
+  closeContextMenu()
+  overflowOpen.value = false
+  tabs.setActiveTab(tab.id)
+  renamingTabId.value = tab.id
+  renameInputValue.value = formatTabTitle(tab)
+  void nextTick(() => {
+    renameInputRef.value?.focus()
+    renameInputRef.value?.select()
+  })
+}
+
+function cancelRenameTab(): void {
+  renamingTabId.value = null
+  renameInputValue.value = ''
+}
+
+function commitRenameTab(tab: WorkbenchTab): void {
+  if (renamingTabId.value !== tab.id) return
+  const trimmed = renameInputValue.value.trim()
+  renamingTabId.value = null
+  renameInputValue.value = ''
+  if (!trimmed) return
+
+  if (
+    tab.kind === 'saved_request' &&
+    tab.requestId &&
+    tab.workspaceId &&
+    tab.workspaceId === workspace.activeWorkspaceId
+  ) {
+    const beforeTree = requests.captureTreeSnapshot()
+    const updated = requests.renameRequest(tab.requestId, trimmed)
+    if (updated) {
+      undoHistory.recordTreeMutation(
+        workspace.activeWorkspaceId,
+        beforeTree,
+        requests.captureTreeSnapshot(),
+        'undo.renameRequest',
+      )
+      tabs.syncTabFromRequest(updated.id, updated, workspace.activeWorkspaceId)
+      void requests.persistTreeStructure()
+    }
+    return
+  }
+
+  if (trimmed !== formatTabTitle(tab)) {
+    tabs.renameTab(tab.id, trimmed)
+  }
+}
+
+function handleRenameEnter(event: KeyboardEvent, tab: WorkbenchTab): void {
+  if (event.isComposing) return
+  event.preventDefault()
+  event.stopPropagation()
+  commitRenameTab(tab)
+}
+
+function handleTabDblClick(tab: WorkbenchTab): void {
+  startRenameTab(tab)
 }
 
 function handleTabContextMenu(event: MouseEvent, tab: WorkbenchTab): void {
+  clearHoverTooltip()
   overflowOpen.value = false
   const menuWidth = 188
-  const menuHeight = 152
+  const menuHeight = 184
   const padding = 8
   const maxX =
     typeof window !== 'undefined' ? Math.max(padding, window.innerWidth - menuWidth - padding) : event.clientX
@@ -63,6 +286,13 @@ function handleTabContextMenu(event: MouseEvent, tab: WorkbenchTab): void {
   }
 }
 
+function toggleOverflowMenu(): void {
+  overflowOpen.value = !overflowOpen.value
+  if (overflowOpen.value) {
+    clearHoverTooltip()
+  }
+}
+
 function closeContextMenu(): void {
   contextMenu.value.open = false
 }
@@ -73,6 +303,7 @@ function getContextTab(): WorkbenchTab | null {
 
 function handleWheel(event: WheelEvent): void {
   if (!scrollerRef.value) return
+  clearHoverTooltip()
   if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
     scrollerRef.value.scrollLeft += event.deltaY
   }
@@ -80,6 +311,15 @@ function handleWheel(event: WheelEvent): void {
 
 function handleNewQuickTab(): void {
   tabs.openQuickRequestTab('http')
+}
+
+function handleContextRename(): void {
+  const target = getContextTab()
+  if (target) {
+    startRenameTab(target)
+    return
+  }
+  closeContextMenu()
 }
 
 function handleContextPin(): void {
@@ -137,12 +377,31 @@ function handleKeyDown(event: KeyboardEvent): void {
   }
 }
 
+watch(
+  () => tabs.tabs.map((item) => item.id),
+  (ids) => {
+    if (renamingTabId.value && !ids.includes(renamingTabId.value)) {
+      cancelRenameTab()
+    }
+    if (hoveredTabId.value && !ids.includes(hoveredTabId.value)) {
+      clearHoverTooltip()
+    }
+  },
+)
+
+watch([visibleTooltipPathSegments, visibleTooltipTitle, visibleTooltipSubtitle], () => {
+  if (visibleTooltipTab.value) {
+    void nextTick(() => updateTooltipPosition())
+  }
+})
+
 onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
   document.addEventListener('keydown', handleKeyDown)
 })
 
 onBeforeUnmount(() => {
+  clearHoverTooltip()
   document.removeEventListener('mousedown', handleDocumentClick)
   document.removeEventListener('keydown', handleKeyDown)
 })
@@ -155,6 +414,7 @@ onBeforeUnmount(() => {
       class="tab-scroller sm-scroll"
       role="tablist"
       @wheel.passive="handleWheel"
+      @mouseleave="clearHoverTooltip"
     >
       <div
         v-for="tab in tabs.tabs"
@@ -163,13 +423,15 @@ onBeforeUnmount(() => {
         :class="{
           'is-active': tab.id === tabs.activeTabId,
           'is-pinned': Boolean(tab.pinned),
+          'is-renaming': renamingTabId === tab.id,
         }"
         role="tab"
         :aria-selected="tab.id === tabs.activeTabId"
-        :title="tab.tooltip || formatTabTitle(tab)"
         @click="handleTabClick(tab.id)"
         @auxclick="handleTabAuxClick($event, tab.id)"
-        @dblclick="handleTabDblClick(tab.id)"
+        @dblclick="handleTabDblClick(tab)"
+        @mouseenter="handleTabMouseEnter(tab.id, $event)"
+        @mouseleave="handleTabMouseLeave(tab.id)"
         @contextmenu.prevent="handleTabContextMenu($event, tab)"
       >
         <Clock
@@ -189,7 +451,23 @@ onBeforeUnmount(() => {
           {{ protocolDisplayBadge(tab.protocol, tab.method).label }}
         </span>
 
-        <span class="tab-title truncate">{{ formatTabTitle(tab) }}</span>
+        <input
+          v-if="renamingTabId === tab.id"
+          :ref="bindRenameInput"
+          v-model="renameInputValue"
+          type="text"
+          class="tab-rename-input"
+          :placeholder="t('api.requestNamePlaceholder')"
+          :aria-label="t('workbench.tabRename')"
+          data-testid="tab-rename-input"
+          @click.stop
+          @dblclick.stop
+          @mousedown.stop
+          @keydown.enter="handleRenameEnter($event, tab)"
+          @keydown.esc.prevent.stop="cancelRenameTab()"
+          @blur="commitRenameTab(tab)"
+        />
+        <span v-else class="tab-title truncate">{{ formatTabTitle(tab) }}</span>
 
         <span
           v-if="tab.dirty"
@@ -197,12 +475,17 @@ onBeforeUnmount(() => {
           :title="t('workbench.tabUnsaved')"
         />
 
-        <Pin
+        <button
           v-if="tab.pinned"
-          :size="11"
-          class="tab-pin-icon"
+          type="button"
+          class="tab-pin-btn"
           :title="t('workbench.tabUnpin')"
-        />
+          :aria-label="t('workbench.tabUnpin')"
+          @click.stop="tabs.togglePinTab(tab.id)"
+          @dblclick.stop
+        >
+          <Pin :size="11" />
+        </button>
 
         <button
           type="button"
@@ -210,6 +493,7 @@ onBeforeUnmount(() => {
           :title="t('workbench.tabClose')"
           :aria-label="t('workbench.tabClose')"
           @click.stop="tabs.closeTab(tab.id)"
+          @dblclick.stop
         >
           <X :size="12" />
         </button>
@@ -226,36 +510,59 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div ref="overflowMenuRef" class="tab-overflow">
+    <div class="tab-actions">
       <button
         type="button"
-        class="tab-overflow-btn"
-        :disabled="tabs.tabs.length === 0"
-        :title="t('workbench.tabMoreActions')"
-        :aria-label="t('workbench.tabMoreActions')"
-        @click="overflowOpen = !overflowOpen"
+        class="tab-action-btn"
+        data-testid="tab-strip-split-toggle"
+        :disabled="!tabs.activeTab"
+        :title="
+          workbench.splitDirection === 'horizontal'
+            ? t('workbench.splitVertical')
+            : t('workbench.splitHorizontal')
+        "
+        :aria-label="
+          workbench.splitDirection === 'horizontal'
+            ? t('workbench.splitVertical')
+            : t('workbench.splitHorizontal')
+        "
+        @click="workbench.toggleSplitDirection()"
       >
-        <MoreHorizontal :size="14" />
+        <Rows2 v-if="workbench.splitDirection === 'horizontal'" :size="14" />
+        <Columns2 v-else :size="14" />
       </button>
 
-      <div v-if="overflowOpen" class="tab-menu tab-menu--right" role="menu">
+      <div ref="overflowMenuRef" class="tab-overflow">
         <button
           type="button"
-          class="tab-menu-item"
-          role="menuitem"
-          :disabled="!tabs.activeTabId"
-          @click="handleOverflowCloseOthers"
+          class="tab-overflow-btn"
+          :disabled="tabs.tabs.length === 0"
+          :title="t('workbench.tabMoreActions')"
+          :aria-label="t('workbench.tabMoreActions')"
+          @click="toggleOverflowMenu"
         >
-          {{ t('workbench.tabCloseOthers') }}
+          <MoreHorizontal :size="14" />
         </button>
-        <button
-          type="button"
-          class="tab-menu-item tab-menu-item--danger"
-          role="menuitem"
-          @click="handleOverflowCloseAll"
-        >
-          {{ t('workbench.tabCloseAll') }}
-        </button>
+
+        <div v-if="overflowOpen" class="tab-menu tab-menu--right" role="menu">
+          <button
+            type="button"
+            class="tab-menu-item"
+            role="menuitem"
+            :disabled="!tabs.activeTabId"
+            @click="handleOverflowCloseOthers"
+          >
+            {{ t('workbench.tabCloseOthers') }}
+          </button>
+          <button
+            type="button"
+            class="tab-menu-item tab-menu-item--danger"
+            role="menuitem"
+            @click="handleOverflowCloseAll"
+          >
+            {{ t('workbench.tabCloseAll') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -267,6 +574,10 @@ onBeforeUnmount(() => {
       role="menu"
       @mousedown.stop
     >
+      <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextRename">
+        <Pencil :size="13" />
+        <span>{{ t('workbench.tabRename') }}</span>
+      </button>
       <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextPin">
         <PinOff v-if="getContextTab()?.pinned" :size="13" />
         <Pin v-else :size="13" />
@@ -290,6 +601,38 @@ onBeforeUnmount(() => {
         <span>{{ t('workbench.tabCloseAll') }}</span>
       </button>
     </div>
+
+    <Teleport to="body">
+      <Transition name="tab-tooltip">
+        <div
+          v-if="visibleTooltipTab && hoverAnchorRect && visibleTooltipBadge"
+          ref="tooltipRef"
+          class="tab-hover-tooltip"
+          role="tooltip"
+          :data-instant="tooltipInstant ? 'true' : undefined"
+          :style="{ left: `${tooltipPos.left}px`, top: `${tooltipPos.top}px` }"
+        >
+          <div class="tab-hover-tooltip-row">
+            <span
+              class="sm-proto-badge sm-proto-badge--sm tab-hover-tooltip-badge"
+              :class="`sm-proto-badge--${visibleTooltipBadge.tone}`"
+            >
+              {{ visibleTooltipBadge.label }}
+            </span>
+            <div class="tab-hover-tooltip-crumb">
+              <template v-for="(seg, idx) in visibleTooltipPathSegments" :key="`${idx}-${seg}`">
+                <span class="tab-hover-crumb-seg">{{ seg }}</span>
+                <span class="tab-hover-crumb-sep" aria-hidden="true">/</span>
+              </template>
+              <strong class="tab-hover-crumb-name">{{ visibleTooltipTitle }}</strong>
+            </div>
+          </div>
+          <div v-if="visibleTooltipSubtitle" class="tab-hover-tooltip-sub sm-mono">
+            {{ visibleTooltipSubtitle }}
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
@@ -366,9 +709,30 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+.tab-item.is-renaming {
+  max-width: 260px;
+}
+
 .tab-title {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.tab-rename-input {
+  flex: 1 1 auto;
+  min-width: 72px;
+  height: 22px;
+  padding: 0 5px;
+  border: 1px solid var(--sm-wb-accent);
+  border-radius: var(--sm-wb-radius-xs);
+  background: var(--sm-wb-input-bg);
+  color: var(--sm-wb-text);
+  font-family: var(--sm-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  outline: none;
+  user-select: text;
 }
 
 .tab-dirty-dot {
@@ -379,9 +743,22 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-.tab-pin-icon {
+.tab-pin-btn {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--sm-wb-radius-xs);
+  background: transparent;
   color: var(--sm-wb-accent);
   flex-shrink: 0;
+  cursor: pointer;
+}
+
+.tab-pin-btn:hover {
+  background: var(--sm-wb-accent-soft);
 }
 
 .tab-close-btn {
@@ -432,14 +809,22 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text);
 }
 
+.tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  border-left: 1px solid var(--sm-wb-border);
+  flex-shrink: 0;
+}
+
 .tab-overflow {
   position: relative;
   display: flex;
   align-items: center;
-  padding: 0 4px;
-  border-left: 1px solid var(--sm-wb-border);
 }
 
+.tab-action-btn,
 .tab-overflow-btn {
   width: 26px;
   height: 26px;
@@ -452,9 +837,16 @@ onBeforeUnmount(() => {
   color: var(--sm-wb-text-muted);
 }
 
+.tab-action-btn:hover:not(:disabled),
 .tab-overflow-btn:hover:not(:disabled) {
   background: var(--sm-wb-hover);
   color: var(--sm-wb-text);
+}
+
+.tab-action-btn:disabled,
+.tab-overflow-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .tab-menu {
@@ -508,5 +900,87 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tab-hover-tooltip {
+  position: fixed;
+  z-index: var(--sm-wb-z-popover);
+  max-width: min(520px, calc(100vw - 24px));
+  padding: 7px 11px;
+  border: 1px solid var(--sm-wb-border-strong);
+  border-radius: var(--sm-wb-radius-md);
+  background: var(--sm-wb-elevated);
+  color: var(--sm-wb-text);
+  box-shadow: var(--sm-wb-shadow-popover);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tab-hover-tooltip-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tab-hover-tooltip-badge {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.tab-hover-tooltip-crumb {
+  min-width: 0;
+  font-family: var(--sm-font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tab-hover-crumb-seg {
+  color: var(--sm-wb-text-secondary);
+  font-weight: 400;
+}
+
+.tab-hover-crumb-sep {
+  color: var(--sm-wb-text-muted);
+  margin: 0 5px;
+}
+
+.tab-hover-crumb-name {
+  color: var(--sm-wb-text);
+  font-weight: 600;
+  white-space: pre-wrap;
+}
+
+.tab-hover-tooltip-sub {
+  padding-top: 4px;
+  border-top: 1px solid var(--sm-wb-border-subtle);
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--sm-wb-text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.tab-tooltip-enter-active,
+.tab-tooltip-leave-active {
+  transition:
+    opacity 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.tab-hover-tooltip[data-instant='true'] {
+  transition-duration: 0ms !important;
+}
+
+.tab-tooltip-enter-from,
+.tab-tooltip-leave-to {
+  opacity: 0;
+  transform: translateY(-2px);
 }
 </style>

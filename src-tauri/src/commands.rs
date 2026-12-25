@@ -20,6 +20,12 @@ use tauri::{AppHandle, Manager, State, Theme};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_opener::OpenerExt;
 
+use crate::capture::manager::CaptureManager;
+use crate::capture::types::{
+    BreakpointScope, CaInfo, CaTrustState, CaptureBreakpointRule, CaptureEntryDetail,
+    CaptureEntrySummary, CaptureListFilter, CaptureSettings, CaptureStatus, InterceptResolution,
+    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, SysProxySnapshot,
+};
 use crate::error::DesktopHostError;
 use crate::host_runtime::{
     CsvAssetPreview, DebugGraphQlRequest, DebugGrpcRequest, DebugHttpRequest, DebugHttpResult,
@@ -39,7 +45,7 @@ use crate::runtime_db::{
     DEFAULT_MAX_EXAMPLE_VERSIONS,
 };
 use crate::tray::{TrayServiceSummary, TrayState};
-use crate::workspace_store::SavedRequestSpec;
+use crate::workspace_store::{SavedRequestSpec, WorkspaceFolderInspection};
 
 const DEFAULT_WORKSPACE_PORT: u16 = 9000;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
@@ -386,6 +392,15 @@ pub async fn workspace_create(
 }
 
 #[tauri::command]
+pub async fn workspace_inspect_folder(
+    runtime: State<'_, DesktopHostRuntime>,
+    folder_path: String,
+) -> Result<WorkspaceFolderInspection, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&folder_path, "目录路径", "folder_path")?;
+    runtime.inspect_workspace_folder(Path::new(trimmed)).await
+}
+
+#[tauri::command]
 pub async fn workspace_save(
     app: AppHandle,
     runtime: State<'_, DesktopHostRuntime>,
@@ -420,6 +435,41 @@ pub async fn workspace_close(
     runtime.close_workspace(&workspace_id).await?;
     refresh_tray_from_runtime(&app, &runtime, &tray);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn workspace_remove(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    load_worker: State<'_, LoadWorkerManager>,
+    tray: State<'_, TrayState>,
+    workspace_id: String,
+) -> Result<bool, DesktopHostError> {
+    let trimmed = require_non_empty_arg(&workspace_id, "工作区 ID", "workspace_id")?;
+    load_worker.stop_runs_for_workspace(trimmed).await;
+    let deleted = runtime.remove_workspace(trimmed).await?;
+    refresh_tray_from_runtime(&app, &runtime, &tray);
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn workspace_open_in_file_manager(
+    app: AppHandle,
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: String,
+) -> Result<(), DesktopHostError> {
+    let trimmed = require_non_empty_arg(&workspace_id, "工作区 ID", "workspace_id")?;
+    let path = runtime.resolve_workspace_root_path(trimmed).await?;
+    let path_str = path.to_string_lossy().into_owned();
+    app.opener()
+        .open_path(path_str, None::<&str>)
+        .map_err(|e| {
+            DesktopHostError::io(
+                "在系统文件管理器中打开工作区目录失败",
+                "Failed to open workspace directory in file manager",
+                e,
+            )
+        })
 }
 
 #[tauri::command]
@@ -695,6 +745,32 @@ pub async fn debug_history_clear(
     workspace_id: Option<String>,
 ) -> Result<u64, DesktopHostError> {
     runtime.clear_debug_history(workspace_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn debug_history_clear_returning(
+    runtime: State<'_, DesktopHostRuntime>,
+    workspace_id: Option<String>,
+) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+    runtime
+        .clear_debug_history_returning(workspace_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn debug_history_restore(
+    runtime: State<'_, DesktopHostRuntime>,
+    records: Vec<DebugHistoryRecord>,
+) -> Result<usize, DesktopHostError> {
+    runtime.restore_debug_history(&records).await
+}
+
+#[tauri::command]
+pub async fn debug_history_delete_batch(
+    runtime: State<'_, DesktopHostRuntime>,
+    ids: Vec<String>,
+) -> Result<u64, DesktopHostError> {
+    runtime.delete_debug_history_batch(&ids).await
 }
 
 #[tauri::command]
@@ -1292,7 +1368,11 @@ pub fn set_app_locale(
     locale: String,
 ) -> Result<(), DesktopHostError> {
     let parsed = crate::menu::UiLocale::parse(&locale);
-    crate::menu::apply_app_menu(&app, parsed).map_err(|e| {
+    let capture_state = app
+        .try_state::<CaptureManager>()
+        .map(|mgr| mgr.menu_state())
+        .unwrap_or_default();
+    crate::menu::apply_app_menu_with_capture(&app, parsed, capture_state).map_err(|e| {
         DesktopHostError::internal(
             format!("更新应用菜单语言失败：{e}"),
             format!("Failed to update application menu locale: {e}"),
@@ -1305,6 +1385,311 @@ pub fn set_app_locale(
         )
     })?;
     Ok(())
+}
+
+// =============================================================================
+// HTTP/HTTPS Traffic Capture Proxy Commands
+// =============================================================================
+
+#[tauri::command]
+pub fn capture_get_status(capture: State<'_, CaptureManager>) -> CaptureStatus {
+    capture.get_status()
+}
+
+#[tauri::command]
+pub async fn capture_start(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.start().await
+}
+
+#[tauri::command]
+pub async fn capture_stop(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.stop().await
+}
+
+#[tauri::command]
+pub fn capture_pause_recording(
+    capture: State<'_, CaptureManager>,
+    paused: bool,
+) -> CaptureStatus {
+    capture.set_recording_paused(paused)
+}
+
+#[tauri::command]
+pub fn capture_get_settings(capture: State<'_, CaptureManager>) -> CaptureSettings {
+    capture.get_settings()
+}
+
+#[tauri::command]
+pub async fn capture_update_settings(
+    capture: State<'_, CaptureManager>,
+    settings: CaptureSettings,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.update_settings(settings).await
+}
+
+#[tauri::command]
+pub async fn capture_set_system_proxy(
+    capture: State<'_, CaptureManager>,
+    enabled: bool,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.set_system_proxy(enabled).await
+}
+
+#[tauri::command]
+pub async fn capture_detect_upstream_proxy(
+    capture: State<'_, CaptureManager>,
+) -> Result<Option<String>, DesktopHostError> {
+    capture.detect_upstream_proxy().await
+}
+
+#[tauri::command]
+pub fn capture_check_stale_proxy_snapshot(
+    capture: State<'_, CaptureManager>,
+) -> Option<SysProxySnapshot> {
+    capture.check_stale_proxy_snapshot()
+}
+
+#[tauri::command]
+pub async fn capture_restore_stale_proxy(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.restore_stale_proxy().await
+}
+
+#[tauri::command]
+pub async fn capture_dismiss_stale_proxy(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture.dismiss_stale_proxy().await
+}
+
+#[tauri::command]
+pub fn capture_get_ca_info(capture: State<'_, CaptureManager>) -> Result<CaInfo, DesktopHostError> {
+    capture.get_ca_info()
+}
+
+#[tauri::command]
+pub fn capture_check_ca_trust(capture: State<'_, CaptureManager>) -> CaTrustState {
+    capture.check_ca_trust()
+}
+
+#[tauri::command]
+pub fn capture_regenerate_ca(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaInfo, DesktopHostError> {
+    capture.regenerate_ca()
+}
+
+#[tauri::command]
+pub fn capture_export_ca(
+    capture: State<'_, CaptureManager>,
+    dest_path: String,
+) -> Result<CaInfo, DesktopHostError> {
+    capture.export_ca(Path::new(&dest_path))
+}
+
+#[tauri::command]
+pub async fn capture_add_domain_rule(
+    capture: State<'_, CaptureManager>,
+    list_kind: String,
+    pattern: String,
+) -> Result<CaptureSettings, DesktopHostError> {
+    capture.add_domain_rule(&list_kind, &pattern).await
+}
+
+#[tauri::command]
+pub async fn capture_remove_domain_rule(
+    capture: State<'_, CaptureManager>,
+    list_kind: String,
+    pattern: String,
+) -> Result<CaptureSettings, DesktopHostError> {
+    capture.remove_domain_rule(&list_kind, &pattern).await
+}
+
+#[tauri::command]
+pub async fn capture_list_breakpoints(
+    capture: State<'_, CaptureManager>,
+) -> Result<Vec<CaptureBreakpointRule>, DesktopHostError> {
+    capture.list_breakpoints().await
+}
+
+#[tauri::command]
+pub async fn capture_save_breakpoint(
+    capture: State<'_, CaptureManager>,
+    rule: CaptureBreakpointRule,
+) -> Result<Vec<CaptureBreakpointRule>, DesktopHostError> {
+    capture.save_breakpoint(rule).await
+}
+
+#[tauri::command]
+pub async fn capture_delete_breakpoint(
+    capture: State<'_, CaptureManager>,
+    id: String,
+) -> Result<Vec<CaptureBreakpointRule>, DesktopHostError> {
+    capture.delete_breakpoint(&id).await
+}
+
+#[tauri::command]
+pub fn capture_set_breakpoints_enabled(
+    capture: State<'_, CaptureManager>,
+    enabled: bool,
+) -> CaptureStatus {
+    capture.set_breakpoints_enabled(enabled)
+}
+
+#[tauri::command]
+pub async fn capture_set_intercept_modes(
+    capture: State<'_, CaptureManager>,
+    intercept_request: bool,
+    intercept_response: bool,
+    scope: Option<BreakpointScope>,
+) -> Result<CaptureStatus, DesktopHostError> {
+    capture
+        .set_intercept_modes(intercept_request, intercept_response, scope)
+        .await
+}
+
+#[tauri::command]
+pub fn capture_list_pending_intercepts(
+    capture: State<'_, CaptureManager>,
+) -> Vec<PendingIntercept> {
+    capture.list_pending_intercepts()
+}
+
+#[tauri::command]
+pub fn capture_resolve_intercept(
+    capture: State<'_, CaptureManager>,
+    intercept_id: String,
+    resolution: InterceptResolution,
+) -> Result<usize, DesktopHostError> {
+    capture.resolve_intercept(&intercept_id, resolution)
+}
+
+#[tauri::command]
+pub fn capture_resume_all_intercepts(capture: State<'_, CaptureManager>) -> usize {
+    capture.resume_all_intercepts()
+}
+
+#[tauri::command]
+pub async fn capture_list_entries(
+    capture: State<'_, CaptureManager>,
+    filter: CaptureListFilter,
+) -> Result<Vec<CaptureEntrySummary>, DesktopHostError> {
+    capture.list_entries(filter).await
+}
+
+#[tauri::command]
+pub async fn capture_get_entry_detail(
+    capture: State<'_, CaptureManager>,
+    id: String,
+) -> Result<Option<CaptureEntryDetail>, DesktopHostError> {
+    capture.get_entry_detail(&id).await
+}
+
+#[tauri::command]
+pub async fn capture_delete_entries(
+    capture: State<'_, CaptureManager>,
+    ids: Vec<String>,
+) -> Result<u64, DesktopHostError> {
+    capture.delete_entries(ids).await
+}
+
+#[tauri::command]
+pub async fn capture_delete_entries_by_host(
+    capture: State<'_, CaptureManager>,
+    host: String,
+) -> Result<u64, DesktopHostError> {
+    capture.delete_entries_by_host(&host).await
+}
+
+#[tauri::command]
+pub async fn capture_clear_entries(
+    capture: State<'_, CaptureManager>,
+) -> Result<u64, DesktopHostError> {
+    capture.clear_entries().await
+}
+
+#[tauri::command]
+pub async fn capture_replay_entry(
+    capture: State<'_, CaptureManager>,
+    entry_id: String,
+    skip_breakpoints: bool,
+) -> Result<CaptureEntryDetail, DesktopHostError> {
+    capture.replay_entry(&entry_id, skip_breakpoints).await
+}
+
+#[tauri::command]
+pub async fn capture_replay_advanced(
+    capture: State<'_, CaptureManager>,
+    req: ReplayAdvancedRequest,
+) -> Result<ReplayAdvancedReport, DesktopHostError> {
+    capture.replay_advanced(req).await
+}
+
+#[tauri::command]
+pub async fn capture_export_har(
+    capture: State<'_, CaptureManager>,
+    ids: Option<Vec<String>>,
+    filter: Option<CaptureListFilter>,
+    redact_sensitive: bool,
+) -> Result<String, DesktopHostError> {
+    capture.export_har(ids, filter, redact_sensitive).await
+}
+
+#[tauri::command]
+pub async fn capture_import_har(
+    capture: State<'_, CaptureManager>,
+    har_json: String,
+) -> Result<Vec<CaptureEntrySummary>, DesktopHostError> {
+    capture.import_har(&har_json).await
+}
+
+#[tauri::command]
+pub async fn capture_launch_browser(
+    capture: State<'_, CaptureManager>,
+) -> Result<String, DesktopHostError> {
+    capture.launch_capture_browser().await
+}
+
+#[tauri::command]
+pub async fn capture_launch_terminal(
+    capture: State<'_, CaptureManager>,
+) -> Result<String, DesktopHostError> {
+    capture.launch_capture_terminal().await
+}
+
+#[tauri::command]
+pub async fn capture_list_rewrite_rules(
+    capture: State<'_, CaptureManager>,
+) -> Result<Vec<crate::capture::types::CaptureRewriteRule>, DesktopHostError> {
+    Ok(capture.list_rewrite_rules())
+}
+
+#[tauri::command]
+pub async fn capture_save_rewrite_rule(
+    capture: State<'_, CaptureManager>,
+    rule: crate::capture::types::CaptureRewriteRule,
+) -> Result<Vec<crate::capture::types::CaptureRewriteRule>, DesktopHostError> {
+    capture.save_rewrite_rule(rule).await
+}
+
+#[tauri::command]
+pub async fn capture_delete_rewrite_rule(
+    capture: State<'_, CaptureManager>,
+    id: String,
+) -> Result<Vec<crate::capture::types::CaptureRewriteRule>, DesktopHostError> {
+    capture.delete_rewrite_rule(&id).await
+}
+
+#[tauri::command]
+pub fn capture_get_lan_info(
+    capture: State<'_, CaptureManager>,
+) -> Result<crate::capture::types::CaptureLanInfo, DesktopHostError> {
+    Ok(capture.get_lan_info())
 }
 
 #[cfg(test)]

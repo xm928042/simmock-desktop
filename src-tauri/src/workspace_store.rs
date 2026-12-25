@@ -16,13 +16,50 @@ use simmock_protocol::{
     GrpcMethodSpec, LoadPlanSpec, ProjectMeta, ProtocolKind, ScenarioSpec, ScenarioStepSpec,
     SimMockProjectEnvelope, WsFrameType, PROJECT_FORMAT,
 };
+use simmock_runner::error::sanitize_ascii;
 use simmock_runner::DEFAULT_MAX_RESPONSE_BYTES;
 
 use crate::error::DesktopHostError;
 use crate::watcher::SelfWriteTracker;
 
+/// Fallback directory name when both user-supplied workspace name and project code sanitize to empty.
+pub const DEFAULT_WORKSPACE_DIR_NAME: &str = "simmock-workspace";
+
 const REQUIRED_GITIGNORE_RULES: [&str; 3] = ["*.local.json", ".simmock-cache/", "*.secret"];
 const MAX_SLUG_LEN: usize = 80;
+
+/// Status returned when inspecting a candidate workspace directory without mutating disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceFolderInspectStatus {
+    /// Target directory does not exist yet or contains no root `simmock.project.json`.
+    EmptyOrNew,
+    /// Target directory contains a valid root `simmock.project.json`.
+    ExistingWorkspace,
+    /// Target directory contains a root `simmock.project.json` that is unreadable, unsafe, or invalid.
+    InvalidManifest,
+    /// Target path is not a directory (or is a broken/non-directory symlink).
+    NotDirectory,
+}
+
+/// Lightweight read-only probe result for a candidate workspace directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFolderInspection {
+    /// Classification of the inspected path.
+    pub status: WorkspaceFolderInspectStatus,
+    /// Canonical path (when available) or the requested path string.
+    pub resolved_path: String,
+    /// Project code extracted from `simmock.project.json` when `status == ExistingWorkspace`.
+    pub project_code: Option<String>,
+    /// Workspace display name extracted from `simmock.project.json` when `status == ExistingWorkspace`.
+    pub name: Option<String>,
+    /// Default mock port extracted from `simmock.project.json` when `status == ExistingWorkspace`.
+    pub default_port: Option<u16>,
+    /// Chinese diagnostic message when `status` is `InvalidManifest` or `NotDirectory`.
+    pub message_zh: Option<String>,
+    /// English diagnostic message when `status` is `InvalidManifest` or `NotDirectory`.
+    pub message_en: Option<String>,
+}
 
 /// Storage layout detected when loading a workspace directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +342,12 @@ struct ProjectManifestFile {
     directories: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProjectManifestHeader {
+    format: String,
+    project: ProjectMeta,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ApiFileSpec {
     protocol: ProtocolKind,
@@ -399,6 +442,492 @@ pub fn resolve_safe_workspace_path(root: &Path, rel: &str) -> Result<PathBuf, De
     let canonical_root = canonicalize_workspace_root(root)?;
     let clean_rel = validate_relative_path(rel)?;
     resolve_clean_relative_under_canonical_root(&canonical_root, &clean_rel, rel)
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_single_dir_name(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    let mut cleaned: String = out.trim_start().to_string();
+    while cleaned.ends_with(|c: char| c.is_whitespace() || c == '.') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        return None;
+    }
+    let mut truncated: String = cleaned.chars().take(MAX_SLUG_LEN).collect();
+    while truncated.ends_with(|c: char| c.is_whitespace() || c == '.') {
+        truncated.pop();
+    }
+    let final_name = truncated.trim_start();
+    if final_name.is_empty() || final_name.chars().all(|c| c == '.') {
+        return None;
+    }
+    if is_windows_reserved_device_name(final_name) {
+        Some(format!("{final_name}-workspace"))
+    } else {
+        Some(final_name.to_string())
+    }
+}
+
+/// Sanitizes a user-supplied workspace name (falling back to `project_code`, then
+/// [`DEFAULT_WORKSPACE_DIR_NAME`]) into a cross-platform safe single directory name.
+#[must_use]
+pub fn sanitize_workspace_dir_name(workspace_name: &str, project_code: &str) -> String {
+    sanitize_single_dir_name(workspace_name)
+        .or_else(|| sanitize_single_dir_name(project_code))
+        .unwrap_or_else(|| DEFAULT_WORKSPACE_DIR_NAME.to_string())
+}
+
+fn path_ends_with_dir_name(path: &Path, target_dir_name: &str) -> bool {
+    let mut last_normal = None;
+    for component in path.components() {
+        match component {
+            Component::Normal(seg) => last_normal = Some(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                last_normal = None;
+            }
+        }
+    }
+    last_normal
+        .and_then(|seg| seg.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(target_dir_name))
+}
+
+fn workspace_already_exists_error(dir: &Path) -> DesktopHostError {
+    let display = dir.display().to_string();
+    DesktopHostError::new(
+        "desktop.workspace_already_exists",
+        format!("目录 `{display}` 已存在 `simmock.project.json`，请改用打开工作区"),
+        format!(
+            "Directory `{}` already contains `simmock.project.json`; open it instead",
+            sanitize_ascii(&display)
+        ),
+    )
+}
+
+/// Resolves the target data directory for creating a new workspace from a parent location
+/// and user-supplied workspace name (`<selected>/<dir_name>`).
+///
+/// Reuses an existing uninitialized directory with the same name and avoids nesting when
+/// `selected_path` already ends with `dir_name` (ASCII case-insensitive).
+pub fn resolve_create_workspace_data_root(
+    selected_path: &Path,
+    workspace_name: &str,
+    project_code: &str,
+) -> Result<PathBuf, DesktopHostError> {
+    if selected_path.as_os_str().is_empty() {
+        return Err(invalid_workspace_path_error(
+            "工作区路径不能为空",
+            "Workspace path must not be empty",
+        ));
+    }
+
+    let dir_name = sanitize_workspace_dir_name(workspace_name, project_code);
+
+    match fs::symlink_metadata(selected_path) {
+        Ok(meta) => {
+            if !meta.is_dir() && !meta.file_type().is_symlink() {
+                let display = selected_path.display().to_string();
+                return Err(invalid_workspace_path_error(
+                    format!("工作区路径 `{display}` 不是目录"),
+                    format!("Workspace path `{}` is not a directory", sanitize_ascii(&display)),
+                ));
+            }
+
+            let canonical_selected = canonicalize_workspace_root(selected_path)?;
+            if canonical_selected.join("simmock.project.json").exists() {
+                return Err(workspace_already_exists_error(&canonical_selected));
+            }
+
+            if path_ends_with_dir_name(selected_path, &dir_name)
+                || path_ends_with_dir_name(&canonical_selected, &dir_name)
+            {
+                return Ok(canonical_selected);
+            }
+
+            let candidate = canonical_selected.join(&dir_name);
+            match fs::symlink_metadata(&candidate) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(candidate),
+                Err(err) => Err(DesktopHostError::io(
+                    format!("无法检查工作区目录 `{}`", candidate.display()),
+                    format!(
+                        "Failed to inspect workspace directory `{}`",
+                        sanitize_ascii(&candidate.display().to_string())
+                    ),
+                    err,
+                )),
+                Ok(child_meta) => {
+                    if child_meta.file_type().is_symlink() {
+                        let resolved =
+                            ensure_symlink_contained(&canonical_selected, &candidate, &dir_name)?;
+                        if resolved == canonical_selected || !resolved.is_dir() {
+                            return Err(invalid_workspace_path_error(
+                                format!(
+                                    "目标目录下 `{dir_name}` 符号链接无效（禁止自引用或指向非目录）"
+                                ),
+                                format!(
+                                    "Invalid `{}` symlink in target directory (self-reference or non-directory rejected)",
+                                    sanitize_ascii(&dir_name)
+                                ),
+                            ));
+                        }
+                        if resolved.join("simmock.project.json").exists() {
+                            return Err(workspace_already_exists_error(&resolved));
+                        }
+                        return Ok(resolved);
+                    }
+
+                    if !child_meta.is_dir() {
+                        return Err(invalid_workspace_path_error(
+                            format!(
+                                "目标目录下已存在非目录文件 `{dir_name}`，无法创建工作区目录"
+                            ),
+                            format!(
+                                "A non-directory file named `{}` already exists in target directory",
+                                sanitize_ascii(&dir_name)
+                            ),
+                        ));
+                    }
+
+                    if candidate.join("simmock.project.json").exists() {
+                        return Err(workspace_already_exists_error(&candidate));
+                    }
+
+                    Ok(candidate)
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if path_ends_with_dir_name(selected_path, &dir_name) {
+                Ok(selected_path.to_path_buf())
+            } else {
+                Ok(selected_path.join(&dir_name))
+            }
+        }
+        Err(err) => Err(DesktopHostError::io(
+            format!("无法检查目标目录 `{}`", selected_path.display()),
+            format!(
+                "Failed to inspect target directory `{}`",
+                sanitize_ascii(&selected_path.display().to_string())
+            ),
+            err,
+        )),
+    }
+}
+
+/// Resolves the actual workspace directory when opening a user-selected folder using the
+/// fixed `simmock.project.json` fingerprint file.
+///
+/// Opens `<selected>` directly when it contains `simmock.project.json`. Otherwise scans
+/// one level of direct children (skipping hidden entries and broken/escaping symlinks):
+/// auto-opens when exactly one child workspace is found, returns
+/// `desktop.workspace_selection_ambiguous` when multiple exist, or `desktop.not_found` when none exist.
+pub fn resolve_open_workspace_data_root(
+    selected_path: &Path,
+) -> Result<PathBuf, DesktopHostError> {
+    if !selected_path.exists() {
+        return Err(DesktopHostError::not_found(
+            format!("工作区目录 `{}`", selected_path.display()),
+            format!(
+                "Workspace directory `{}`",
+                sanitize_ascii(&selected_path.display().to_string())
+            ),
+        ));
+    }
+
+    let canonical_selected = canonicalize_workspace_root(selected_path)?;
+    if canonical_selected.join("simmock.project.json").exists() {
+        return Ok(canonical_selected);
+    }
+
+    let entries = fs::read_dir(&canonical_selected).map_err(|err| {
+        DesktopHostError::io(
+            format!("无法读取目录 `{}`", canonical_selected.display()),
+            format!(
+                "Failed to read directory `{}`",
+                sanitize_ascii(&canonical_selected.display().to_string())
+            ),
+            err,
+        )
+    })?;
+
+    let mut seen_paths = HashSet::new();
+    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            DesktopHostError::io(
+                format!("无法遍历目录 `{}`", canonical_selected.display()),
+                format!(
+                    "Failed to iterate directory `{}`",
+                    sanitize_ascii(&canonical_selected.display().to_string())
+                ),
+                err,
+            )
+        })?;
+        let file_name = entry.file_name();
+        let label = file_name.to_string_lossy().into_owned();
+        if label.starts_with('.') {
+            continue;
+        }
+
+        let entry_path = entry.path();
+        let meta = match fs::symlink_metadata(&entry_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+
+        let candidate_dir = if meta.file_type().is_symlink() {
+            match ensure_symlink_contained(&canonical_selected, &entry_path, &label) {
+                Ok(resolved)
+                    if resolved != canonical_selected
+                        && resolved.is_dir()
+                        && resolved.join("simmock.project.json").exists() =>
+                {
+                    resolved
+                }
+                _ => continue,
+            }
+        } else if meta.is_dir() && entry_path.join("simmock.project.json").exists() {
+            canonicalize_workspace_root(&entry_path)?
+        } else {
+            continue;
+        };
+
+        if seen_paths.insert(candidate_dir.clone()) {
+            matches.push((label, candidate_dir));
+        }
+    }
+
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+
+    match matches.len() {
+        1 => Ok(matches.remove(0).1),
+        0 => {
+            let display = canonical_selected.display().to_string();
+            Err(DesktopHostError::not_found(
+                format!(
+                    "工作区项目清单 `{display}/simmock.project.json`（一级子目录中也未发现包含 `simmock.project.json` 的工作区）"
+                ),
+                format!(
+                    "Workspace manifest `{}/simmock.project.json` (and no direct subdirectory contains `simmock.project.json`)",
+                    sanitize_ascii(&display)
+                ),
+            ))
+        }
+        _ => {
+            let names = matches
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let display = canonical_selected.display().to_string();
+            Err(DesktopHostError::new(
+                "desktop.workspace_selection_ambiguous",
+                format!(
+                    "目录 `{display}` 下存在多个 SimMock 工作区：{names}，请直接选择具体子工作区目录打开"
+                ),
+                format!(
+                    "Directory `{}` contains multiple SimMock workspaces: {}; please select a specific workspace folder to open",
+                    sanitize_ascii(&display),
+                    sanitize_ascii(&names)
+                ),
+            ))
+        }
+    }
+}
+
+fn read_project_manifest_header(
+    canonical_root: &Path,
+) -> Result<ProjectManifestHeader, DesktopHostError> {
+    let project_file = resolve_safe_workspace_path(canonical_root, "simmock.project.json")?;
+    if !project_file.is_file() {
+        return Err(invalid_workspace_path_error(
+            "工作区 `simmock.project.json` 不是普通文件",
+            "Workspace `simmock.project.json` is not a regular file",
+        ));
+    }
+
+    let raw_manifest = read_text_file_limited(&project_file, "simmock.project.json")?;
+    let raw_value: Value = serde_json::from_str(&raw_manifest).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.invalid_json",
+            format!("项目清单 `simmock.project.json` JSON 解析失败：{err}"),
+            format!("Failed to parse project manifest `simmock.project.json`: {err}"),
+        )
+    })?;
+    validate_no_smp_tokens_in_json(&raw_value, "simmock.project.json")?;
+    let header: ProjectManifestHeader = serde_json::from_value(raw_value).map_err(|err| {
+        DesktopHostError::new(
+            "desktop.invalid_json",
+            format!("项目清单 `simmock.project.json` 字段解析失败：{err}"),
+            format!("Failed to deserialize project manifest `simmock.project.json`: {err}"),
+        )
+    })?;
+    if header.format != PROJECT_FORMAT {
+        return Err(DesktopHostError::new(
+            "protocol.invalid_format",
+            format!(
+                "项目清单 format 非法：期望 `{PROJECT_FORMAT}`，实际为 `{}`",
+                header.format
+            ),
+            format!(
+                "Invalid project manifest format: expected `{PROJECT_FORMAT}`, got `{}`",
+                header.format
+            ),
+        ));
+    }
+    Ok(header)
+}
+
+/// Performs a strictly read-only probe on `folder_path` itself to check whether its root
+/// contains a `simmock.project.json` manifest (compatible with split and monolithic layouts).
+///
+/// Never creates files or directories, and never scans subdirectories so parent folders hosting
+/// multiple workspaces remain `EmptyOrNew`.
+pub fn inspect_workspace_folder(
+    folder_path: &Path,
+) -> Result<WorkspaceFolderInspection, DesktopHostError> {
+    if folder_path.as_os_str().is_empty() {
+        return Err(invalid_workspace_path_error(
+            "工作区路径不能为空",
+            "Workspace path must not be empty",
+        ));
+    }
+
+    let display = folder_path.display().to_string();
+    let meta = match fs::symlink_metadata(folder_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorkspaceFolderInspection {
+                status: WorkspaceFolderInspectStatus::EmptyOrNew,
+                resolved_path: display,
+                project_code: None,
+                name: None,
+                default_port: None,
+                message_zh: None,
+                message_en: None,
+            });
+        }
+        Err(err) => {
+            return Err(DesktopHostError::io(
+                format!("无法检查目标目录 `{display}`"),
+                format!("Failed to inspect target directory `{}`", sanitize_ascii(&display)),
+                err,
+            ));
+        }
+    };
+
+    if !meta.is_dir() && !meta.file_type().is_symlink() {
+        return Ok(WorkspaceFolderInspection {
+            status: WorkspaceFolderInspectStatus::NotDirectory,
+            resolved_path: display.clone(),
+            project_code: None,
+            name: None,
+            default_port: None,
+            message_zh: Some(format!("路径 `{display}` 不是目录，请选择有效的文件夹")),
+            message_en: Some(format!(
+                "Path `{}` is not a directory; please select a valid folder",
+                sanitize_ascii(&display)
+            )),
+        });
+    }
+
+    let canonical_root = match canonicalize_workspace_root(folder_path) {
+        Ok(path) => path,
+        Err(err) => {
+            return Ok(WorkspaceFolderInspection {
+                status: WorkspaceFolderInspectStatus::NotDirectory,
+                resolved_path: display,
+                project_code: None,
+                name: None,
+                default_port: None,
+                message_zh: Some(err.message_zh),
+                message_en: Some(err.message_en),
+            });
+        }
+    };
+
+    let resolved_path = canonical_root.to_string_lossy().into_owned();
+    let manifest_candidate = canonical_root.join("simmock.project.json");
+    match fs::symlink_metadata(&manifest_candidate) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(WorkspaceFolderInspection {
+            status: WorkspaceFolderInspectStatus::EmptyOrNew,
+            resolved_path,
+            project_code: None,
+            name: None,
+            default_port: None,
+            message_zh: None,
+            message_en: None,
+        }),
+        Err(err) => Err(DesktopHostError::io(
+            format!("无法检查项目清单 `{}`", manifest_candidate.display()),
+            format!(
+                "Failed to inspect project manifest `{}`",
+                sanitize_ascii(&manifest_candidate.display().to_string())
+            ),
+            err,
+        )),
+        Ok(_) => match read_project_manifest_header(&canonical_root) {
+            Ok(header) => Ok(WorkspaceFolderInspection {
+                status: WorkspaceFolderInspectStatus::ExistingWorkspace,
+                resolved_path,
+                project_code: Some(header.project.code),
+                name: Some(header.project.name),
+                default_port: Some(header.project.default_port),
+                message_zh: None,
+                message_en: None,
+            }),
+            Err(err) => Ok(WorkspaceFolderInspection {
+                status: WorkspaceFolderInspectStatus::InvalidManifest,
+                resolved_path,
+                project_code: None,
+                name: None,
+                default_port: None,
+                message_zh: Some(err.message_zh),
+                message_en: Some(err.message_en),
+            }),
+        },
+    }
 }
 
 /// Idempotently ensures required secret/cache ignore rules exist in `<root>/.gitignore`
@@ -4308,5 +4837,354 @@ mod tests {
         assert!(parsed.settings.follow_redirects);
         assert!(parsed.settings.auto_decompress);
         assert!(!parsed.settings.insecure_tls);
+    }
+
+    #[test]
+    fn sanitize_workspace_dir_name_handles_unicode_illegal_chars_and_reserved_names() {
+        assert_eq!(
+            sanitize_workspace_dir_name("Desktop-test", "desktop-test"),
+            "Desktop-test"
+        );
+        assert_eq!(
+            sanitize_workspace_dir_name("  订单服务. ", "order-service"),
+            "订单服务"
+        );
+        assert_eq!(
+            sanitize_workspace_dir_name("order/service:alpha*?", "order"),
+            "order-service-alpha--"
+        );
+        assert_eq!(sanitize_workspace_dir_name("..", "fallback-code"), "fallback-code");
+        assert_eq!(sanitize_workspace_dir_name("   ...  ", "   "), DEFAULT_WORKSPACE_DIR_NAME);
+        assert_eq!(sanitize_workspace_dir_name("CON", "c"), "CON-workspace");
+        assert_eq!(sanitize_workspace_dir_name("aux.txt", "a"), "aux.txt-workspace");
+        assert_eq!(sanitize_workspace_dir_name("lpt9", "l"), "lpt9-workspace");
+        assert_eq!(
+            sanitize_workspace_dir_name(&"a".repeat(120), "long").chars().count(),
+            MAX_SLUG_LEN
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_data_root_uses_workspace_name_and_fingerprint_indexing() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Plain existing parent directory -> `<parent>/<sanitized_name>`
+        let plain = temp.path().join("workspaces");
+        fs::create_dir_all(&plain).expect("mkdir plain");
+        let expected_plain = fs::canonicalize(&plain)
+            .expect("canon plain")
+            .join("Order Studio");
+        assert_eq!(
+            resolve_create_workspace_data_root(&plain, "Order Studio", "order-studio")
+                .expect("create named"),
+            expected_plain
+        );
+
+        // 2. Non-existent parent -> append once unless already ending with dir name
+        let missing = temp.path().join("future-parent");
+        assert_eq!(
+            resolve_create_workspace_data_root(&missing, "Billing", "billing")
+                .expect("create missing"),
+            missing.join("Billing")
+        );
+        let missing_named = missing.join("Billing");
+        assert_eq!(
+            resolve_create_workspace_data_root(&missing_named, "Billing", "billing")
+                .expect("create missing exact"),
+            missing_named
+        );
+
+        // 3. Selected dir itself already named matching workspace name -> no nesting
+        let exact_dir = temp.path().join("direct/Desktop-test");
+        fs::create_dir_all(&exact_dir).expect("mkdir exact_dir");
+        let canon_exact = fs::canonicalize(&exact_dir).expect("canon exact_dir");
+        assert_eq!(
+            resolve_create_workspace_data_root(&exact_dir, "Desktop-test", "desktop-test")
+                .expect("direct exact"),
+            canon_exact
+        );
+        assert_eq!(
+            resolve_create_workspace_data_root(&exact_dir.join("."), "desktop-test", "code")
+                .expect("case-insensitive trailing dot"),
+            canon_exact
+        );
+
+        // 4. Existing empty same-named subdir -> reused without nesting
+        let reuse_parent = temp.path().join("reuse-parent");
+        let reuse_child = reuse_parent.join("订单中心");
+        fs::create_dir_all(&reuse_child).expect("mkdir reuse_child");
+        assert_eq!(
+            resolve_create_workspace_data_root(&reuse_parent, "订单中心", "orders")
+                .expect("reuse empty"),
+            fs::canonicalize(&reuse_child).expect("canon reuse_child")
+        );
+
+        // 5. Single child workspace auto-opens from parent; duplicate create fails without overwrite
+        let single_parent = temp.path().join("single-parent");
+        let single_child = single_parent.join("Alpha App");
+        let project = create_default_project("alpha", "Alpha App", 9001);
+        save_workspace(&single_child, &project, None).expect("save alpha");
+        let canon_single = fs::canonicalize(&single_child).expect("canon single");
+
+        assert_eq!(
+            resolve_create_workspace_data_root(&single_parent, "Alpha App", "alpha")
+                .expect_err("duplicate create via parent must fail")
+                .code,
+            "desktop.workspace_already_exists"
+        );
+        assert_eq!(
+            resolve_create_workspace_data_root(&single_child, "Alpha App", "alpha")
+                .expect_err("duplicate create directly must fail")
+                .code,
+            "desktop.workspace_already_exists"
+        );
+        assert_eq!(
+            resolve_open_workspace_data_root(&single_parent).expect("open via single parent"),
+            canon_single
+        );
+        assert_eq!(
+            resolve_open_workspace_data_root(&single_child).expect("open directly"),
+            canon_single
+        );
+
+        // 6. Hidden `.hidden` folder with manifest is ignored by parent fingerprint scan
+        let hidden_child = single_parent.join(".hidden-ws");
+        save_workspace(&hidden_child, &project, None).expect("save hidden ws");
+        assert_eq!(
+            resolve_open_workspace_data_root(&single_parent)
+                .expect("hidden dir must be ignored during fingerprint scan"),
+            canon_single
+        );
+
+        // 7. Multiple child workspaces -> ambiguous error listing folder names
+        let beta_child = single_parent.join("Beta App");
+        save_workspace(&beta_child, &project, None).expect("save beta");
+        let ambig_err = resolve_open_workspace_data_root(&single_parent)
+            .expect_err("multiple children must report ambiguous");
+        assert_eq!(ambig_err.code, "desktop.workspace_selection_ambiguous");
+        assert!(ambig_err.message_zh.contains("Alpha App"));
+        assert!(ambig_err.message_zh.contains("Beta App"));
+
+        // 8. Existing non-directory file matching workspace name -> create rejected
+        let file_conflict_parent = temp.path().join("file-conflict");
+        fs::create_dir_all(&file_conflict_parent).expect("mkdir file_conflict_parent");
+        fs::write(file_conflict_parent.join("Payments"), b"not a dir").expect("write file");
+        assert_eq!(
+            resolve_create_workspace_data_root(&file_conflict_parent, "Payments", "pay")
+                .expect_err("file conflict must fail")
+                .code,
+            "desktop.invalid_workspace_path"
+        );
+
+        // 9. Empty path, non-directory selected path, uninitialized dir open
+        assert_eq!(
+            resolve_create_workspace_data_root(Path::new(""), "Foo", "foo")
+                .expect_err("empty create path")
+                .code,
+            "desktop.invalid_workspace_path"
+        );
+        let plain_file = temp.path().join("plain-file.txt");
+        fs::write(&plain_file, b"hi").expect("write plain file");
+        assert_eq!(
+            resolve_create_workspace_data_root(&plain_file, "Foo", "foo")
+                .expect_err("create on file")
+                .code,
+            "desktop.invalid_workspace_path"
+        );
+        assert_eq!(
+            resolve_open_workspace_data_root(&plain)
+                .expect_err("open empty parent")
+                .code,
+            "desktop.not_found"
+        );
+
+        // 10. Symlink security: create rejects escaping/self-loop; open skips escaping/broken links
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside-target");
+            save_workspace(&outside, &project, None).expect("save outside ws");
+
+            let escape_parent = temp.path().join("escape-parent");
+            fs::create_dir_all(&escape_parent).expect("mkdir escape_parent");
+            std::os::unix::fs::symlink(&outside, escape_parent.join("External"))
+                .expect("create escaping symlink");
+            std::os::unix::fs::symlink(
+                temp.path().join("nonexistent-target"),
+                escape_parent.join("Broken"),
+            )
+            .expect("create broken symlink");
+
+            assert_eq!(
+                resolve_create_workspace_data_root(&escape_parent, "External", "ext")
+                    .expect_err("create must reject escaping symlink")
+                    .code,
+                "desktop.invalid_workspace_path"
+            );
+            assert_eq!(
+                resolve_open_workspace_data_root(&escape_parent)
+                    .expect_err("open must skip escaping and broken symlinks")
+                    .code,
+                "desktop.not_found"
+            );
+
+            let self_parent = temp.path().join("self-parent");
+            fs::create_dir_all(&self_parent).expect("mkdir self_parent");
+            std::os::unix::fs::symlink(".", self_parent.join("LoopWs"))
+                .expect("create self-loop symlink");
+            assert_eq!(
+                resolve_create_workspace_data_root(&self_parent, "LoopWs", "loop")
+                    .expect_err("create must reject self-reference symlink")
+                    .code,
+                "desktop.invalid_workspace_path"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_workspace_folder_detects_manifests_and_rejects_invalid_targets() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Non-existent directory -> EmptyOrNew
+        let missing = temp.path().join("not-created-yet");
+        let missing_res = inspect_workspace_folder(&missing).expect("inspect missing");
+        assert_eq!(missing_res.status, WorkspaceFolderInspectStatus::EmptyOrNew);
+        assert_eq!(missing_res.resolved_path, missing.display().to_string());
+        assert!(missing_res.project_code.is_none());
+        assert!(!missing.exists());
+
+        // 2. Empty directory -> EmptyOrNew
+        let empty = temp.path().join("empty-dir");
+        fs::create_dir_all(&empty).expect("mkdir empty");
+        let empty_res = inspect_workspace_folder(&empty).expect("inspect empty");
+        assert_eq!(empty_res.status, WorkspaceFolderInspectStatus::EmptyOrNew);
+        assert_eq!(
+            PathBuf::from(&empty_res.resolved_path),
+            fs::canonicalize(&empty).expect("canon empty")
+        );
+
+        // 3. Parent directory with child workspace ONLY -> EmptyOrNew (must not scan children)
+        let parent = temp.path().join("parent-dir");
+        let split_child = parent.join("Order Center");
+        let split_project = create_default_project("order-center", "Order Center", 9123);
+        save_workspace(&split_child, &split_project, None).expect("save split workspace");
+        let parent_res = inspect_workspace_folder(&parent).expect("inspect parent");
+        assert_eq!(parent_res.status, WorkspaceFolderInspectStatus::EmptyOrNew);
+
+        // 4. Valid split workspace -> ExistingWorkspace with exact metadata
+        let split_res = inspect_workspace_folder(&split_child).expect("inspect split child");
+        assert_eq!(split_res.status, WorkspaceFolderInspectStatus::ExistingWorkspace);
+        assert_eq!(
+            PathBuf::from(&split_res.resolved_path),
+            fs::canonicalize(&split_child).expect("canon split child")
+        );
+        assert_eq!(split_res.project_code.as_deref(), Some("order-center"));
+        assert_eq!(split_res.name.as_deref(), Some("Order Center"));
+        assert_eq!(split_res.default_port, Some(9123));
+
+        // 5. Valid monolithic single-file workspace -> ExistingWorkspace
+        let mono_dir = temp.path().join("mono-ws");
+        fs::create_dir_all(&mono_dir).expect("mkdir mono");
+        let mono_project = create_default_project("mono-api", "Mono API", 9456);
+        let mono_json = serde_json::to_string_pretty(&mono_project).expect("serialize mono");
+        fs::write(mono_dir.join("simmock.project.json"), mono_json).expect("write mono");
+        let mono_res = inspect_workspace_folder(&mono_dir).expect("inspect mono");
+        assert_eq!(mono_res.status, WorkspaceFolderInspectStatus::ExistingWorkspace);
+        assert_eq!(mono_res.project_code.as_deref(), Some("mono-api"));
+        assert_eq!(mono_res.name.as_deref(), Some("Mono API"));
+        assert_eq!(mono_res.default_port, Some(9456));
+
+        // 6. Malformed JSON -> InvalidManifest
+        let bad_json_dir = temp.path().join("bad-json");
+        fs::create_dir_all(&bad_json_dir).expect("mkdir bad json");
+        fs::write(bad_json_dir.join("simmock.project.json"), "{broken").expect("write bad json");
+        let bad_json_res = inspect_workspace_folder(&bad_json_dir).expect("inspect bad json");
+        assert_eq!(bad_json_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+        assert!(bad_json_res.message_zh.is_some());
+        assert!(bad_json_res.message_en.is_some());
+
+        // 7. Wrong format -> InvalidManifest
+        let bad_fmt_dir = temp.path().join("bad-fmt");
+        fs::create_dir_all(&bad_fmt_dir).expect("mkdir bad fmt");
+        let mut wrong_fmt = serde_json::to_value(&split_project).expect("to value");
+        wrong_fmt["format"] = serde_json::Value::String("other-format".to_string());
+        fs::write(
+            bad_fmt_dir.join("simmock.project.json"),
+            serde_json::to_string(&wrong_fmt).expect("serialize wrong fmt"),
+        )
+        .expect("write wrong fmt");
+        let bad_fmt_res = inspect_workspace_folder(&bad_fmt_dir).expect("inspect bad fmt");
+        assert_eq!(bad_fmt_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+        assert!(bad_fmt_res.message_en.as_deref().unwrap_or("").contains("format"));
+
+        // 8. Contains smp_ token -> InvalidManifest
+        let token_dir = temp.path().join("token-leak");
+        fs::create_dir_all(&token_dir).expect("mkdir token");
+        let mut leaked = create_default_project("leak-code", "Leak", 9000);
+        leaked.project.description = "token smp_abcdef1234567890".to_string();
+        fs::write(
+            token_dir.join("simmock.project.json"),
+            serde_json::to_string(&leaked).expect("serialize leak"),
+        )
+        .expect("write leak");
+        let token_res = inspect_workspace_folder(&token_dir).expect("inspect token leak");
+        assert_eq!(token_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+        assert!(token_res.message_zh.is_some());
+        assert!(token_res.message_en.is_some());
+
+        // 9. simmock.project.json is a directory -> InvalidManifest
+        let manifest_is_dir = temp.path().join("manifest-is-dir");
+        fs::create_dir_all(manifest_is_dir.join("simmock.project.json"))
+            .expect("mkdir fake manifest");
+        let dir_manifest_res =
+            inspect_workspace_folder(&manifest_is_dir).expect("inspect dir manifest");
+        assert_eq!(dir_manifest_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+        assert!(dir_manifest_res.message_zh.is_some());
+        assert!(dir_manifest_res.message_en.is_some());
+
+        // 10. Plain file -> NotDirectory
+        let plain_file = temp.path().join("plain.txt");
+        fs::write(&plain_file, "hello").expect("write plain file");
+        let file_res = inspect_workspace_folder(&plain_file).expect("inspect plain file");
+        assert_eq!(file_res.status, WorkspaceFolderInspectStatus::NotDirectory);
+        assert!(file_res.message_zh.is_some());
+        assert!(file_res.message_en.is_some());
+
+        // 11. Symlink edge cases: escaping/dangling manifest -> InvalidManifest; dangling folder -> NotDirectory
+        #[cfg(unix)]
+        {
+            let escape_dir = temp.path().join("escape-manifest");
+            fs::create_dir_all(&escape_dir).expect("mkdir escape");
+            std::os::unix::fs::symlink(
+                split_child.join("simmock.project.json"),
+                escape_dir.join("simmock.project.json"),
+            )
+            .expect("symlink escaping manifest");
+            let escape_res = inspect_workspace_folder(&escape_dir).expect("inspect escape");
+            assert_eq!(escape_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+            assert!(escape_res.message_zh.is_some());
+            assert!(escape_res.message_en.is_some());
+
+            let dangling_manifest_dir = temp.path().join("dangling-manifest");
+            fs::create_dir_all(&dangling_manifest_dir).expect("mkdir dangling manifest dir");
+            std::os::unix::fs::symlink(
+                dangling_manifest_dir.join("missing.json"),
+                dangling_manifest_dir.join("simmock.project.json"),
+            )
+            .expect("symlink dangling manifest");
+            let dangling_res =
+                inspect_workspace_folder(&dangling_manifest_dir).expect("inspect dangling");
+            assert_eq!(dangling_res.status, WorkspaceFolderInspectStatus::InvalidManifest);
+            assert!(dangling_res.message_zh.is_some());
+            assert!(dangling_res.message_en.is_some());
+
+            let dangling_folder = temp.path().join("dangling-folder");
+            std::os::unix::fs::symlink(temp.path().join("nowhere"), &dangling_folder)
+                .expect("symlink dangling folder");
+            let dangling_folder_res =
+                inspect_workspace_folder(&dangling_folder).expect("inspect dangling folder");
+            assert_eq!(dangling_folder_res.status, WorkspaceFolderInspectStatus::NotDirectory);
+            assert!(dangling_folder_res.message_zh.is_some());
+            assert!(dangling_folder_res.message_en.is_some());
+        }
     }
 }

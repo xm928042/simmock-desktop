@@ -23,15 +23,17 @@
 ## 2. 目标与非目标（Scope & Non-Goals）
 
 ### 2.1 本期目标（Goals）
-- 构建分层**双撤销栈**架构：
+- 构建分层**三撤销栈**架构：
   1. **标签页级请求编辑栈（Per-Tab Undo/Redo）**：每个打开的接口调试 Tab 维护独立的历史栈（上限 `50` 步），覆盖 Params、Path Variables、Headers、disabledAutoHeaders、Auth、Body（类型 / 格式 / 文本 / Multipart / Urlencoded / Binary 路径）、Assertions、Extract Rules、Settings、GraphQL、gRPC、WebSocket 发送草稿，以及 URL / Method / Protocol 的全部修改（包含清空、删行、增行、勾选/取消、批量编辑、下拉切换与连续输入合并）。
   2. **工作区集合树结构栈（Workspace Tree Undo/Redo）**：维护工作区级集合树历史栈（上限 `50` 步），覆盖新增目录、新增子目录、新增接口、重命名目录/接口、复制目录/接口/根目录、移动/拖拽目录与接口、删除接口/目录/根目录请求；撤销/重做后自动同步落盘纯文本工作区并对齐已打开 Tab 状态。
+  3. **调试历史删除栈（Debug History Delete/Clear Undo/Redo）**：维护会话级调试历史删除栈（上限 `50` 步、总快照内存预算 `16 MiB` 且至少保留最新一条记录），覆盖左侧「历史」面板的单条删除（`handleDeleteHistory`）与工作区/全局清空（`handleClearHistory`）；采用**方案 A（会话级内存撤销栈 + 后端原子清空返回 / 批量恢复 / 批量按 ID 重删 IPC）**，零 SQLite 表结构变更。
 - 统一全局快捷键与可发现入口：`Cmd+Z` / `Ctrl+Z` 撤销，`Cmd+Shift+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 重做；命令面板（`Cmd/Ctrl+K`）新增「撤销」「重做」命令并动态展示即将操作的行为标签。
 - 完善的**快捷键焦点仲裁**：精准区分阻塞弹窗、Monaco 编辑器、正在本地输入的原生文本框与非输入焦点区（按钮/空白区/侧边栏/失焦后），做到「打字撤字符，操作撤状态」。
 - 清晰的轻量反馈：每次撤销/重做成功展示 2.5 秒自动消失的双语 Toast（如「已撤销：清空 Params」「已重做：重命名目录」）；落盘失败时回滚内存状态并弹出可操作错误提示。
 
 ### 2.2 明确非目标（Non-Goals）
-- **不撤销外部网络与进程副作用**：已发出的 HTTP / GraphQL / SSE / WebSocket / gRPC 真实请求、历史请求日志写入、压测任务执行以及远端 Server Sync 推送均不可撤回。
+- **不撤销外部网络与进程副作用**：已发出的 HTTP / GraphQL / SSE / WebSocket / gRPC 真实请求、发送请求时新写入的历史日志、压测任务执行以及远端 Server Sync 推送均不可撤回（但对已有调试历史条目的**单条删除与清空操作**在当前会话内支持撤销/重做）。
+- **不新增调试历史按天数自动过期清理**：`debug_history` 维持按桶（每个工作区与全局快速请求桶独立）最多保留最新 `500` 条的写入滚动裁剪策略，不增加按天数过期删除或后台定时清理任务。
 - **不撤销 OS 钥匙串凭据变更**：钥匙串中的环境密钥、数据源密码、AI Key 与同步 Token 的新增/修改/删除不进入内存撤销栈。
 - **不持久化撤销历史**：不将撤销栈写入纯文本工作区目录或应用私有 SQLite（WAL）；关闭应用、切换或关闭工作区时自动清空内存栈。
 - **不跨仓改动**：本期不涉及 `simmock-core` 共享内核契约与 `simmock-server` 服务端。
@@ -90,6 +92,7 @@ flowchart TD
 | `FR-08` | 反馈提示与可见入口 | 1. 撤销或重做成功时展示轻量双语 Toast（约 `2.5s` 自动消失，新消息替换旧消息避免堆叠），文案格式：`已撤销：{actionLabel}` / `已重做：{actionLabel}`（英文：`Undone: {actionLabel}` / `Redone: {actionLabel}`）；<br>2. 命令面板（`Cmd/Ctrl+K`）新增「撤销」「重做」条目，副标题显示当前可撤销/可重做的具体操作名称，无历史时置灰禁用；<br>3. 快捷键提示同步补充至设置页快捷键列表（若已有）与用户手册。 |
 | `FR-09` | 生命周期清理 | 1. 关闭某个 Tab 时，同步销毁该 Tab 的编辑撤销栈与待封口合并计时器，防止内存泄漏；<br>2. 切换或关闭工作区时，清空工作区集合树栈及全部已关闭 Tab 栈；<br>3. 用户确认应用「外部工作区文件重载」后，清空集合树栈（及被重载覆盖的干净 Tab 编辑栈），防止陈旧快照覆盖磁盘最新内容。 |
 | `FR-10` | 异步并发串行锁 | 集合树撤销/重做涉及磁盘文件读写时，维护 `treeUndoBusy` 互斥状态：落盘进行期间新触发的集合树撤销/重做请求按顺序串行排队或忽略多余重复按键（避免快速连按 `Ctrl+Z` 造成文件写入竞态）；内存回放前保存当前栈状态，若宿主写盘失败则完整回滚内存与栈指针，确保内存与磁盘一致。 |
+| `FR-11` | 调试历史删除/清空撤销与重做（方案 A） | 1. **原子清空与捕获**：清空调试历史调用 `debug_history_clear_returning`，在单个 SQLite 写事务内先按 `workspace_id` 条件（`Some("")` 仅 `IS NULL`、`Some(id)` 仅该工作区、`None` 全量）`SELECT`（按 `created_at_utc DESC, id DESC`）再 `DELETE` 并返回完整被删记录列表（即使超过前端列表 `200` 条显示上限也能完整撤回）；<br>2. **原位恢复与重做保护**：撤销调用 `debug_history_restore` 在写事务内 `INSERT OR REPLACE` 原样插回完整记录（保留原 `id` 与 `created_at_utc`，不触发 500 条滚动裁剪，确保撤销后可见）；重做调用 `debug_history_delete_batch(ids)` 仅按原被删 ID 列表分批删除（严禁再次调用 `clear_debug_history`），避免误删撤销后新发送的请求历史；<br>3. **三栈路由与生命周期**：当焦点位于 `.collection-sidebar[data-sidebar-view="history"]` 时优先路由至调试历史栈；位于集合视图优先集合树栈；其他焦点区（含确认弹窗关闭后）按全局单调递增 `seq` 路由（撤销选最大 `seq`，重做选最小 `seq`）。支持无工作区快速请求模式（`workspace_id = null`），切换工作区或关闭应用时清空内存栈；<br>4. **并发互斥与回滚**：维护 `historyUndoBusy` 状态与 `debugHistoryRevision` 通知计数器，失败时完整回滚栈指针并展示双语危险 Toast；成功后触发历史列表自动刷新。单条删除与清空确认弹窗文案更新为提示当前会话可通过 `{shortcut}` 撤销恢复。 |
 
 ### 4.1 桌面端交互规格（`simmock-desktop`，类 Postman 布局）
 - **入口位置**：
@@ -123,7 +126,9 @@ flowchart TD
   - `frontend/src/stores/debug.ts`：导出可编辑状态快照读取与无副作用回放方法（保留运行态响应结果与活跃连接）；
   - `frontend/src/stores/requests.ts`：在全部集合树变更入口接入前后快照记录，并暴露受控回放 + 写盘同步方法（抑制内部写盘引发的外部变更弹窗）；
   - `frontend/src/stores/tabs.ts` 与 `frontend/src/App.vue`：关闭 Tab/切换工作区时清理对应栈，并在 `handleGlobalKeyDown` 接入统一焦点仲裁与撤销/重做路由；
-  - `frontend/src/components/api/*.vue`（`KvTableEditor`、`ProtocolBodyEditor`、`HeadersEditor`、`AssertionsEditor`、`ExtractRulesEditor`、`AuthEditor`、`RequestSettingsEditor`、`ApiWorkbenchPane`）：为「清空」等离散动作标注精准操作标签，为输入框失焦触发合并封口。
+  - `frontend/src/components/api/*.vue`（`KvTableEditor`、`ProtocolBodyEditor`、`HeadersEditor`、`AssertionsEditor`、`ExtractRulesEditor`、`AuthEditor`、`RequestSettingsEditor`、`ApiWorkbenchPane`）：为「清空」等离散动作标注精准操作标签，为输入框失焦触发合并封口；
+  - `frontend/src/components/workbench/RequestCollectionSidebar.vue`：根 `<aside>` 暴露 `data-sidebar-view`，在单条删除/清空调试历史成功后记录到 `undoHistory`，并监听 `debugHistoryRevision` 自动刷新列表；
+  - `src-tauri/src/runtime_db.rs`、`host_runtime.rs`、`commands.rs`、`lib.rs`：新增 `debug_history_clear_returning`、`debug_history_restore`、`debug_history_delete_batch` 三个 Tauri IPC 命令（复用现有 `debug_history` 表，零 DDL 变更），原 `clear_debug_history` 复用 `clear_debug_history_returning`。
 - **存储与凭据**：
   - 纯文本工作区目录结构保持不变；
   - 应用私有 SQLite (WAL) 无表结构变动；
@@ -147,6 +152,10 @@ flowchart TD
 | **外部文件冲突** | 用户在外部编辑器修改并触发重载确认 | 应用外部重载后自动清空集合树栈，避免陈旧快照覆盖外部最新内容；若撤销某接口时发现工作区已被切换，直接放弃回放并提示 |
 | **超大请求体内存保护** | 单次 `bodyText`（或其他文本字段）超过 `512 KB` | 自动限制该 Tab 撤销栈容量降级为最多 `5` 步（或跳过超限字段快照并弹出非阻塞提示），防止长时间编辑导致内存膨胀 |
 | **保存基线与 Dirty 态** | 已保存接口修改后按 `Ctrl+Z` 回到与磁盘完全一致的内容 | 自动重算 baseline 并复位 `isDirty = false`，关闭 Tab 时不再弹出无意义的「未保存」确认 |
+| **历史清空后新增记录再重做** | 清空历史 → 按 `Ctrl+Z` 恢复 → 发送新请求产生新历史 → 再按重做 | 重做通过 `debug_history_delete_batch` 仅删除先前被清空的 ID 列表，完整保留撤销后新产生的历史记录 |
+| **历史写库失败回滚** | `debug_history_restore` 或 `debug_history_delete_batch` 调用失败 | 立即回滚调试历史撤销栈指针，展示双语错误 Toast（`undo.historyPersistFailed` / `undo.historyRedoPersistFailed`） |
+| **历史快照超大内存保护** | 多次清空大批量历史记录导致总快照估算超过 `16 MiB` | 按 FIFO 淘汰较早的删除快照，但始终保留最新一条记录确保最近一次误删可撤回 |
+| **快速请求无工作区模式** | `activeWorkspaceId === null` 时删除/清空全局历史桶 | 历史撤销栈同样按 `scopeWorkspaceId === null` 正常入栈、撤销与重做 |
 | **Tab 已关闭后的树撤销** | 删除接口（其 Tab 被关闭）后按 `Ctrl+Z` 撤回删除 | 在集合树与磁盘完整恢复该接口，保留用户自选是否手动点击重新打开 Tab（见第 9 节待决问题） |
 
 ---
@@ -160,7 +169,7 @@ flowchart TD
 - **权限与 RBAC 矩阵**：本期仅涉及 `simmock-desktop` 本地工作台，不涉及服务端 RBAC 矩阵变更。
 - **出站与防自循环安全**：撤销/重做纯属本地状态与工作区文件操作，不触发任何网络出站请求，不改变 `DesktopLocalPolicy` 行为。
 - **性能与资源护栏**：
-  - 单 Tab 编辑栈上限 `50` 步，集合树栈上限 `50` 步；
+  - 单 Tab 编辑栈上限 `50` 步，集合树栈上限 `50` 步，调试历史删除栈上限 `50` 步且总快照估算上限 `16 MiB`（超限时按 FIFO 淘汰旧记录，至少保留最新 `1` 步）；
   - 单条文本快照超 `512 KB` 时触发容量降级保护（避免高内存占用）；
   - 内存回放耗时目标 `< 16ms`（单帧内完成）；
   - 仅在集合树撤销/重做时触发串行磁盘同步，普通 Tab 编辑撤销纯内存执行（不额外频繁读写磁盘）。
@@ -178,7 +187,10 @@ flowchart TD
   - [ ] 焦点仲裁纯函数（IME 组合态、阻塞弹窗、Monaco、活跃本地输入文本框、失焦/按钮/空白区/侧边栏）；
   - [ ] Tab 快照回放严格保留运行态结果（`httpResult`、`running`、`wsStatus`、`sseEvents` 不受影响）并正确复位 `isDirty`；
   - [ ] 集合树快照回放覆盖新增/重命名/移动/复制/删除目录与接口，并模拟写盘失败时的完整回滚；
-  - [ ] 超大文本（`> 512 KB`）降级保护与关闭 Tab / 切换工作区栈清理。
+  - [ ] 超大文本（`> 512 KB`）降级保护与关闭 Tab / 切换工作区栈清理；
+  - [ ] 三栈 `resolveUndoRoute`（侧边栏历史视图优先、集合视图优先、全局 `seq` 仲裁）与 `trimUndoStackByBytes`（至少保留最新 1 条）；
+  - [ ] 调试历史单删/清空原子返回、恢复保留原 `id`/`created_at_utc`、重做按 ID 批量删除不误伤新记录、IPC 失败回滚及无工作区模式支持；
+  - [ ] `runtime_db.rs` 单元测试 `debug_history_clear_returning_restore_and_batch_delete_preserve_new_rows` 与 `host-client.test.mts` 74 命令契约校验。
 - **端到端验收清单**：
   - [ ] 在 Params / Headers / Body(Multipart / Urlencoded / Raw) / Assertions / Extract 中点击「清空」后按 `Cmd/Ctrl+Z` 完整恢复并弹出 Toast，按重做键再次清空；
   - [ ] 修改 URL / Method / Protocol / Auth / 批量编辑后按 `Cmd/Ctrl+Z` 只撤回当前活跃 Tab，不串台到其他 Tab，且响应结果不丢失；

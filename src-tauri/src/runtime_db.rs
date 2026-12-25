@@ -374,6 +374,12 @@ impl RuntimeDb {
         Ok(db)
     }
 
+    /// Returns a shared handle to the underlying SQLite connection pool.
+    #[must_use]
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     async fn init_tables(&self) -> Result<(), DesktopHostError> {
         const DDL_STATEMENTS: [&str; 11] = [
             "CREATE TABLE IF NOT EXISTS workspaces (
@@ -713,6 +719,48 @@ impl RuntimeDb {
         .map_err(|err| db_error("查询工作区列表失败", "Failed to list workspaces", err))?;
 
         rows.into_iter().map(parse_workspace_row).collect()
+    }
+
+    /// Permanently removes a workspace record from SQLite (cascading `search_index`,
+    /// `request_logs`, `example_versions`, and `load_reports`) and clears its scoped
+    /// `debug_history` rows while preserving global (`workspace_id IS NULL`) and other
+    /// workspaces' history. Never touches files on disk.
+    pub async fn delete_workspace(&self, workspace_id: &str) -> Result<bool, DesktopHostError> {
+        let id = require_non_empty(workspace_id, "工作区 ID", "workspace id")?;
+        let mut tx = self
+            .begin_write_tx(
+                "开启删除工作区事务失败",
+                "Failed to begin delete workspace transaction",
+            )
+            .await?;
+
+        sqlx::query("DELETE FROM debug_history WHERE workspace_id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "清理工作区调试历史失败",
+                    "Failed to delete workspace debug history",
+                    err,
+                )
+            })?;
+
+        let del_res = sqlx::query("DELETE FROM workspaces WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| db_error("删除工作区记录失败", "Failed to delete workspace", err))?;
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交删除工作区事务失败",
+                "Failed to commit delete workspace transaction",
+                err,
+            )
+        })?;
+
+        Ok(del_res.rows_affected() > 0)
     }
 
     /// Updates only the project manifest metadata (`project_code`, `name`, `updated_at`) for an
@@ -2728,24 +2776,7 @@ impl RuntimeDb {
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push(DebugHistoryRecord {
-                id: row.try_get("id").map_err(column_error)?,
-                workspace_id: row.try_get("workspace_id").map_err(column_error)?,
-                protocol: row.try_get("protocol").map_err(column_error)?,
-                method: row.try_get("method").map_err(column_error)?,
-                url: row.try_get("url").map_err(column_error)?,
-                status_code: row.try_get("status_code").map_err(column_error)?,
-                latency_ms: row.try_get("latency_ms").map_err(column_error)?,
-                response_size_bytes: row.try_get("response_size_bytes").map_err(column_error)?,
-                request_snapshot_json: row
-                    .try_get("request_snapshot_json")
-                    .map_err(column_error)?,
-                response_snapshot_json: row
-                    .try_get("response_snapshot_json")
-                    .map_err(column_error)?,
-                error_json: row.try_get("error_json").map_err(column_error)?,
-                created_at_utc: row.try_get("created_at_utc").map_err(column_error)?,
-            });
+            out.push(decode_debug_history_row(&row)?);
         }
         Ok(out)
     }
@@ -2771,32 +2802,235 @@ impl RuntimeDb {
         &self,
         workspace_id: Option<&str>,
     ) -> Result<u64, DesktopHostError> {
-        let res = if let Some(ws_id) = workspace_id {
-            let trimmed = ws_id.trim();
-            if trimmed.is_empty() {
-                sqlx::query("DELETE FROM debug_history WHERE workspace_id IS NULL")
-                    .execute(&self.pool)
-                    .await
-            } else {
-                sqlx::query("DELETE FROM debug_history WHERE workspace_id = ?")
-                    .bind(trimmed)
-                    .execute(&self.pool)
-                    .await
+        self.clear_debug_history_returning(workspace_id)
+            .await
+            .map(|rows| rows.len() as u64)
+    }
+
+    /// Atomically captures and deletes debug history for the specified workspace bucket
+    /// (`Some("")` clears only `workspace_id IS NULL`; `None` clears all buckets).
+    pub async fn clear_debug_history_returning(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<DebugHistoryRecord>, DesktopHostError> {
+        let mut tx = self
+            .begin_write_tx(
+                "开启清空调试历史事务失败",
+                "Failed to begin clear debug history transaction",
+            )
+            .await?;
+
+        let filter = match workspace_id {
+            Some(ws_id) => {
+                let trimmed = ws_id.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    Some(Some(trimmed))
+                }
             }
-        } else {
-            sqlx::query("DELETE FROM debug_history")
-                .execute(&self.pool)
-                .await
+            None => None,
+        };
+
+        let mut select_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+            "SELECT id, workspace_id, protocol, method, url, status_code, latency_ms,
+                    response_size_bytes, request_snapshot_json, response_snapshot_json,
+                    error_json, created_at_utc
+             FROM debug_history",
+        );
+        match filter {
+            Some(None) => {
+                select_qb.push(" WHERE workspace_id IS NULL");
+            }
+            Some(Some(ws)) => {
+                select_qb.push(" WHERE workspace_id = ").push_bind(ws);
+            }
+            None => {}
         }
-        .map_err(|err| {
+        select_qb.push(" ORDER BY created_at_utc DESC, id DESC");
+
+        let rows = select_qb
+            .build()
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "读取待清空调试历史失败",
+                    "Failed to read debug history before clear",
+                    err,
+                )
+            })?;
+
+        let mut captured = Vec::with_capacity(rows.len());
+        for row in rows {
+            captured.push(decode_debug_history_row(&row)?);
+        }
+
+        let mut delete_qb: QueryBuilder<'_, Sqlite> =
+            QueryBuilder::new("DELETE FROM debug_history");
+        match filter {
+            Some(None) => {
+                delete_qb.push(" WHERE workspace_id IS NULL");
+            }
+            Some(Some(ws)) => {
+                delete_qb.push(" WHERE workspace_id = ").push_bind(ws);
+            }
+            None => {}
+        }
+        delete_qb.build().execute(&mut *tx).await.map_err(|err| {
             db_error(
                 "清空调试历史失败",
                 "Failed to clear debug history",
                 err,
             )
         })?;
-        Ok(res.rows_affected())
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交清空调试历史事务失败",
+                "Failed to commit clear debug history transaction",
+                err,
+            )
+        })?;
+        Ok(captured)
     }
+
+    /// Restores debug history records verbatim without triggering the 500-row rolling cap prune.
+    pub async fn restore_debug_history(
+        &self,
+        records: &[DebugHistoryRecord],
+    ) -> Result<usize, DesktopHostError> {
+        let valid: Vec<&DebugHistoryRecord> = records
+            .iter()
+            .filter(|rec| !rec.id.trim().is_empty())
+            .collect();
+        if valid.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启恢复调试历史事务失败",
+                "Failed to begin restore debug history transaction",
+            )
+            .await?;
+
+        for record in &valid {
+            sqlx::query(
+                "INSERT OR REPLACE INTO debug_history (
+                    id, workspace_id, protocol, method, url, status_code, latency_ms,
+                    response_size_bytes, request_snapshot_json, response_snapshot_json,
+                    error_json, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&record.id)
+            .bind(&record.workspace_id)
+            .bind(&record.protocol)
+            .bind(&record.method)
+            .bind(&record.url)
+            .bind(record.status_code)
+            .bind(record.latency_ms)
+            .bind(record.response_size_bytes)
+            .bind(&record.request_snapshot_json)
+            .bind(&record.response_snapshot_json)
+            .bind(&record.error_json)
+            .bind(&record.created_at_utc)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                db_error(
+                    "恢复调试历史失败",
+                    "Failed to restore debug history record",
+                    err,
+                )
+            })?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交恢复调试历史事务失败",
+                "Failed to commit restore debug history transaction",
+                err,
+            )
+        })?;
+        Ok(valid.len())
+    }
+
+    /// Deletes a specific batch of debug history records by ID (safe for Redo after new inserts).
+    pub async fn delete_debug_history_batch(
+        &self,
+        ids: &[String],
+    ) -> Result<u64, DesktopHostError> {
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        let mut unique_ids = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                unique_ids.push(trimmed);
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tx = self
+            .begin_write_tx(
+                "开启批量删除调试历史事务失败",
+                "Failed to begin batch delete debug history transaction",
+            )
+            .await?;
+
+        let mut deleted = 0u64;
+        for chunk in unique_ids.chunks(400) {
+            let mut qb: QueryBuilder<'_, Sqlite> =
+                QueryBuilder::new("DELETE FROM debug_history WHERE id IN (");
+            let mut separated = qb.separated(", ");
+            for id in chunk {
+                separated.push_bind(*id);
+            }
+            separated.push_unseparated(")");
+            let res = qb.build().execute(&mut *tx).await.map_err(|err| {
+                db_error(
+                    "批量删除调试历史失败",
+                    "Failed to batch delete debug history records",
+                    err,
+                )
+            })?;
+            deleted = deleted.saturating_add(res.rows_affected());
+        }
+
+        tx.commit().await.map_err(|err| {
+            db_error(
+                "提交批量删除调试历史事务失败",
+                "Failed to commit batch delete debug history transaction",
+                err,
+            )
+        })?;
+        Ok(deleted)
+    }
+}
+
+fn decode_debug_history_row(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<DebugHistoryRecord, DesktopHostError> {
+    Ok(DebugHistoryRecord {
+        id: row.try_get("id").map_err(column_error)?,
+        workspace_id: row.try_get("workspace_id").map_err(column_error)?,
+        protocol: row.try_get("protocol").map_err(column_error)?,
+        method: row.try_get("method").map_err(column_error)?,
+        url: row.try_get("url").map_err(column_error)?,
+        status_code: row.try_get("status_code").map_err(column_error)?,
+        latency_ms: row.try_get("latency_ms").map_err(column_error)?,
+        response_size_bytes: row.try_get("response_size_bytes").map_err(column_error)?,
+        request_snapshot_json: row
+            .try_get("request_snapshot_json")
+            .map_err(column_error)?,
+        response_snapshot_json: row
+            .try_get("response_snapshot_json")
+            .map_err(column_error)?,
+        error_json: row.try_get("error_json").map_err(column_error)?,
+        created_at_utc: row.try_get("created_at_utc").map_err(column_error)?,
+    })
 }
 
 #[cfg(test)]
@@ -3281,6 +3515,81 @@ mod tests {
                 .expect("count child table rows");
             assert_eq!(count, 0, "table `{table}` must be empty after cascade delete");
         }
+    }
+
+    #[tokio::test]
+    async fn delete_workspace_cascades_cleans_debug_history_and_is_idempotent() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        db.upsert_workspace(&sample_workspace("ws-del", "/tmp/simmock/del"))
+            .await
+            .expect("upsert ws-del");
+        db.upsert_workspace(&sample_workspace("ws-keep", "/tmp/simmock/keep"))
+            .await
+            .expect("upsert ws-keep");
+
+        let make_hist = |id: &str, ws_id: Option<&str>| DebugHistoryRecord {
+            id: id.to_string(),
+            workspace_id: ws_id.map(str::to_string),
+            protocol: "http".to_string(),
+            method: "GET".to_string(),
+            url: "http://127.0.0.1:9000/ping".to_string(),
+            status_code: Some(200),
+            latency_ms: Some(1.5),
+            response_size_bytes: Some(2),
+            request_snapshot_json: "{}".to_string(),
+            response_snapshot_json: "{}".to_string(),
+            error_json: None,
+            created_at_utc: "2026-12-24T00:00:00Z".to_string(),
+        };
+
+        db.insert_debug_history(&make_hist("h-del", Some("ws-del")))
+            .await
+            .expect("insert ws-del debug history");
+        db.insert_debug_history(&make_hist("h-keep", Some("ws-keep")))
+            .await
+            .expect("insert ws-keep debug history");
+        db.insert_debug_history(&make_hist("h-global", None))
+            .await
+            .expect("insert global debug history");
+
+        db.rebuild_search_index_with_requests("ws-del", &sample_project(), &[])
+            .await
+            .expect("index ws-del");
+        db.rebuild_search_index_with_requests("ws-keep", &sample_project(), &[])
+            .await
+            .expect("index ws-keep");
+
+        assert!(db.delete_workspace("ws-del").await.expect("first delete"));
+        assert!(!db.delete_workspace("ws-del").await.expect("second delete"));
+
+        let listed = db.list_workspaces().await.expect("list workspaces");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "ws-keep");
+
+        let del_idx_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM search_index WHERE workspace_id = 'ws-del'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count deleted index");
+        assert_eq!(del_idx_count, 0);
+
+        let keep_idx_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM search_index WHERE workspace_id = 'ws-keep'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count kept index");
+        assert!(keep_idx_count > 0);
+
+        let hist_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM debug_history ORDER BY id ASC")
+                .fetch_all(&db.pool)
+                .await
+                .expect("query remaining debug history");
+        assert_eq!(hist_ids, vec!["h-global".to_string(), "h-keep".to_string()]);
     }
 
     #[tokio::test]
@@ -4185,5 +4494,221 @@ mod tests {
         assert_eq!(capped.len(), 500);
         assert_eq!(capped[0].id, "cap-0504");
         assert_eq!(capped[499].id, "cap-0005");
+    }
+
+    #[tokio::test]
+    async fn debug_history_clear_returning_restore_and_batch_delete_preserve_new_rows() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let db = RuntimeDb::open(&tmp.path().join("runtime.db"))
+            .await
+            .expect("open db");
+
+        let make_rec = |id: &str, ws: Option<&str>, method: &str, url: &str, ts: &str| {
+            DebugHistoryRecord {
+                id: id.to_string(),
+                workspace_id: ws.map(str::to_string),
+                protocol: "http".to_string(),
+                method: method.to_string(),
+                url: url.to_string(),
+                status_code: Some(200),
+                latency_ms: Some(15.0),
+                response_size_bytes: Some(64),
+                request_snapshot_json: format!(r#"{{"url":"{url}"}}"#),
+                response_snapshot_json: r#"{"ok":true}"#.to_string(),
+                error_json: None,
+                created_at_utc: ts.to_string(),
+            }
+        };
+
+        db.insert_debug_history(&make_rec(
+            "a-1",
+            Some("ws-a"),
+            "GET",
+            "https://a.example.com/1",
+            "2026-12-22T01:00:00Z",
+        ))
+        .await
+        .expect("insert a-1");
+        db.insert_debug_history(&make_rec(
+            "a-2",
+            Some("ws-a"),
+            "POST",
+            "https://a.example.com/2",
+            "2026-12-22T02:00:00Z",
+        ))
+        .await
+        .expect("insert a-2");
+        db.insert_debug_history(&make_rec(
+            "b-1",
+            Some("ws-b"),
+            "GET",
+            "https://b.example.com/1",
+            "2026-12-22T01:30:00Z",
+        ))
+        .await
+        .expect("insert b-1");
+        db.insert_debug_history(&make_rec(
+            "q-1",
+            None,
+            "DELETE",
+            "https://q.example.com/1",
+            "2026-12-22T03:00:00Z",
+        ))
+        .await
+        .expect("insert q-1");
+
+        // Clearing ws-a returns ws-a rows newest-first and leaves ws-b and global untouched.
+        let cleared_a = db
+            .clear_debug_history_returning(Some("ws-a"))
+            .await
+            .expect("clear ws-a returning");
+        assert_eq!(cleared_a.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a-2", "a-1"]);
+        assert_eq!(
+            db.query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-a".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("query ws-a empty")
+            .len(),
+            0
+        );
+        assert_eq!(
+            db.query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-b".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("query ws-b intact")
+            .len(),
+            1
+        );
+        assert_eq!(
+            db.query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some(String::new()),
+                ..Default::default()
+            })
+            .await
+            .expect("query quick intact")
+            .len(),
+            1
+        );
+
+        // Insert a brand-new row after clear.
+        db.insert_debug_history(&make_rec(
+            "a-new",
+            Some("ws-a"),
+            "PUT",
+            "https://a.example.com/new",
+            "2026-12-22T04:00:00Z",
+        ))
+        .await
+        .expect("insert a-new");
+
+        // Restoring cleared rows brings back original ids, timestamps, and snapshots alongside a-new.
+        let restored = db
+            .restore_debug_history(&cleared_a)
+            .await
+            .expect("restore ws-a");
+        assert_eq!(restored, 2);
+        let after_restore = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-a".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("query ws-a after restore");
+        assert_eq!(
+            after_restore.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a-new", "a-2", "a-1"]
+        );
+        assert_eq!(after_restore[1].created_at_utc, "2026-12-22T02:00:00Z");
+        assert_eq!(
+            after_restore[1].request_snapshot_json,
+            r#"{"url":"https://a.example.com/2"}"#
+        );
+
+        // Batch delete (Redo) removes only restored IDs and preserves a-new.
+        let cleared_ids: Vec<String> = cleared_a.iter().map(|r| r.id.clone()).collect();
+        let batch_deleted = db
+            .delete_debug_history_batch(&cleared_ids)
+            .await
+            .expect("batch delete ws-a");
+        assert_eq!(batch_deleted, 2);
+        let after_redo = db
+            .query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-a".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("query ws-a after redo");
+        assert_eq!(
+            after_redo.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a-new"]
+        );
+
+        // Empty and blank-only inputs return 0 cleanly.
+        assert_eq!(db.restore_debug_history(&[]).await.expect("restore empty"), 0);
+        assert_eq!(
+            db.restore_debug_history(&[make_rec(
+                "   ",
+                Some("ws-a"),
+                "GET",
+                "https://blank.example.com",
+                "2026-12-22T05:00:00Z",
+            )])
+            .await
+            .expect("restore blank id"),
+            0
+        );
+        assert_eq!(
+            db.delete_debug_history_batch(&[])
+                .await
+                .expect("batch delete empty"),
+            0
+        );
+        assert_eq!(
+            db.delete_debug_history_batch(&["  ".to_string(), "".to_string()])
+                .await
+                .expect("batch delete blank"),
+            0
+        );
+
+        // Some("") clears only workspace_id IS NULL bucket.
+        let cleared_quick = db
+            .clear_debug_history_returning(Some(""))
+            .await
+            .expect("clear quick bucket");
+        assert_eq!(
+            cleared_quick.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["q-1"]
+        );
+        assert_eq!(
+            db.query_debug_history(&DebugHistoryQuery {
+                workspace_id: Some("ws-b".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("ws-b still intact")
+            .len(),
+            1
+        );
+
+        // None clears all remaining buckets.
+        let cleared_all = db
+            .clear_debug_history_returning(None)
+            .await
+            .expect("clear all buckets");
+        assert_eq!(
+            cleared_all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a-new", "b-1"]
+        );
+        assert_eq!(
+            db.query_debug_history(&DebugHistoryQuery::default())
+                .await
+                .expect("all cleared")
+                .len(),
+            0
+        );
     }
 }

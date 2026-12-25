@@ -30,6 +30,7 @@ import type {
   UpstreamProxySpec,
 } from '../../types/host.ts'
 import {
+  allowedMethodsForProtocol,
   cloneValue,
   computeApiKey,
   createDefaultApiSpec,
@@ -59,12 +60,16 @@ const portDropdownRef = ref<HTMLElement | null>(null)
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
-const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
 const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
 
-const httpMethodOptions = computed<SmSelectOption[]>(() =>
-  HTTP_METHODS.map((m) => ({ value: m, label: m, tone: httpMethodTone(m) })),
-)
+const methodOptions = computed<SmSelectOption[]>(() => {
+  const protocol = selectedApi.value?.protocol ?? 'http'
+  return allowedMethodsForProtocol(protocol).map((m) => ({
+    value: m,
+    label: m,
+    tone: httpMethodTone(m),
+  }))
+})
 
 const matchTypeOptions = computed<SmSelectOption[]>(() =>
   MATCH_TYPES.map((mt) => ({ value: mt, label: mt })),
@@ -593,7 +598,7 @@ onBeforeUnmount(() => {
           v-if="selectedApi.protocol === 'http' || selectedApi.protocol === 'sse'"
           class="meta-select sm-mono"
           :model-value="selectedApi.method.toUpperCase()"
-          :options="httpMethodOptions"
+          :options="methodOptions"
           :menu-min-width="108"
           @change="
             updateSelectedApi((d) => {

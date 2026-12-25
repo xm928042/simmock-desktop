@@ -117,11 +117,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 68 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 114 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 68)
+  assert.equal(commands.length, 114)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -130,7 +130,7 @@ test('all 68 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs'
   }
 })
 
-test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -174,13 +174,16 @@ test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, 
   const sampleProject = makeSampleProject()
   const sampleStub = makeSampleStub()
 
-  // Workspace (14)
+  // Workspace (17)
   await client.workspaceList()
   await client.workspaceOpen('/tmp/ws')
   await client.workspaceCreate('/tmp/ws-new', 'demo', 'Demo', 9100)
+  await client.workspaceInspectFolder('/tmp/ws')
   await client.workspaceSave('ws-1', sampleProject)
   await client.workspaceSaveRequests('ws-1', [], ['orders'])
   await client.workspaceClose('ws-1')
+  await client.workspaceRemove('ws-1')
+  await client.workspaceOpenInFileManager('ws-1')
   await client.workspaceGetSnapshot('ws-1')
   await client.workspaceSetActiveEnv('ws-1', 'local-mock')
   await client.workspaceSetPortOverride('ws-1', 9200)
@@ -200,12 +203,29 @@ test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, 
   await client.exampleVersionSnapshot('ws-1', 'GET:/orders', sampleStub, 'before edit')
   await client.exampleVersionRollback('ws-1', 42)
 
-  // Debug & Helpers (15)
+  // Debug & Helpers (19)
+  const sampleHistoryRecord = {
+    id: 'hist-1',
+    workspace_id: 'ws-1',
+    protocol: 'http',
+    method: 'GET',
+    url: 'http://127.0.0.1:9000/orders',
+    status_code: 200,
+    latency_ms: 12,
+    response_size_bytes: 32,
+    request_snapshot_json: '{}',
+    response_snapshot_json: '{}',
+    error_json: null,
+    created_at_utc: '2026-12-24T00:00:00Z',
+  }
   await client.debugExecuteHttp({ method: 'GET', url: 'http://127.0.0.1:9000/orders' })
   await client.debugCancelRequest('req-cancel-1')
   await client.debugHistoryList({ workspace_id: 'ws-1', limit: 20 })
   await client.debugHistoryDelete('hist-1')
   await client.debugHistoryClear('ws-1')
+  await client.debugHistoryClearReturning('ws-1')
+  await client.debugHistoryRestore([sampleHistoryRecord])
+  await client.debugHistoryDeleteBatch(['hist-1'])
   await client.debugSaveResponseFile('/tmp/resp.bin', 'AQID', null)
   await client.debugApplyExtractedVars('ws-1', 'local-mock', [
     { variable_name: 'token', value: 'abc', save_as_secret: false },
@@ -278,7 +298,100 @@ test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, 
   await client.setCloseBehavior(true)
   await client.setAppLocale('zh-CN')
 
-  assert.equal(recorded.length, 68)
+  // HTTP/HTTPS Traffic Capture Proxy (33)
+  await client.captureGetStatus()
+  await client.captureStart()
+  await client.captureStop()
+  await client.capturePauseRecording(true)
+  await client.captureGetSettings()
+  await client.captureUpdateSettings({
+    port: 8888,
+    bind_host: '127.0.0.1',
+    auto_system_proxy: false,
+    capture_loopback: false,
+    upstream_proxy_mode: 'auto_follow_original',
+    manual_upstream_proxy: null,
+    https_decrypt_mode: 'all',
+    decrypt_whitelist: [],
+    decrypt_blacklist: [],
+    bypass_domains: ['localhost'],
+    allow_insecure_upstream: false,
+    breakpoint_timeout_secs: 120,
+    breakpoint_max_body_bytes: 4194304,
+    replay_skip_breakpoints: true,
+    memory_window_limit: 2000,
+    sqlite_max_entries: 10000,
+    body_preview_max_bytes: 2097152,
+    clear_on_exit: false,
+    redact_sensitive_on_export: true,
+  })
+  await client.captureSetSystemProxy(true)
+  await client.captureDetectUpstreamProxy()
+  await client.captureCheckStaleProxySnapshot()
+  await client.captureRestoreStaleProxy()
+  await client.captureDismissStaleProxy()
+  await client.captureGetCaInfo()
+  await client.captureCheckCaTrust()
+  await client.captureRegenerateCa()
+  await client.captureExportCa('/tmp/ca.crt')
+  await client.captureAddDomainRule('blacklist', '*.apple.com')
+  await client.captureRemoveDomainRule('blacklist', '*.apple.com')
+  await client.captureListBreakpoints()
+  await client.captureSaveBreakpoint({
+    id: 'bp-1',
+    name: 'Order',
+    enabled: true,
+    url_pattern: '*/orders*',
+    is_regex: false,
+    methods: ['POST'],
+    break_request: true,
+    break_response: false,
+    status_filter: null,
+    sort_order: 1,
+  })
+  await client.captureDeleteBreakpoint('bp-1')
+  await client.captureSetBreakpointsEnabled(true)
+  await client.captureSetInterceptModes(true, false, 'all')
+  await client.captureListPendingIntercepts()
+  await client.captureResolveIntercept('i-1', { action: 'skip' })
+  await client.captureResumeAllIntercepts()
+  await client.captureListEntries({})
+  await client.captureGetEntryDetail('e-1')
+  await client.captureDeleteEntries(['e-1'])
+  await client.captureDeleteEntriesByHost('example.com')
+  await client.captureClearEntries()
+  await client.captureReplayEntry('e-1', true)
+  await client.captureReplayAdvanced({
+    entry_id: 'e-1',
+    count: 2,
+    concurrency: 1,
+    interval_ms: 0,
+    skip_breakpoints: true,
+  })
+  await client.captureExportHar(null, null, true)
+  await client.captureImportHar('{"log":{"entries":[]}}')
+  await client.captureLaunchBrowser()
+  await client.captureLaunchTerminal()
+  await client.captureListRewriteRules()
+  await client.captureSaveRewriteRule({
+    id: 'rw-1',
+    name: 'MockRule',
+    enabled: true,
+    kind: 'map_local_mock',
+    url_pattern: '*/api/users',
+    is_regex: false,
+    methods: [],
+    target_url: null,
+    local_file_path: null,
+    mock_port: 9000,
+    mock_path_override: null,
+    actions: [],
+    sort_order: 1,
+  })
+  await client.captureDeleteRewriteRule('rw-1')
+  await client.captureGetLanInfo()
+
+  assert.equal(recorded.length, 114)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -286,6 +399,11 @@ test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, 
 
   // Verify Tauri v2 camelCase parameter keys on critical commands
   const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(byCmd('debug_history_clear_returning'), { workspaceId: 'ws-1' })
+  assert.deepEqual(byCmd('debug_history_restore'), { records: [sampleHistoryRecord] })
+  assert.deepEqual(byCmd('debug_history_delete_batch'), { ids: ['hist-1'] })
+  assert.deepEqual(byCmd('workspace_remove'), { workspaceId: 'ws-1' })
+  assert.deepEqual(byCmd('workspace_open_in_file_manager'), { workspaceId: 'ws-1' })
   assert.deepEqual(byCmd('set_app_locale'), { locale: 'zh-CN' })
   assert.deepEqual(byCmd('workspace_save_requests'), {
     workspaceId: 'ws-1',
@@ -309,6 +427,9 @@ test('HostClient maps all 68 IPC commands, camelCase Tauri arguments, Channels, 
     'projectCode',
     'rootPath',
   ])
+  assert.deepEqual(byCmd('workspace_inspect_folder'), {
+    folderPath: '/tmp/ws',
+  })
   assert.deepEqual(byCmd('workspace_set_active_env'), {
     workspaceId: 'ws-1',
     envSlug: 'local-mock',
@@ -496,10 +617,42 @@ test('browser demo fallback adapter supports full workflow without Tauri interna
     )
 
     // Create, open, update env, save, and search a new workspace
-    const created = await client.workspaceCreate('/demo/payments', 'payments', 'Payments', 9091)
+    const created = await client.workspaceCreate('/demo/workspaces', 'payments', 'Payments', 9091)
     assert.equal(created.record.project_code, 'payments')
-    const reopened = await client.workspaceOpen('/demo/payments')
+    assert.equal(created.record.root_path, '/demo/workspaces/Payments')
+
+    const inspectExisting = await client.workspaceInspectFolder('/demo/workspaces/Payments/')
+    assert.equal(inspectExisting.status, 'existing_workspace')
+    assert.equal(inspectExisting.resolved_path, '/demo/workspaces/Payments')
+    assert.equal(inspectExisting.project_code, 'payments')
+    assert.equal(inspectExisting.name, 'Payments')
+    assert.equal(inspectExisting.default_port, 9091)
+
+    const inspectParent = await client.workspaceInspectFolder('/demo/workspaces')
+    assert.equal(inspectParent.status, 'empty_or_new')
+    assert.equal(inspectParent.project_code, null)
+
+    const inspectMissing = await client.workspaceInspectFolder('/demo/workspaces/Uncreated')
+    assert.equal(inspectMissing.status, 'empty_or_new')
+    assert.equal(inspectMissing.resolved_path, '/demo/workspaces/Uncreated')
+
+    const reopened = await client.workspaceOpen('/demo/workspaces')
     assert.equal(reopened.record.id, created.record.id)
+    const reopenedDirect = await client.workspaceOpen('/demo/workspaces/Payments')
+    assert.equal(reopenedDirect.record.id, created.record.id)
+
+    const billing = await client.workspaceCreate('/demo/workspaces', 'billing', 'Billing', 9092)
+    assert.equal(billing.record.root_path, '/demo/workspaces/Billing')
+    await assert.rejects(
+      () => client.workspaceOpen('/demo/workspaces'),
+      (err: unknown) =>
+        typeof err === 'object' &&
+        err !== null &&
+        (err as { code?: string }).code === 'desktop.workspace_selection_ambiguous',
+    )
+
+    const nestedCheck = await client.workspaceCreate('/demo/custom/Custom', 'custom', 'Custom', 9093)
+    assert.equal(nestedCheck.record.root_path, '/demo/custom/Custom')
 
     await client.workspaceSetActiveEnv(created.record.id, 'local-mock')
     const updatedProject = structuredClone(created.project)
@@ -793,4 +946,26 @@ test('demo debugWsConnect negotiates subprotocol from Sec-WebSocket-Protocol hea
   )
   assert.equal(res.negotiated_subprotocol, 'graphql-ws')
   await client.debugWsDisconnect('ws-subproto-header-test')
+})
+
+test('demo transport workspaceRemove deletes entry from workspaceList and workspaceOpenInFileManager validates existence', async () => {
+  const client = new HostClient(createBrowserDemoTransport())
+  const created = await client.workspaceCreate('/demo/remove-check', 'rm-check', 'Remove Check', 9222)
+  await client.mockStart(created.record.id, 9222)
+  await client.workspaceOpenInFileManager(created.record.id)
+
+  const before = await client.workspaceList()
+  assert.ok(before.some((w) => w.record.id === created.record.id))
+
+  const removed = await client.workspaceRemove(created.record.id)
+  assert.equal(removed, true)
+  const removedAgain = await client.workspaceRemove(created.record.id)
+  assert.equal(removedAgain, false)
+
+  const after = await client.workspaceList()
+  assert.equal(after.some((w) => w.record.id === created.record.id), false)
+  const runningMocks = await client.mockStatusList()
+  assert.equal(runningMocks.some((m) => m.workspace_id === created.record.id), false)
+
+  await assert.rejects(() => client.workspaceOpenInFileManager(created.record.id))
 })

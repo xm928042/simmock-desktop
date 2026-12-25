@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Activity,
@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Code2,
   Copy,
   Download,
   FileDown,
@@ -22,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-vue-next'
 import MonacoTemplateEditor from '../MonacoTemplateEditor.vue'
+import CodeSnippetPane from './CodeSnippetPane.vue'
 import SmSelect from '../common/SmSelect.vue'
 import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
 import {
@@ -41,9 +43,19 @@ import type {
 import { createDefaultExampleStub, inferCompactSchema } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { formatHostError } from '../../utils/hostError.ts'
-import { formatXmlSimple, parseSetCookieHeaders } from '../../utils/httpDebugHelpers.ts'
-import { prettyJsonLossless } from '../../utils/jsonPretty.ts'
+import { parseSetCookieHeaders } from '../../utils/httpDebugHelpers.ts'
+import {
+  MAX_PREVIEW_HTML_CHARS,
+  formatResponseBodyAsync,
+  formatResponseBodySync,
+  inferResponseLanguage,
+  looksLikeJsonText,
+  utf8ByteLength,
+} from '../../utils/responseBodyFormat.ts'
 import type { SmSelectOption } from '../../utils/selectMenu.ts'
+import { formatShortcut } from '../../utils/shortcut.ts'
+
+const findShortcut = computed(() => formatShortcut('F'))
 
 const props = withDefaults(
   defineProps<{
@@ -88,6 +100,16 @@ const copiedNotice = ref(false)
 const savedFileNotice = ref<string | null>(null)
 const saveFileError = ref('')
 const previewBlobUrl = ref<string | null>(null)
+const previewMounted = ref(false)
+const previewHtmlSrcdoc = shallowRef('')
+const previewLoading = ref(false)
+const formattedPrettyText = shallowRef('')
+const formattingPretty = ref(false)
+const responseEditorRef = ref<{
+  getScrollTop: () => number
+  setScrollTop: (top: number) => void
+  layout: () => void
+} | null>(null)
 const streamFilter = ref('')
 
 // Schema Diff State
@@ -102,14 +124,49 @@ const templatizeStubName = ref('')
 const templatizeRunning = ref(false)
 
 let templatizeSeq = 0
+let formatSeq = 0
+let formatAbortController: AbortController | null = null
+let formattedCache: { raw: string; ct: string; pretty: string } | null = null
+let previewMountRaf: number | null = null
+let modeScrollPositions: Record<'pretty' | 'raw', number> = { pretty: 0, raw: 0 }
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let savedFileTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelPendingFormat(): void {
+  formatSeq += 1
+  if (formatAbortController) {
+    formatAbortController.abort()
+    formatAbortController = null
+  }
+  formattingPretty.value = false
+}
+
+function clearFormattedCache(): void {
+  cancelPendingFormat()
+  formattedCache = null
+  formattedPrettyText.value = ''
+}
 
 function revokePreviewUrl(): void {
   if (previewBlobUrl.value) {
     URL.revokeObjectURL(previewBlobUrl.value)
     previewBlobUrl.value = null
   }
+}
+
+function cancelPreviewMountRaf(): void {
+  if (previewMountRaf !== null) {
+    cancelAnimationFrame(previewMountRaf)
+    previewMountRaf = null
+  }
+}
+
+function resetPreviewState(): void {
+  cancelPreviewMountRaf()
+  previewMounted.value = false
+  previewHtmlSrcdoc.value = ''
+  previewLoading.value = false
+  revokePreviewUrl()
 }
 
 watch(
@@ -324,33 +381,32 @@ const responseContentType = computed<string>(() => {
 
 const isLargeBody = computed<boolean>(() => rawBodyText.value.length > MAX_MONACO_CHARS)
 
-const prettyBodyText = computed<string>(() => {
-  const raw = rawBodyText.value
-  if (!raw.trim()) return ''
-  const ct = responseContentType.value
-  if ((ct.includes('xml') || ct.includes('html') || ct.includes('svg')) && !raw.trim().startsWith('{') && !raw.trim().startsWith('[')) {
-    return formatXmlSimple(raw)
+const isHtmlPreviewTooLarge = computed<boolean>(
+  () => rawBodyText.value.length > MAX_PREVIEW_HTML_CHARS,
+)
+
+const hasParsedJsonBody = computed<boolean>(() => {
+  if (props.state.protocol === 'http' && props.state.httpResult != null && props.state.httpResult.body_json !== null) {
+    return true
   }
-  return prettyJsonLossless(raw)
+  if (props.state.protocol === 'graphql' && props.state.graphqlResult != null && props.state.graphqlResult.data !== null) {
+    return true
+  }
+  if (props.state.protocol === 'grpc' && (props.state.grpcResult?.response_messages.length ?? 0) > 0) {
+    return true
+  }
+  return false
 })
 
-const responseMonacoLanguage = computed<string>(() => {
-  const ct = responseContentType.value
-  if (ct.includes('json')) return 'json'
-  if (ct.includes('xml') || ct.includes('svg')) return 'xml'
-  if (ct.includes('html')) return 'html'
-  if (ct.includes('javascript') || ct.includes('ecmascript')) return 'javascript'
-  if (ct.includes('css')) return 'css'
-  const trimmed = prettyBodyText.value.trim()
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      JSON.parse(trimmed)
-      return 'json'
-    } catch {
-      return 'plaintext'
-    }
+const responseMonacoLanguage = computed<string>(() =>
+  inferResponseLanguage(rawBodyText.value, responseContentType.value, hasParsedJsonBody.value),
+)
+
+const editorBodyText = computed<string>(() => {
+  if (bodyViewMode.value === 'pretty') {
+    return formattedPrettyText.value || rawBodyText.value
   }
-  return 'plaintext'
+  return rawBodyText.value
 })
 
 const previewKind = computed<'image' | 'html' | 'binary'>(() => {
@@ -374,34 +430,171 @@ const parsedCookies = computed(() =>
   ),
 )
 
-watch(
-  [
-    () => (props.state.protocol === 'http' ? props.state.httpResult?.body_base64 : null),
-    responseContentType,
-    previewKind,
-  ],
-  ([b64, ct, kind]) => {
-    revokePreviewUrl()
-    if (kind !== 'image' || !b64) return
-    try {
-      const mime = ct.split(';')[0]?.trim() || 'application/octet-stream'
-      const binaryStr = atob(b64)
-      const bytes = new Uint8Array(binaryStr.length)
-      for (let i = 0; i < binaryStr.length; i += 1) {
-        bytes[i] = binaryStr.charCodeAt(i)
+function buildImagePreviewBlobUrl(): void {
+  revokePreviewUrl()
+  const b64 = props.state.protocol === 'http' ? props.state.httpResult?.body_base64 : null
+  if (previewKind.value !== 'image' || !b64) return
+  try {
+    const mime = responseContentType.value.split(';')[0]?.trim() || 'application/octet-stream'
+    const binaryStr = atob(b64)
+    const bytes = new Uint8Array(binaryStr.length)
+    for (let i = 0; i < binaryStr.length; i += 1) {
+      bytes[i] = binaryStr.charCodeAt(i)
+    }
+    const blob = new Blob([bytes], { type: mime })
+    previewBlobUrl.value = URL.createObjectURL(blob)
+  } catch {
+    previewBlobUrl.value = null
+  }
+}
+
+function ensurePreviewActivated(): void {
+  if (previewMounted.value) return
+  const kind = previewKind.value
+  if (kind === 'image') {
+    buildImagePreviewBlobUrl()
+    previewMounted.value = true
+    previewLoading.value = false
+    return
+  }
+  if (kind === 'html') {
+    if (isHtmlPreviewTooLarge.value) {
+      previewMounted.value = true
+      previewHtmlSrcdoc.value = ''
+      previewLoading.value = false
+      return
+    }
+    const html = rawBodyText.value
+    previewLoading.value = true
+    cancelPreviewMountRaf()
+    previewMountRaf = requestAnimationFrame(() => {
+      previewMountRaf = null
+      if (
+        props.collapsed ||
+        props.state.activeResponseTab !== 'body' ||
+        bodyViewMode.value !== 'preview'
+      ) {
+        previewLoading.value = false
+        return
       }
-      const blob = new Blob([bytes], { type: mime })
-      previewBlobUrl.value = URL.createObjectURL(blob)
-    } catch {
-      previewBlobUrl.value = null
+      previewHtmlSrcdoc.value = html
+      previewMounted.value = true
+    })
+    return
+  }
+  previewMounted.value = true
+  previewLoading.value = false
+}
+
+function ensurePrettyFormatted(): void {
+  if (
+    props.collapsed ||
+    props.state.activeResponseTab !== 'body' ||
+    bodyViewMode.value !== 'pretty' ||
+    isLargeBody.value
+  ) {
+    return
+  }
+  const raw = rawBodyText.value
+  const ct = responseContentType.value
+  if (!raw) {
+    clearFormattedCache()
+    return
+  }
+  if (formattedCache && formattedCache.raw === raw && formattedCache.ct === ct) {
+    formattedPrettyText.value = formattedCache.pretty
+    formattingPretty.value = false
+    return
+  }
+  cancelPendingFormat()
+  const skipJsonValidate = hasParsedJsonBody.value
+  if (raw.length < 128 * 1024) {
+    const pretty = formatResponseBodySync(raw, ct, skipJsonValidate)
+    formattedCache = { raw, ct, pretty }
+    formattedPrettyText.value = pretty
+    return
+  }
+  const seq = ++formatSeq
+  const controller = new AbortController()
+  formatAbortController = controller
+  formattingPretty.value = true
+  void formatResponseBodyAsync(raw, ct, skipJsonValidate, controller.signal).then((pretty) => {
+    if (seq !== formatSeq || controller.signal.aborted) return
+    formatAbortController = null
+    formattingPretty.value = false
+    formattedCache = { raw, ct, pretty }
+    formattedPrettyText.value = pretty
+  })
+}
+
+function switchBodyViewMode(nextMode: 'pretty' | 'raw' | 'preview'): void {
+  const prevMode = bodyViewMode.value
+  if (prevMode === nextMode) return
+  if (prevMode === 'pretty' || prevMode === 'raw') {
+    modeScrollPositions[prevMode] = responseEditorRef.value?.getScrollTop() ?? 0
+  }
+  bodyViewMode.value = nextMode
+  if (nextMode === 'pretty') {
+    ensurePrettyFormatted()
+  } else if (nextMode === 'preview') {
+    ensurePreviewActivated()
+  }
+  if (nextMode === 'pretty' || nextMode === 'raw') {
+    const savedScroll = modeScrollPositions[nextMode]
+    void nextTick(() => {
+      responseEditorRef.value?.layout()
+      responseEditorRef.value?.setScrollTop(savedScroll)
+    })
+  }
+}
+
+watch(
+  [rawBodyText, () => props.tabId, responseContentType, () => props.state.httpResult],
+  () => {
+    clearFormattedCache()
+    resetPreviewState()
+    modeScrollPositions = { pretty: 0, raw: 0 }
+    if (!props.collapsed && props.state.activeResponseTab === 'body') {
+      if (bodyViewMode.value === 'pretty') {
+        ensurePrettyFormatted()
+      } else if (bodyViewMode.value === 'preview') {
+        ensurePreviewActivated()
+      }
+      if (bodyViewMode.value !== 'preview') {
+        void nextTick(() => {
+          responseEditorRef.value?.setScrollTop(0)
+        })
+      }
     }
   },
   { immediate: true },
 )
 
-const displayedBody = computed<string>(() =>
-  bodyViewMode.value === 'pretty' ? prettyBodyText.value : rawBodyText.value,
+watch(
+  [() => props.state.activeResponseTab, () => props.collapsed],
+  ([activeTab, isCollapsed]) => {
+    if (isCollapsed || activeTab !== 'body') {
+      cancelPendingFormat()
+      resetPreviewState()
+      return
+    }
+    if (bodyViewMode.value === 'pretty') {
+      ensurePrettyFormatted()
+    } else if (bodyViewMode.value === 'preview') {
+      ensurePreviewActivated()
+    }
+    void nextTick(() => {
+      responseEditorRef.value?.layout()
+    })
+  },
 )
+
+const displayedBody = computed<string>(() => {
+  if (bodyViewMode.value === 'pretty' && !isLargeBody.value) {
+    return formattedPrettyText.value || rawBodyText.value
+  }
+  return rawBodyText.value
+})
 
 const payloadBytes = computed<number | null>(() => {
   if (props.state.protocol === 'http' && props.state.httpResult) {
@@ -409,7 +602,7 @@ const payloadBytes = computed<number | null>(() => {
   }
   const raw = rawBodyText.value
   if (!raw) return null
-  return new TextEncoder().encode(raw).length
+  return utf8ByteLength(raw)
 })
 
 function formatBytes(bytes: number): string {
@@ -421,10 +614,10 @@ function formatBytes(bytes: number): string {
 const canTemplatize = computed<boolean>(() => {
   if (props.state.protocol === 'http' && props.state.httpResult) {
     if (props.state.httpResult.body_json !== null) return true
-    const trimmed = props.state.httpResult.body_text.trim()
-    if (!trimmed) return false
+    const bodyText = props.state.httpResult.body_text
+    if (!looksLikeJsonText(bodyText)) return false
     try {
-      JSON.parse(trimmed)
+      JSON.parse(bodyText)
       return true
     } catch {
       return false
@@ -665,7 +858,20 @@ async function handleSaveResponseToFile(): Promise<void> {
 }
 
 async function handleCopyResponse(): Promise<void> {
-  const text = displayedBody.value
+  let text = displayedBody.value
+  if (bodyViewMode.value === 'pretty' && !isLargeBody.value && !formattedCache && rawBodyText.value) {
+    text = formatResponseBodySync(
+      rawBodyText.value,
+      responseContentType.value,
+      hasParsedJsonBody.value,
+    )
+    formattedCache = {
+      raw: rawBodyText.value,
+      ct: responseContentType.value,
+      pretty: text,
+    }
+    formattedPrettyText.value = text
+  }
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
@@ -753,7 +959,8 @@ async function handleRunTemplatize(): Promise<void> {
 onBeforeUnmount(() => {
   if (copiedTimer) clearTimeout(copiedTimer)
   if (savedFileTimer) clearTimeout(savedFileTimer)
-  revokePreviewUrl()
+  clearFormattedCache()
+  resetPreviewState()
 })
 
 function handleConfirmAppendStub(): void {
@@ -1046,6 +1253,17 @@ function handleConfirmAppendStub(): void {
       >
         <span>{{ t('api.responseSchema') }}</span>
       </button>
+
+      <button
+        type="button"
+        class="sm-subtab"
+        :class="{ 'is-active': state.activeResponseTab === 'code_snippet' }"
+        data-testid="response-tab-code-snippet"
+        @click="setActiveTab('code_snippet')"
+      >
+        <Code2 :size="12" />
+        <span>{{ t('api.responseCodeSnippet') }}</span>
+      </button>
     </div>
 
     <!-- Response Body Content -->
@@ -1055,7 +1273,8 @@ function handleConfirmAppendStub(): void {
         v-if="
           !hasAnyResponse &&
           state.activeResponseTab !== 'schema_diff' &&
-          state.activeResponseTab !== 'stream'
+          state.activeResponseTab !== 'stream' &&
+          state.activeResponseTab !== 'code_snippet'
         "
         class="sm-empty-state response-empty"
       >
@@ -1078,7 +1297,7 @@ function handleConfirmAppendStub(): void {
               type="button"
               class="mode-pill"
               :class="{ 'is-active': bodyViewMode === 'pretty' }"
-              @click="bodyViewMode = 'pretty'"
+              @click="switchBodyViewMode('pretty')"
             >
               {{ t('api.responsePretty') }}
             </button>
@@ -1086,7 +1305,7 @@ function handleConfirmAppendStub(): void {
               type="button"
               class="mode-pill"
               :class="{ 'is-active': bodyViewMode === 'raw' }"
-              @click="bodyViewMode = 'raw'"
+              @click="switchBodyViewMode('raw')"
             >
               {{ t('api.responseRaw') }}
             </button>
@@ -1094,7 +1313,7 @@ function handleConfirmAppendStub(): void {
               type="button"
               class="mode-pill"
               :class="{ 'is-active': bodyViewMode === 'preview' }"
-              @click="bodyViewMode = 'preview'"
+              @click="switchBodyViewMode('preview')"
             >
               {{ t('api.responsePreview') }}
             </button>
@@ -1104,8 +1323,13 @@ function handleConfirmAppendStub(): void {
             <span v-if="savedFileNotice" class="saved-file-notice">{{ savedFileNotice }}</span>
             <span v-else-if="saveFileError" class="save-file-error">{{ saveFileError }}</span>
 
-            <span v-if="bodyViewMode === 'pretty' && !isLargeBody" class="find-hint sm-mono">
-              {{ t('api.responseSearchHint') }}
+            <span v-if="bodyViewMode === 'pretty' && formattingPretty" class="format-loading-hint">
+              <Loader2 :size="11" class="spin-icon" />
+              <span>{{ t('api.responseFormatting') }}</span>
+            </span>
+
+            <span v-if="bodyViewMode !== 'preview' && !isLargeBody" class="find-hint sm-mono">
+              {{ t('api.responseSearchHint', { shortcut: findShortcut }) }}
             </span>
 
             <button
@@ -1144,18 +1368,42 @@ function handleConfirmAppendStub(): void {
           </div>
         </div>
 
-        <template v-if="bodyViewMode === 'preview'">
+        <!-- Preview Container (lazy-mounted on first click, kept alive via v-show for same response, released on response/tab/collapse change) -->
+        <div
+          v-if="previewMounted"
+          v-show="bodyViewMode === 'preview'"
+          class="preview-pane-host"
+        >
           <div v-if="previewKind === 'image' && previewBlobUrl" class="preview-image-wrap sm-scroll">
             <img :src="previewBlobUrl" class="preview-image" :alt="t('api.responsePreview')" />
           </div>
-          <iframe
-            v-else-if="previewKind === 'html'"
-            class="preview-html-frame"
-            sandbox=""
-            :srcdoc="rawBodyText"
-            referrerpolicy="no-referrer"
-            :title="t('api.responsePreview')"
-          />
+          <div v-else-if="previewKind === 'html' && isHtmlPreviewTooLarge" class="sm-empty-state preview-binary-card">
+            <FileDown :size="26" class="empty-icon" />
+            <div class="empty-title">{{ t('api.responsePreview') }}</div>
+            <div class="empty-desc">{{ t('api.responsePreviewLargeHtml') }}</div>
+            <button
+              type="button"
+              class="sm-btn sm-btn--primary sm-btn--sm"
+              @click="handleSaveResponseToFile"
+            >
+              <Download :size="12" />
+              <span>{{ t('api.responseDownload') }}</span>
+            </button>
+          </div>
+          <div v-else-if="previewKind === 'html'" class="preview-html-wrap">
+            <div v-if="previewLoading" class="preview-loading-overlay">
+              <Loader2 :size="14" class="spin-icon" />
+              <span>{{ t('api.responsePreviewLoading') }}</span>
+            </div>
+            <iframe
+              class="preview-html-frame"
+              sandbox=""
+              :srcdoc="previewHtmlSrcdoc"
+              referrerpolicy="no-referrer"
+              :title="t('api.responsePreview')"
+              @load="previewLoading = false"
+            />
+          </div>
           <div v-else class="sm-empty-state preview-binary-card">
             <FileDown :size="26" class="empty-icon" />
             <div class="empty-title">{{ t('api.responsePreviewBinaryTitle') }}</div>
@@ -1171,9 +1419,21 @@ function handleConfirmAppendStub(): void {
               <span>{{ t('api.responseDownload') }}</span>
             </button>
           </div>
-        </template>
+        </div>
+        <div
+          v-else-if="bodyViewMode === 'preview'"
+          class="preview-pane-host preview-loading-card"
+        >
+          <Loader2 :size="14" class="spin-icon" />
+          <span>{{ t('api.responsePreviewLoading') }}</span>
+        </div>
 
-        <template v-else-if="isLargeBody">
+        <!-- Truncated Fallback for > 2 MiB Bodies -->
+        <div
+          v-if="isLargeBody"
+          v-show="bodyViewMode !== 'preview'"
+          class="large-body-host"
+        >
           <div class="sm-alert sm-alert--warning large-body-banner" role="status">
             <span>{{ t('api.responseLargeBodyHint') }}</span>
             <button type="button" class="sm-btn sm-btn--sm" @click="handleSaveResponseToFile">
@@ -1184,25 +1444,23 @@ function handleConfirmAppendStub(): void {
           <pre
             class="sm-code-pre sm-scroll response-pre"
             :class="{ 'response-pre--nowrap': wordWrap === 'off' }"
-          >{{ displayedBody.slice(0, 200_000) }}</pre>
-        </template>
+          >{{ rawBodyText.slice(0, 200_000) }}</pre>
+        </div>
 
+        <!-- Single Persistent Virtualized Editor shared by Pretty and Raw modes -->
         <MonacoTemplateEditor
-          v-else-if="bodyViewMode === 'pretty'"
-          :model-value="prettyBodyText"
-          :language="responseMonacoLanguage"
+          v-else
+          v-show="bodyViewMode !== 'preview'"
+          ref="responseEditorRef"
+          :model-value="editorBodyText"
+          :language="bodyViewMode === 'pretty' ? responseMonacoLanguage : 'plaintext'"
+          :folding="bodyViewMode === 'pretty'"
           :readonly="true"
           :theme="theme"
           :word-wrap="wordWrap"
           :min-height="200"
           class="response-monaco"
         />
-
-        <pre
-          v-else
-          class="sm-code-pre sm-scroll response-pre"
-          :class="{ 'response-pre--nowrap': wordWrap === 'off' }"
-        >{{ rawBodyText }}</pre>
       </div>
 
       <!-- Response Cookies -->
@@ -1548,6 +1806,13 @@ function handleConfirmAppendStub(): void {
         </div>
         <pre v-else class="sm-code-pre sm-scroll response-pre">{{ formattedGraphqlSchema }}</pre>
       </div>
+
+      <!-- Multi-Language Request Code Snippet Tab -->
+      <CodeSnippetPane
+        v-else-if="state.activeResponseTab === 'code_snippet'"
+        :state="state"
+        :theme="theme"
+      />
     </div>
     </template>
   </div>
@@ -1827,11 +2092,13 @@ function handleConfirmAppendStub(): void {
 .response-pre {
   flex: 1 1 auto;
   min-height: 140px;
+  overflow-wrap: anywhere;
 }
 
 .response-pre--nowrap {
   white-space: pre;
   overflow-x: auto;
+  overflow-wrap: normal;
 }
 
 .response-monaco {
@@ -1854,6 +2121,15 @@ function handleConfirmAppendStub(): void {
   color: var(--sm-wb-accent);
 }
 
+.format-loading-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--sm-wb-text-muted);
+  margin-right: 4px;
+}
+
 .find-hint {
   font-size: 10.5px;
   color: var(--sm-wb-text-muted);
@@ -1872,11 +2148,63 @@ function handleConfirmAppendStub(): void {
   margin-right: 4px;
 }
 
+.large-body-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 8px;
+}
+
 .large-body-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.preview-pane-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.preview-loading-card {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-direction: row;
+  min-height: 200px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-secondary);
+  font-size: 12px;
+}
+
+.preview-html-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 240px;
+}
+
+.preview-loading-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--sm-wb-panel);
+  color: var(--sm-wb-text-secondary);
+  font-size: 12px;
+  border: 1px solid var(--sm-wb-border);
+  border-radius: var(--sm-wb-radius-sm);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .preview-image-wrap {

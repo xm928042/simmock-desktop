@@ -4,6 +4,7 @@ import { createI18n } from 'vue-i18n'
 
 import { PROJECT_FORMAT, type ImportReport, type ProtocolKind, type ScenarioStepKind } from '../src/types/contracts.ts'
 import {
+  allowedMethodsForProtocol,
   applyQueryParamsToUrl,
   cloneValue,
   computeApiKey,
@@ -16,6 +17,7 @@ import {
   inferCompactSchema,
   isApiSpecEqual,
   isValidMockPort,
+  normalizeMethodForProtocol,
   parseQueryParamsFromUrl,
   protocolDisplayBadge,
   reconcileHeaderKvRows,
@@ -466,4 +468,33 @@ test('headersRecordFromKvRows and reconcileHeaderKvRows preserve row IDs and dra
   const resetRows = reconcileHeaderKvRows(updated, { 'content-type': 'application/xml' }, true)
   assert.equal(resetRows.length, 1)
   assert.notEqual(resetRows[0]?.id, ct.id)
+})
+
+test('allowedMethodsForProtocol and normalizeMethodForProtocol restrict SSE to GET and POST', () => {
+  assert.deepEqual(allowedMethodsForProtocol('sse'), ['GET', 'POST'])
+  assert.deepEqual(allowedMethodsForProtocol('http'), [
+    'GET',
+    'POST',
+    'PUT',
+    'PATCH',
+    'DELETE',
+    'HEAD',
+    'OPTIONS',
+  ])
+  assert.deepEqual(allowedMethodsForProtocol('graphql'), ['POST', 'GET'])
+  assert.deepEqual(allowedMethodsForProtocol('websocket'), ['GET'])
+  assert.deepEqual(allowedMethodsForProtocol('grpc'), ['POST'])
+
+  assert.equal(normalizeMethodForProtocol('sse', 'get'), 'GET')
+  assert.equal(normalizeMethodForProtocol('sse', 'POST'), 'POST')
+  assert.equal(normalizeMethodForProtocol('sse', 'post'), 'POST')
+  for (const invalid of ['PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS', '', '   ', null, undefined]) {
+    assert.equal(
+      normalizeMethodForProtocol('sse', invalid),
+      'GET',
+      `expected SSE method ${String(invalid)} to fall back to GET`,
+    )
+  }
+  assert.equal(normalizeMethodForProtocol('http', 'delete'), 'DELETE')
+  assert.equal(normalizeMethodForProtocol('graphql', 'PUT'), 'POST')
 })

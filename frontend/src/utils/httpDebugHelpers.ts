@@ -6,6 +6,7 @@ import type {
   RequestSettingsSpec,
 } from '../types/host.ts'
 import { applyQueryParamsToUrl, createKvRow, type KvRow } from './apiDraft.ts'
+import { prettyJsonLossless } from './jsonPretty.ts'
 
 export interface BodyModeOption {
   mode: RequestBodyMode
@@ -587,27 +588,280 @@ export function serializeBulkKvText(rows: KvRow[]): string {
     .join('\n')
 }
 
-export function formatXmlSimple(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return raw
-  const normalized = trimmed.replace(/>\s+</g, '><')
-  const tokens = normalized.split(/(<[^>]+>)/g).filter((t) => t.length > 0)
-  let indent = 0
-  const lines: string[] = []
-  for (const token of tokens) {
-    if (token.startsWith('</')) {
-      indent = Math.max(0, indent - 1)
-      lines.push(`${'  '.repeat(indent)}${token}`)
-    } else if (token.startsWith('<') && !token.startsWith('<?') && !token.startsWith('<!') && !token.endsWith('/>')) {
-      lines.push(`${'  '.repeat(indent)}${token}`)
-      indent += 1
+const HTML_VOID_ELEMENTS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+])
+
+const XML_MAX_INDENT = 16
+const XML_INDENT_CACHE: string[] = ['']
+const JSON_SCRIPT_TYPE_RE =
+  /\btype\s*=\s*["']\s*(?:application\/(?:ld\+)?json|importmap|speculationrules)(?:\s*;[^"']*)?\s*["']/i
+const MAX_EMBEDDED_JSON_FORMAT_CHARS = 512 * 1024
+
+function pushIndentedTag(lines: string[], tag: string, indent: number): void {
+  if (tag.indexOf('\n') < 0) {
+    lines.push(`${xmlIndentOf(indent)}${tag}`)
+    return
+  }
+  const rawLines = tag.split('\n')
+  let inQuote = 0
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const rawLine = rawLines[idx].replace(/\r$/, '')
+    const startedInQuote = inQuote !== 0
+    if (startedInQuote) {
+      lines.push(rawLine)
     } else {
-      const text = token.trim()
-      if (text) {
-        lines.push(`${'  '.repeat(indent)}${text}`)
+      const trimmed = rawLine.trim()
+      if (trimmed) {
+        if (idx === 0) {
+          lines.push(`${xmlIndentOf(indent)}${trimmed}`)
+        } else if (idx === rawLines.length - 1 && (trimmed === '>' || trimmed === '/>')) {
+          lines.push(`${xmlIndentOf(indent)}${trimmed}`)
+        } else {
+          lines.push(`${xmlIndentOf(indent + 1)}${trimmed}`)
+        }
+      }
+    }
+    for (let k = 0; k < rawLine.length; k += 1) {
+      const ch = rawLine.charCodeAt(k)
+      if (inQuote !== 0) {
+        if (ch === inQuote) inQuote = 0
+      } else if (ch === 34 || ch === 39) {
+        inQuote = ch
       }
     }
   }
+}
+
+function xmlIndentOf(depth: number): string {
+  const clamped = depth < 0 ? 0 : depth > XML_MAX_INDENT ? XML_MAX_INDENT : depth
+  let cached = XML_INDENT_CACHE[clamped]
+  if (cached === undefined) {
+    cached = '  '.repeat(clamped)
+    XML_INDENT_CACHE[clamped] = cached
+  }
+  return cached
+}
+
+function findTagEnd(raw: string, start: number): number {
+  const len = raw.length
+  let inQuote = 0
+  let i = start + 1
+  while (i < len) {
+    const ch = raw.charCodeAt(i)
+    if (inQuote !== 0) {
+      if (ch === inQuote) inQuote = 0
+    } else if (ch === 34 || ch === 39) {
+      inQuote = ch
+    } else if (ch === 62) {
+      return i
+    }
+    i += 1
+  }
+  return -1
+}
+
+function extractTagName(raw: string, nameStart: number, tagEnd: number): string {
+  let i = nameStart
+  while (i < tagEnd) {
+    const ch = raw.charCodeAt(i)
+    if (
+      ch === 32 ||
+      ch === 9 ||
+      ch === 10 ||
+      ch === 13 ||
+      ch === 47 ||
+      ch === 62
+    ) {
+      break
+    }
+    i += 1
+  }
+  return raw.slice(nameStart, i).toLowerCase()
+}
+
+function isSelfClosingTag(raw: string, tagEnd: number): boolean {
+  let i = tagEnd - 1
+  while (i >= 0) {
+    const ch = raw.charCodeAt(i)
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) {
+      return ch === 47
+    }
+    i -= 1
+  }
+  return false
+}
+
+function findRawTextCloseIndex(raw: string, from: number, closeTagLower: string): number {
+  const len = raw.length
+  const closeLen = closeTagLower.length
+  let i = from
+  while (i < len) {
+    const lt = raw.indexOf('<', i)
+    if (lt < 0 || lt + closeLen >= len) return -1
+    if (
+      raw.charCodeAt(lt + 1) === 47 &&
+      raw.slice(lt + 2, lt + 2 + closeLen).toLowerCase() === closeTagLower
+    ) {
+      const after = lt + 2 + closeLen
+      if (after < len) {
+        const ch = raw.charCodeAt(after)
+        if (ch === 62 || ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 47) {
+          return lt
+        }
+      }
+    }
+    i = lt + 1
+  }
+  return -1
+}
+
+export function formatXmlSimple(raw: string): string {
+  if (!raw) return raw
+  const len = raw.length
+  let i = 0
+  while (i < len) {
+    const c = raw.charCodeAt(i)
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break
+    i += 1
+  }
+  if (i >= len) return raw
+
+  const lines: string[] = []
+  let indent = 0
+  let end = len
+  while (end > i) {
+    const c = raw.charCodeAt(end - 1)
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) break
+    end -= 1
+  }
+
+  while (i < end) {
+    const lt = raw.indexOf('<', i)
+    if (lt < 0 || lt >= end) {
+      const text = raw.slice(i, end).trim()
+      if (text) lines.push(`${xmlIndentOf(indent)}${text}`)
+      break
+    }
+
+    if (lt > i) {
+      const text = raw.slice(i, lt).trim()
+      if (text) lines.push(`${xmlIndentOf(indent)}${text}`)
+    }
+
+    // HTML / XML comment: <!-- ... -->
+    if (raw.startsWith('<!--', lt)) {
+      const closeIdx = raw.indexOf('-->', lt + 4)
+      const tokenEnd = closeIdx >= 0 && closeIdx + 3 <= end ? closeIdx + 3 : end
+      lines.push(`${xmlIndentOf(indent)}${raw.slice(lt, tokenEnd)}`)
+      i = tokenEnd
+      continue
+    }
+
+    // CDATA section: <![CDATA[ ... ]]>
+    if (raw.startsWith('<![CDATA[', lt)) {
+      const closeIdx = raw.indexOf(']]>', lt + 9)
+      const tokenEnd = closeIdx >= 0 && closeIdx + 3 <= end ? closeIdx + 3 : end
+      lines.push(`${xmlIndentOf(indent)}${raw.slice(lt, tokenEnd)}`)
+      i = tokenEnd
+      continue
+    }
+
+    // Processing instruction: <? ... ?>
+    if (raw.startsWith('<?', lt)) {
+      const closeIdx = raw.indexOf('?>', lt + 2)
+      const tokenEnd = closeIdx >= 0 && closeIdx + 2 <= end ? closeIdx + 2 : end
+      lines.push(`${xmlIndentOf(indent)}${raw.slice(lt, tokenEnd)}`)
+      i = tokenEnd
+      continue
+    }
+
+    const gt = findTagEnd(raw, lt)
+    if (gt < 0 || gt >= end) {
+      const tail = raw.slice(lt, end).trim()
+      if (tail) lines.push(`${xmlIndentOf(indent)}${tail}`)
+      break
+    }
+
+    const tag = raw.slice(lt, gt + 1)
+    const nextCode = raw.charCodeAt(lt + 1)
+
+    // Closing tag: </tag>
+    if (nextCode === 47) {
+      indent = indent > 0 ? indent - 1 : 0
+      lines.push(`${xmlIndentOf(indent)}${tag}`)
+      i = gt + 1
+      continue
+    }
+
+    // DOCTYPE / declaration: <!DOCTYPE ...>
+    if (nextCode === 33) {
+      lines.push(`${xmlIndentOf(indent)}${tag}`)
+      i = gt + 1
+      continue
+    }
+
+    const tagName = extractTagName(raw, lt + 1, gt)
+    const selfClosing = isSelfClosingTag(raw, gt)
+    const isVoid = HTML_VOID_ELEMENTS.has(tagName)
+
+    pushIndentedTag(lines, tag, indent)
+    i = gt + 1
+
+    if (!selfClosing && (tagName === 'script' || tagName === 'style')) {
+      const closeLt = findRawTextCloseIndex(raw, i, tagName)
+      if (closeLt >= 0 && closeLt < end) {
+        const inner = raw.slice(i, closeLt).trim()
+        if (inner) {
+          const innerIndent = xmlIndentOf(indent + 1)
+          const shouldFormatJson =
+            tagName === 'script' &&
+            inner.length <= MAX_EMBEDDED_JSON_FORMAT_CHARS &&
+            (JSON_SCRIPT_TYPE_RE.test(tag) ||
+              (inner.startsWith('{') && inner.endsWith('}')) ||
+              (inner.startsWith('[') && inner.endsWith(']')))
+          if (shouldFormatJson) {
+            const formattedJson = prettyJsonLossless(inner)
+            if (formattedJson !== inner && formattedJson.indexOf('\n') >= 0) {
+              for (const jsonLine of formattedJson.split('\n')) {
+                lines.push(`${innerIndent}${jsonLine}`)
+              }
+            } else {
+              lines.push(`${innerIndent}${inner}`)
+            }
+          } else {
+            lines.push(`${innerIndent}${inner}`)
+          }
+        }
+        const closeGt = raw.indexOf('>', closeLt)
+        if (closeGt >= 0 && closeGt < end) {
+          lines.push(`${xmlIndentOf(indent)}${raw.slice(closeLt, closeGt + 1)}`)
+          i = closeGt + 1
+          continue
+        }
+        i = closeLt
+        continue
+      }
+    }
+
+    if (!selfClosing && !isVoid && tagName.length > 0 && indent < XML_MAX_INDENT) {
+      indent += 1
+    }
+  }
+
   return lines.join('\n')
 }
 

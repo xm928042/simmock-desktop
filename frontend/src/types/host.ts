@@ -94,6 +94,9 @@ export type {
 export const EVENT_MOCK_TRAFFIC = 'mock:traffic' as const
 export const EVENT_WORKSPACE_CHANGED = 'workspace:changed' as const
 export const EVENT_MENU_ACTION = 'desktop:menu-action' as const
+export const EVENT_CAPTURE_ENTRY_BATCH = 'capture://entry-batch' as const
+export const EVENT_CAPTURE_STATUS_CHANGED = 'capture://status-changed' as const
+export const EVENT_CAPTURE_INTERCEPT_PENDING = 'capture://intercept-pending' as const
 
 export interface MenuActionEvent {
   action: string
@@ -345,6 +348,22 @@ export interface SavedRequestSpec {
   extract_rules?: RequestExtractRuleSpec[]
   settings?: RequestSettingsSpec
   description: string
+}
+
+export type WorkspaceFolderInspectStatus =
+  | 'empty_or_new'
+  | 'existing_workspace'
+  | 'invalid_manifest'
+  | 'not_directory'
+
+export interface WorkspaceFolderInspection {
+  status: WorkspaceFolderInspectStatus
+  resolved_path: string
+  project_code: string | null
+  name: string | null
+  default_port: number | null
+  message_zh: string | null
+  message_en: string | null
 }
 
 export interface WorkspaceSnapshot {
@@ -997,4 +1016,271 @@ export interface TrayServiceSummary {
   port: number
   running: boolean
   request_count: number
+}
+
+// =============================================================================
+// HTTP/HTTPS Traffic Capture Proxy (`src-tauri/src/capture/`)
+// =============================================================================
+
+export type HttpsDecryptMode = 'all' | 'whitelist' | 'http_only'
+export type UpstreamProxyMode = 'direct' | 'auto_follow_original' | 'manual'
+export type CaTrustState = 'not_exported' | 'untrusted' | 'trusted' | 'unknown'
+export type TlsCaptureState = 'plain_http' | 'mitm_decrypted' | 'bypass_tunnel' | 'tls_failed'
+export type ThrottleProfile = 'off' | 'fast4g' | 'regular3g' | 'slow3g' | 'high_latency' | 'custom'
+export type InterceptPhase = 'request' | 'response'
+export type InterceptAction = 'execute' | 'skip' | 'mock_reply' | 'abort'
+export type BreakpointScope = 'all' | 'rules_only'
+export type RewriteRuleKind = 'map_local_mock' | 'map_local_file' | 'map_remote' | 'rewrite'
+
+export interface CaptureSettings {
+  port: number
+  bind_host: string
+  auto_system_proxy: boolean
+  capture_loopback: boolean
+  upstream_proxy_mode: UpstreamProxyMode
+  manual_upstream_proxy: string | null
+  https_decrypt_mode: HttpsDecryptMode
+  decrypt_whitelist: string[]
+  decrypt_blacklist: string[]
+  bypass_domains: string[]
+  allow_insecure_upstream: boolean
+  auto_bypass_https_when_ca_untrusted: boolean
+  breakpoint_timeout_secs: number
+  breakpoint_max_body_bytes: number
+  replay_skip_breakpoints: boolean
+  breakpoint_scope: BreakpointScope
+  breakpoint_skip_static_assets: boolean
+  memory_window_limit: number
+  sqlite_max_entries: number
+  body_preview_max_bytes: number
+  clear_on_exit: boolean
+  redact_sensitive_on_export: boolean
+  throttle_profile: ThrottleProfile
+  throttle_latency_ms: number
+  throttle_download_kbps: number
+  throttle_upload_kbps: number
+  hidden_hosts: string[]
+}
+
+export interface SysProxySnapshot {
+  id: string
+  platform: string
+  service_or_scope: string
+  original_state_json: string
+  captured_port: number
+  upstream_proxy_url: string | null
+  active: boolean
+  created_at_utc: string
+}
+
+export interface CaptureStatus {
+  running: boolean
+  port: number
+  bind_host: string
+  recording_paused: boolean
+  system_proxy_enabled: boolean
+  active_upstream_proxy: string | null
+  breakpoints_enabled: boolean
+  intercept_request_enabled: boolean
+  intercept_response_enabled: boolean
+  breakpoint_scope: BreakpointScope
+  pending_intercept_count: number
+  stale_proxy_snapshot: SysProxySnapshot | null
+  total_captured: number
+  dropped_samples: number
+  ca_trust_state: CaTrustState
+  https_mitm_active: boolean
+  sys_proxy_override_interface: string | null
+}
+
+export interface CaptureTiming {
+  dns_ms: number
+  tcp_ms: number
+  tls_ms: number
+  ttfb_ms: number
+  download_ms: number
+  total_ms: number
+}
+
+export interface CaptureEntrySummary {
+  id: string
+  seq_no: number
+  scheme: string
+  host: string
+  port: number
+  method: string
+  path: string
+  query_string: string
+  status_code: number | null
+  content_type: string
+  resource_type: string
+  tls_state: TlsCaptureState
+  is_replay: boolean
+  intercepted_phase: InterceptPhase | null
+  error_code: string | null
+  request_size: number
+  response_size: number
+  duration_ms: number
+  started_at_ms: number
+  req_truncated: boolean
+  resp_truncated: boolean
+  is_binary: boolean
+  matched_rule?: string | null
+  ws_frame_count?: number
+}
+
+export interface CapturedWsFrame {
+  seq: number
+  direction: string
+  opcode: string
+  payload_preview: string
+  size_bytes: number
+  is_base64: boolean
+  truncated: boolean
+  timestamp_ms: number
+}
+
+export interface CaptureEntryDetail {
+  summary: CaptureEntrySummary
+  reason: string
+  protocol: string
+  client_addr: string
+  remote_ip: string
+  upstream_proxy_used: string | null
+  timing: CaptureTiming
+  request_headers: Record<string, string>
+  response_headers: Record<string, string>
+  request_body_preview: string
+  response_body_preview: string
+  request_body_is_base64: boolean
+  response_body_is_base64: boolean
+  error_message: string | null
+  ws_frames?: CapturedWsFrame[]
+}
+
+export interface CaptureListFilter {
+  keyword?: string | null
+  is_regex?: boolean
+  search_body?: boolean
+  protocols?: string[]
+  resource_types?: string[]
+  methods?: string[]
+  status_groups?: string[]
+  host_focus?: string | null
+  only_replayed?: boolean
+  only_intercepted?: boolean
+  limit?: number | null
+  offset?: number | null
+}
+
+export interface CaptureBreakpointRule {
+  id: string
+  name: string
+  enabled: boolean
+  url_pattern: string
+  is_regex: boolean
+  methods: string[]
+  break_request: boolean
+  break_response: boolean
+  status_filter: string | null
+  sort_order: number
+}
+
+export interface PendingIntercept {
+  intercept_id: string
+  entry_id: string
+  rule_id: string
+  rule_name: string
+  phase: InterceptPhase
+  method: string
+  url: string
+  status_code: number | null
+  reason: string
+  headers: Record<string, string>
+  body_text: string
+  is_binary: boolean
+  created_at_ms: number
+  timeout_secs: number
+}
+
+export interface InterceptResolution {
+  action: InterceptAction
+  method?: string | null
+  url?: string | null
+  status_code?: number | null
+  reason?: string | null
+  headers?: Record<string, string> | null
+  body_text?: string | null
+  body_is_base64?: boolean
+}
+
+export interface CaInfo {
+  subject: string
+  fingerprint_sha256: string
+  not_before_utc: string
+  not_after_utc: string
+  cert_path: string
+  exported: boolean
+  trust_state: CaTrustState
+  spki_sha256_base64?: string
+}
+
+export interface CaptureLanInfo {
+  lan_ips: string[]
+  port: number
+  bind_host: string
+  lan_enabled: boolean
+  cert_page_url: string
+  cert_download_url: string
+}
+
+export type RewriteAction =
+  | { type: 'set_request_header'; key: string; value: string }
+  | { type: 'remove_request_header'; key: string }
+  | { type: 'set_query_param'; key: string; value: string }
+  | { type: 'remove_query_param'; key: string }
+  | { type: 'set_response_header'; key: string; value: string }
+  | { type: 'remove_response_header'; key: string }
+  | { type: 'replace_request_body'; search: string; replacement: string; is_regex: boolean }
+  | { type: 'replace_response_body'; search: string; replacement: string; is_regex: boolean }
+  | { type: 'set_response_status'; status_code: number }
+
+export interface CaptureRewriteRule {
+  id: string
+  name: string
+  enabled: boolean
+  kind: RewriteRuleKind
+  url_pattern: string
+  is_regex: boolean
+  methods: string[]
+  target_url: string | null
+  local_file_path: string | null
+  mock_port: number | null
+  mock_path_override: string | null
+  actions: RewriteAction[]
+  sort_order: number
+}
+
+export interface ReplayAdvancedRequest {
+  entry_id: string
+  count: number
+  concurrency: number
+  interval_ms: number
+  skip_breakpoints: boolean
+}
+
+export interface ReplayAdvancedReport {
+  total: number
+  succeeded: number
+  failed: number
+  min_ms: number
+  avg_ms: number
+  p95_ms: number
+  max_ms: number
+  entry_ids: string[]
+}
+
+export interface InterceptPendingEvent {
+  added: PendingIntercept | null
+  pending_count: number
 }

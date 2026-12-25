@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Database,
@@ -8,6 +8,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Radar,
   RefreshCw,
   Send,
   Server,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
+import { useCaptureStore } from '../../stores/capture.ts'
 import { useWorkbenchStore, type ActivityModule } from '../../stores/workbench.ts'
 
 interface RailModuleItem {
@@ -29,17 +31,35 @@ type TooltipKey = ActivityModule | 'sidebar' | 'theme' | 'locale' | 'settings'
 const TOOLTIP_INITIAL_DELAY_MS = 300
 const TOOLTIP_SWITCH_GRACE_MS = 180
 
+const props = withDefaults(
+  defineProps<{
+    showSidebarToggle?: boolean
+  }>(),
+  {
+    showSidebarToggle: true,
+  },
+)
+
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
+const capture = useCaptureStore()
 
 const modules: RailModuleItem[] = [
   { id: 'api_caller', labelKey: 'workbench.moduleApiCaller', icon: Send },
   { id: 'mock_service', labelKey: 'workbench.moduleMockService', icon: Server },
+  { id: 'traffic_capture', labelKey: 'workbench.moduleTrafficCapture', icon: Radar },
   { id: 'scenarios', labelKey: 'workbench.moduleScenarios', icon: GitBranch },
   { id: 'load', labelKey: 'workbench.moduleLoad', icon: Gauge },
   { id: 'bank', labelKey: 'workbench.moduleBank', icon: Database },
   { id: 'sync', labelKey: 'workbench.moduleSync', icon: RefreshCw },
 ]
+
+const captureDotClass = computed(() => {
+  if (capture.status.stale_proxy_snapshot) return 'rail-dot--danger'
+  if (capture.status.pending_intercept_count > 0) return 'rail-dot--warning'
+  if (capture.status.running) return 'rail-dot--running'
+  return ''
+})
 
 const localeBadge = computed(() => (workbench.locale === 'zh-CN' ? '中' : 'EN'))
 
@@ -150,6 +170,15 @@ function handleOpenSettings(): void {
   workbench.setSettingsModalOpen(true)
 }
 
+watch(
+  () => props.showSidebarToggle,
+  (visible) => {
+    if (!visible && visibleTooltipKey.value === 'sidebar') {
+      clearAllTooltips()
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   clearAllTooltips()
 })
@@ -174,11 +203,18 @@ onBeforeUnmount(() => {
       >
         <span class="rail-indicator" aria-hidden="true" />
         <component :is="item.icon" :size="18" :stroke-width="1.8" />
+        <span
+          v-if="item.id === 'traffic_capture' && captureDotClass"
+          class="rail-capture-dot"
+          :class="captureDotClass"
+          aria-hidden="true"
+        />
       </button>
     </div>
 
     <div class="rail-group rail-group--bottom">
       <button
+        v-if="props.showSidebarToggle"
         type="button"
         class="rail-btn"
         :aria-label="sidebarTooltip"
@@ -323,6 +359,28 @@ onBeforeUnmount(() => {
 
 .rail-btn.is-active .rail-indicator {
   background: var(--sm-wb-accent);
+}
+
+.rail-capture-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--sm-wb-radius-pill);
+  border: 1px solid var(--sm-wb-panel-alt);
+}
+
+.rail-dot--running {
+  background: var(--sm-wb-success);
+}
+
+.rail-dot--warning {
+  background: var(--sm-wb-warning);
+}
+
+.rail-dot--danger {
+  background: var(--sm-wb-danger);
 }
 
 .rail-btn--locale {

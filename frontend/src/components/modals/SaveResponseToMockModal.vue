@@ -15,7 +15,14 @@ import type { TabDebugState } from '../../stores/debug.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type { ApiSpec, MatchType } from '../../types/host.ts'
-import { cloneValue, computeApiKey, defaultMethodForProtocol, protocolDisplayBadge } from '../../utils/apiDraft.ts'
+import {
+  allowedMethodsForProtocol,
+  cloneValue,
+  computeApiKey,
+  defaultMethodForProtocol,
+  normalizeMethodForProtocol,
+  protocolDisplayBadge,
+} from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import {
   buildNewMockApiForResponseSave,
@@ -34,7 +41,6 @@ import VarTextArea from '../common/VarTextArea.vue'
 type TargetMode = 'append' | 'create'
 type PayloadMode = 'raw' | 'templatized'
 
-const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
 const MATCH_TYPES: MatchType[] = ['exact', 'template', 'contains', 'regex']
 
 const props = defineProps<{
@@ -98,8 +104,12 @@ const directorySelectOptions = computed<SmSelectOption[]>(() => [
   ...directoryOptions.value.map((dir) => ({ value: dir, label: dir })),
 ])
 
-const httpMethodOptions = computed<SmSelectOption[]>(() =>
-  HTTP_METHODS.map((m) => ({ value: m, label: m, tone: httpMethodTone(m) })),
+const methodOptions = computed<SmSelectOption[]>(() =>
+  allowedMethodsForProtocol(props.state.protocol).map((m) => ({
+    value: m,
+    label: m,
+    tone: httpMethodTone(m),
+  })),
 )
 
 const matchTypeOptions = computed<SmSelectOption[]>(() =>
@@ -176,7 +186,7 @@ function hydrateModalFromProps(): void {
     ? findMatchingMockRoute(workspace.activeApis, proto, normalizedMethod, extractedPath)
     : null
 
-  createMethod.value = normalizedMethod
+  createMethod.value = normalizeMethodForProtocol(proto, normalizedMethod)
   createPath.value = extractedPath || defaultPathForProtocol(proto)
   createRouteName.value =
     props.requestName?.trim() || extractedPath || defaultPathForProtocol(proto)
@@ -553,7 +563,7 @@ onBeforeUnmount(() => {
                   <SmSelect
                     v-model="createMethod"
                     class="sm-mono"
-                    :options="httpMethodOptions"
+                    :options="methodOptions"
                     :menu-min-width="112"
                   />
                 </label>

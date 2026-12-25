@@ -15,6 +15,7 @@ export interface WorkbenchTab {
   protocol: ProtocolKind
   method: string
   title: string
+  customTitle?: boolean
   tooltip?: string | null
   dirty: boolean
   pinned?: boolean
@@ -287,6 +288,16 @@ export const useTabsStore = defineStore('tabs', () => {
     tab.pinned = true
   }
 
+  function renameTab(tabId: string, nextTitle: string): boolean {
+    const trimmed = nextTitle.trim()
+    if (!trimmed) return false
+    const tab = tabs.value.find((t) => t.id === tabId)
+    if (!tab) return false
+    tab.title = trimmed
+    tab.customTitle = true
+    return true
+  }
+
   function syncTabFromRequest(
     requestId: string,
     updatedReq: SavedRequestSpec,
@@ -464,6 +475,7 @@ export const useTabsStore = defineStore('tabs', () => {
     closeAllTabs,
     togglePinTab,
     pinTab,
+    renameTab,
     syncTabFromRequest,
     syncTabFromApi,
     markTabDirty,

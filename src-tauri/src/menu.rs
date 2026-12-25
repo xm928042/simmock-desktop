@@ -1,8 +1,12 @@
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
 
 #[cfg(target_os = "macos")]
-use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::menu::{
+    CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
+};
 
 /// Event name emitted to frontend listeners when a native desktop menu bar item is triggered.
 pub const EVENT_MENU_ACTION: &str = "desktop:menu-action";
@@ -26,6 +30,15 @@ pub fn map_menu_id_to_action(id: &str) -> Option<&'static str> {
         "menu:toggle_sidebar" => Some("toggle_sidebar"),
         "menu:toggle_traffic" => Some("toggle_traffic"),
         "menu:toggle_mock" => Some("toggle_mock"),
+        "menu:capture_open_module" => Some("capture_open_module"),
+        "menu:capture_toggle_proxy" => Some("capture_toggle_proxy"),
+        "menu:capture_toggle_system_proxy" => Some("capture_toggle_system_proxy"),
+        "menu:capture_toggle_recording" => Some("capture_toggle_recording"),
+        "menu:capture_toggle_breakpoints" => Some("capture_toggle_breakpoints"),
+        "menu:capture_resume_all" => Some("capture_resume_all"),
+        "menu:capture_clear" => Some("capture_clear"),
+        "menu:capture_cert_guide" => Some("capture_cert_guide"),
+        "menu:capture_settings" => Some("capture_settings"),
         _ => None,
     }
 }
@@ -49,6 +62,17 @@ impl UiLocale {
             Self::ZhCn
         }
     }
+}
+
+/// Live capture proxy summary projected into the native macOS menu bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureMenuState {
+    pub running: bool,
+    pub port: u16,
+    pub system_proxy_enabled: bool,
+    pub recording_paused: bool,
+    pub breakpoints_enabled: bool,
+    pub pending_count: usize,
 }
 
 /// Localized labels for the native macOS application menu bar.
@@ -77,6 +101,16 @@ pub struct AppMenuLabels {
     pub toggle_traffic: &'static str,
     pub mock_menu: &'static str,
     pub toggle_mock: &'static str,
+    pub capture_menu: &'static str,
+    pub capture_open_module: &'static str,
+    pub capture_toggle_proxy: &'static str,
+    pub capture_toggle_system_proxy: &'static str,
+    pub capture_toggle_recording: &'static str,
+    pub capture_toggle_breakpoints: &'static str,
+    pub capture_resume_all: &'static str,
+    pub capture_clear: &'static str,
+    pub capture_cert_guide: &'static str,
+    pub capture_settings: &'static str,
     pub window_menu: &'static str,
     pub minimize: &'static str,
     pub maximize: &'static str,
@@ -111,6 +145,16 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             toggle_traffic: "切换实时流量抽屉",
             mock_menu: "Mock",
             toggle_mock: "启动 / 停止 Mock 服务",
+            capture_menu: "抓包",
+            capture_open_module: "打开接口抓包",
+            capture_toggle_proxy: "启动 / 停止抓包代理",
+            capture_toggle_system_proxy: "接管系统代理",
+            capture_toggle_recording: "暂停录制",
+            capture_toggle_breakpoints: "启用拦截断点",
+            capture_resume_all: "全部放行挂起请求",
+            capture_clear: "清空抓包列表",
+            capture_cert_guide: "HTTPS 根证书指引…",
+            capture_settings: "代理抓包设置…",
             window_menu: "窗口",
             minimize: "最小化",
             maximize: "缩放",
@@ -140,6 +184,16 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             toggle_traffic: "Toggle Live Traffic Drawer",
             mock_menu: "Mock",
             toggle_mock: "Start / Stop Mock Server",
+            capture_menu: "Capture",
+            capture_open_module: "Open Traffic Capture",
+            capture_toggle_proxy: "Start / Stop Capture Proxy",
+            capture_toggle_system_proxy: "System Proxy",
+            capture_toggle_recording: "Pause Recording",
+            capture_toggle_breakpoints: "Enable Breakpoints",
+            capture_resume_all: "Resume All Intercepted",
+            capture_clear: "Clear Captured Traffic",
+            capture_cert_guide: "HTTPS Root CA Guide…",
+            capture_settings: "Capture Settings…",
             window_menu: "Window",
             minimize: "Minimize",
             maximize: "Zoom",
@@ -148,9 +202,19 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
     }
 }
 
-/// Rebuilds and applies the native macOS application menu bar for the given locale.
+/// Rebuilds and applies the native macOS application menu bar with default capture state.
 #[cfg(target_os = "macos")]
 pub fn apply_app_menu(app: &AppHandle, locale: UiLocale) -> Result<(), String> {
+    apply_app_menu_with_capture(app, locale, CaptureMenuState::default())
+}
+
+/// Rebuilds and applies the native macOS application menu bar reflecting live capture state.
+#[cfg(target_os = "macos")]
+pub fn apply_app_menu_with_capture(
+    app: &AppHandle,
+    locale: UiLocale,
+    capture: CaptureMenuState,
+) -> Result<(), String> {
     let labels = app_menu_labels(locale);
     let about_item = PredefinedMenuItem::about(app, Some(labels.about), None)
         .map_err(|err| format!("menu about build failed: {err}"))?;
@@ -260,6 +324,71 @@ pub fn apply_app_menu(app: &AppHandle, locale: UiLocale) -> Result<(), String> {
         .build()
         .map_err(|err| format!("mock submenu build failed: {err}"))?;
 
+    let capture_open_item =
+        MenuItemBuilder::with_id("menu:capture_open_module", labels.capture_open_module)
+            .accelerator("CmdOrCtrl+Shift+C")
+            .build(app)
+            .map_err(|err| format!("menu capture_open build failed: {err}"))?;
+    let capture_toggle_proxy_item =
+        CheckMenuItemBuilder::with_id("menu:capture_toggle_proxy", labels.capture_toggle_proxy)
+            .checked(capture.running)
+            .accelerator("CmdOrCtrl+Shift+P")
+            .build(app)
+            .map_err(|err| format!("menu capture_toggle_proxy build failed: {err}"))?;
+    let capture_sys_proxy_item = CheckMenuItemBuilder::with_id(
+        "menu:capture_toggle_system_proxy",
+        labels.capture_toggle_system_proxy,
+    )
+    .checked(capture.system_proxy_enabled)
+    .accelerator("CmdOrCtrl+Shift+Y")
+    .build(app)
+    .map_err(|err| format!("menu capture_sys_proxy build failed: {err}"))?;
+    let capture_recording_item =
+        CheckMenuItemBuilder::with_id("menu:capture_toggle_recording", labels.capture_toggle_recording)
+            .checked(capture.recording_paused)
+            .build(app)
+            .map_err(|err| format!("menu capture_recording build failed: {err}"))?;
+    let capture_bp_item = CheckMenuItemBuilder::with_id(
+        "menu:capture_toggle_breakpoints",
+        labels.capture_toggle_breakpoints,
+    )
+    .checked(capture.breakpoints_enabled)
+    .accelerator("CmdOrCtrl+Shift+B")
+    .build(app)
+    .map_err(|err| format!("menu capture_bp build failed: {err}"))?;
+    let capture_resume_item =
+        MenuItemBuilder::with_id("menu:capture_resume_all", labels.capture_resume_all)
+            .enabled(capture.pending_count > 0)
+            .build(app)
+            .map_err(|err| format!("menu capture_resume_all build failed: {err}"))?;
+    let capture_clear_item = MenuItemBuilder::with_id("menu:capture_clear", labels.capture_clear)
+        .build(app)
+        .map_err(|err| format!("menu capture_clear build failed: {err}"))?;
+    let capture_cert_item =
+        MenuItemBuilder::with_id("menu:capture_cert_guide", labels.capture_cert_guide)
+            .build(app)
+            .map_err(|err| format!("menu capture_cert_guide build failed: {err}"))?;
+    let capture_settings_item =
+        MenuItemBuilder::with_id("menu:capture_settings", labels.capture_settings)
+            .build(app)
+            .map_err(|err| format!("menu capture_settings build failed: {err}"))?;
+
+    let capture_submenu = SubmenuBuilder::new(app, labels.capture_menu)
+        .item(&capture_open_item)
+        .separator()
+        .item(&capture_toggle_proxy_item)
+        .item(&capture_sys_proxy_item)
+        .item(&capture_recording_item)
+        .separator()
+        .item(&capture_bp_item)
+        .item(&capture_resume_item)
+        .separator()
+        .item(&capture_clear_item)
+        .item(&capture_cert_item)
+        .item(&capture_settings_item)
+        .build()
+        .map_err(|err| format!("capture submenu build failed: {err}"))?;
+
     let minimize_item = PredefinedMenuItem::minimize(app, Some(labels.minimize))
         .map_err(|err| format!("menu minimize build failed: {err}"))?;
     let maximize_item = PredefinedMenuItem::maximize(app, Some(labels.maximize))
@@ -282,6 +411,7 @@ pub fn apply_app_menu(app: &AppHandle, locale: UiLocale) -> Result<(), String> {
             &edit_submenu,
             &view_submenu,
             &mock_submenu,
+            &capture_submenu,
             &window_submenu,
         ])
         .build()
@@ -320,6 +450,15 @@ pub fn install_app_menu(app: &AppHandle) -> Result<(), String> {
 /// No-op on non-macOS platforms where the native window keeps system chrome.
 #[cfg(not(target_os = "macos"))]
 pub fn apply_app_menu(_app: &AppHandle, _locale: UiLocale) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_app_menu_with_capture(
+    _app: &AppHandle,
+    _locale: UiLocale,
+    _capture: CaptureMenuState,
+) -> Result<(), String> {
     Ok(())
 }
 
@@ -363,6 +502,26 @@ mod tests {
         assert_eq!(
             map_menu_id_to_action("menu:toggle_mock"),
             Some("toggle_mock")
+        );
+        assert_eq!(
+            map_menu_id_to_action("menu:capture_open_module"),
+            Some("capture_open_module")
+        );
+        assert_eq!(
+            map_menu_id_to_action("menu:capture_toggle_proxy"),
+            Some("capture_toggle_proxy")
+        );
+        assert_eq!(
+            map_menu_id_to_action("menu:capture_toggle_system_proxy"),
+            Some("capture_toggle_system_proxy")
+        );
+        assert_eq!(
+            map_menu_id_to_action("menu:capture_toggle_breakpoints"),
+            Some("capture_toggle_breakpoints")
+        );
+        assert_eq!(
+            map_menu_id_to_action("menu:capture_settings"),
+            Some("capture_settings")
         );
         // Tray and unknown IDs must not emit frontend menu actions.
         assert_eq!(map_menu_id_to_action("show_main"), None);

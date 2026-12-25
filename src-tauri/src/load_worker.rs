@@ -1776,6 +1776,26 @@ impl LoadWorkerManager {
         Ok(true)
     }
 
+    /// Stops every currently active load worker run belonging to `workspace_id`.
+    pub async fn stop_runs_for_workspace(&self, workspace_id: &str) {
+        let run_ids: Vec<String> = {
+            let guard = self
+                .inner
+                .active_runs
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard
+                .iter()
+                .filter(|(_, entry)| entry.summary.workspace_id == workspace_id)
+                .map(|(run_id, _)| run_id.clone())
+                .collect()
+        };
+
+        for run_id in run_ids {
+            let _ = self.stop_run(&run_id).await;
+        }
+    }
+
     /// Marks the manager shut down, interrupts all in-flight startups, signals all active workers
     /// concurrently, and awaits full subprocess reclamation and `teardown_steps` completion so
     /// zero orphan processes or in-flight startups remain.

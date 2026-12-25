@@ -42,6 +42,8 @@
   --sm-primary-active: #1e465f;
   --sm-primary-soft: #e8eef3;
   --sm-on-primary: #ffffff;
+  --sm-qr-bg: #ffffff;
+  --sm-qr-fg: #111827;
 
   /* Semantic Status */
   --sm-success: #256b3a;

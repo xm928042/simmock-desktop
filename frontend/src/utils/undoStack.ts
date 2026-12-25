@@ -2,6 +2,10 @@ export const DEFAULT_UNDO_LIMIT = 50
 export const LARGE_SNAPSHOT_BYTES = 512 * 1024
 export const LARGE_SNAPSHOT_LIMIT = 5
 export const DEFAULT_COALESCE_MS = 600
+export const HISTORY_UNDO_MAX_BYTES = 16 * 1024 * 1024
+
+export type SidebarUndoScope = 'tree' | 'debug_history'
+export type UndoRoute = 'tab' | 'tree' | 'debug_history'
 
 export interface UndoEntry<T> {
   id: number
@@ -114,27 +118,83 @@ export function redoStackStep<T>(
 
 export function resolveUndoRoute(params: {
   focusInSidebar: boolean
+  sidebarScope?: SidebarUndoScope
   tabTopSeq: number | null
   treeTopSeq: number | null
+  historyTopSeq?: number | null
   direction: 'undo' | 'redo'
-}): 'tab' | 'tree' | null {
-  const { focusInSidebar, tabTopSeq, treeTopSeq, direction } = params
-  if (focusInSidebar && treeTopSeq !== null) {
-    return 'tree'
+}): UndoRoute | null {
+  const { focusInSidebar, sidebarScope, tabTopSeq, treeTopSeq, direction } = params
+  const historyTopSeq = params.historyTopSeq ?? null
+
+  if (focusInSidebar) {
+    if (sidebarScope === 'debug_history' && historyTopSeq !== null) {
+      return 'debug_history'
+    }
+    if ((sidebarScope === 'tree' || sidebarScope === undefined) && treeTopSeq !== null) {
+      return 'tree'
+    }
   }
-  if (tabTopSeq === null && treeTopSeq === null) {
-    return null
+
+  const candidates: Array<{ route: UndoRoute; seq: number }> = []
+  if (tabTopSeq !== null) candidates.push({ route: 'tab', seq: tabTopSeq })
+  if (historyTopSeq !== null) candidates.push({ route: 'debug_history', seq: historyTopSeq })
+  if (treeTopSeq !== null) candidates.push({ route: 'tree', seq: treeTopSeq })
+
+  if (candidates.length === 0) return null
+  if (candidates.length === 1) return candidates[0].route
+
+  let best = candidates[0]
+  for (let i = 1; i < candidates.length; i += 1) {
+    const cur = candidates[i]
+    if (direction === 'undo' ? cur.seq > best.seq : cur.seq < best.seq) {
+      best = cur
+    }
   }
-  if (tabTopSeq === null) {
-    return 'tree'
+  return best.route
+}
+
+export function trimUndoStackByBytes<T>(
+  stack: UndoStackState<T>,
+  getBytes: (entry: UndoEntry<T>) => number,
+  maxBytes: number,
+): UndoStackState<T> {
+  if (stack.past.length <= 1) return stack
+  const limit = Math.max(0, maxBytes)
+  const past = [...stack.past]
+  let totalBytes = past.reduce((sum, entry) => sum + Math.max(0, getBytes(entry)), 0)
+  while (past.length > 1 && totalBytes > limit) {
+    const evicted = past.shift()!
+    totalBytes -= Math.max(0, getBytes(evicted))
   }
-  if (treeTopSeq === null) {
-    return 'tab'
+  if (past.length === stack.past.length) {
+    return stack
   }
-  if (direction === 'undo') {
-    return tabTopSeq >= treeTopSeq ? 'tab' : 'tree'
+  return {
+    past,
+    future: stack.future,
   }
-  return tabTopSeq <= treeTopSeq ? 'tab' : 'tree'
+}
+
+export function estimateDebugHistoryRecordsBytes(
+  records: ReadonlyArray<{
+    request_snapshot_json: string
+    response_snapshot_json: string
+    error_json?: string | null
+    url: string
+  }>,
+): number {
+  let total = 0
+  for (const rec of records) {
+    total +=
+      (rec.request_snapshot_json.length +
+        rec.response_snapshot_json.length +
+        (rec.error_json?.length ?? 0) +
+        rec.url.length) *
+        2 +
+      256
+  }
+  return total
 }
 
 export function shouldHandleGlobalUndoShortcut(
@@ -194,10 +254,17 @@ export function isInsideMonacoElement(el: EventTarget | null): boolean {
   return Boolean(el && typeof Element !== 'undefined' && el instanceof Element && el.closest('.monaco-editor'))
 }
 
+export function getSidebarUndoScope(el: EventTarget | null): SidebarUndoScope | null {
+  if (!el || typeof Element === 'undefined' || !(el instanceof Element)) {
+    return null
+  }
+  const sidebar = el.closest('.collection-sidebar')
+  if (!sidebar) return null
+  return sidebar.getAttribute('data-sidebar-view') === 'history' ? 'debug_history' : 'tree'
+}
+
 export function isInsideCollectionSidebar(el: EventTarget | null): boolean {
-  return Boolean(
-    el && typeof Element !== 'undefined' && el instanceof Element && el.closest('.collection-sidebar'),
-  )
+  return getSidebarUndoScope(el) !== null
 }
 
 export function estimateTabSnapshotBytes(

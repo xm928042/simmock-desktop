@@ -22,7 +22,7 @@ import {
   X,
   Zap,
 } from 'lucide-vue-next'
-import { hostClient, isTauriRuntime } from '../../services/hostClient.ts'
+import { hostClient } from '../../services/hostClient.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
@@ -37,6 +37,7 @@ import {
 import { formatDurationMs } from '../../utils/durationFormat.ts'
 import { computeFloatingMenuPosition } from '../../utils/contextMenu.ts'
 import { formatHostError } from '../../utils/hostError.ts'
+import { formatShortcut } from '../../utils/shortcut.ts'
 import {
   buildHistoryTabTitle,
   buildHistoryTooltip,
@@ -795,8 +796,16 @@ function handleDuplicateRequest(req: SavedRequestSpec): void {
   }
 }
 
-function handleDeleteRequest(req: SavedRequestSpec): void {
+async function handleDeleteRequest(req: SavedRequestSpec): Promise<void> {
   closeRequestActionMenu()
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.deleteRequestTitle'),
+    message: t('confirm.deleteRequestMessage', { shortcut: formatShortcut('Z') }),
+    detail: req.url ? `${req.method} ${req.url}` : req.name || req.id,
+    confirmText: t('confirm.deleteAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   const beforeTree = requests.captureTreeSnapshot()
   const deleted = requests.deleteRequest(req.id)
   if (deleted) {
@@ -969,20 +978,23 @@ function commitRenameDir(oldDirPath: string): void {
   }
 }
 
-function handleDeleteDirRow(dirPath: string, isRoot: boolean): void {
+async function handleDeleteDirRow(dirPath: string, isRoot: boolean): Promise<void> {
   closeDirActionMenu()
   const row = flattenedRows.value.find((item) =>
     isRoot ? item.kind === 'root_group' : item.kind === 'dir' && item.dirPath === dirPath,
   )
   const count = row && (row.kind === 'dir' || row.kind === 'root_group') ? row.totalRequestCount : 0
   const displayName = isRoot ? t('workbench.ungroupedRequests') : leafDirectoryName(dirPath)
-  if (
-    count > 0 &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDeleteFolderWithRequests', { name: displayName, n: count }))
-  ) {
-    return
-  }
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.deleteFolderTitle'),
+    message:
+      count > 0
+        ? t('workbench.confirmDeleteFolderWithRequests', { name: displayName, n: count })
+        : t('confirm.deleteEmptyFolderMessage', { name: displayName }),
+    confirmText: t('confirm.deleteAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   const beforeTree = requests.captureTreeSnapshot()
   const removedIds = isRoot
     ? requests.deleteRootRequests()
@@ -1010,36 +1022,6 @@ function handleCopyFromMockApis(): void {
     recordTreeChange(beforeTree, 'undo.copyFromMockRoutes')
     const firstTab = tabs.openRequestTab(wsId, copied[0])
     tabs.markTabDirty(firstTab.id, true)
-  }
-}
-
-async function handleOpenFolderQuick(): Promise<void> {
-  clearSidebarError()
-  if (!isTauriRuntime()) {
-    showSidebarError(t('workbench.browserPreviewPickFolderHint'), 0)
-    return
-  }
-  if (
-    workspace.hasUnsavedChanges &&
-    typeof window !== 'undefined' &&
-    !window.confirm(t('workbench.confirmDiscardUnsavedSwitch'))
-  ) {
-    return
-  }
-  const prevWorkspaceId = workspace.activeWorkspaceId
-  try {
-    const picked = await hostClient.pickFolder()
-    if (!picked) return
-    const snap = await workspace.openWorkspace(picked)
-    if (snap) {
-      if (prevWorkspaceId && prevWorkspaceId !== snap.record.id) {
-        tabs.closeWorkspaceTabs(prevWorkspaceId)
-      }
-    } else if (workspace.lastError) {
-      showSidebarError(formatHostError(workspace.lastError, workbench.locale), 0)
-    }
-  } catch (err: unknown) {
-    showSidebarError(formatHostError(err, workbench.locale), 0)
   }
 }
 
@@ -1602,6 +1584,15 @@ watch(
   },
 )
 
+watch(
+  () => undoHistory.debugHistoryRevision,
+  () => {
+    if (sidebarView.value === 'history') {
+      void loadHistory()
+    }
+  },
+)
+
 watch([historySearch, historyMethodFilter], () => {
   if (sidebarView.value !== 'history') return
   if (historyDebounceTimer) clearTimeout(historyDebounceTimer)
@@ -1737,11 +1728,29 @@ function handleSaveHistoryToCollection(rec: DebugHistoryRecord): void {
   }
 }
 
-async function handleDeleteHistory(id: string): Promise<void> {
+async function handleDeleteHistory(rec: DebugHistoryRecord): Promise<void> {
+  if (undoHistory.historyUndoBusy) return
+  const targetWorkspaceId = workspace.activeWorkspaceId
+  hideHoverCard()
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.deleteHistoryTitle'),
+    message: t('confirm.deleteHistoryMessage', { shortcut: formatShortcut('Z') }),
+    detail: `${rec.method} ${rec.url || t('workbench.hoverCardEmptyUrl')}`,
+    confirmText: t('confirm.deleteAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   try {
-    const ok = await hostClient.debugHistoryDelete(id)
+    const ok = await hostClient.debugHistoryDelete(rec.id)
     if (ok) {
-      historyRecords.value = historyRecords.value.filter((r) => r.id !== id)
+      if (workspace.activeWorkspaceId === targetWorkspaceId) {
+        historyRecords.value = historyRecords.value.filter((r) => r.id !== rec.id)
+        undoHistory.recordDebugHistoryDeletion(
+          targetWorkspaceId,
+          [rec],
+          'undo.deleteHistory',
+        )
+      }
     }
   } catch {
     // Keep UI state intact if delete fails.
@@ -1749,9 +1758,33 @@ async function handleDeleteHistory(id: string): Promise<void> {
 }
 
 async function handleClearHistory(): Promise<void> {
+  if (historyRecords.value.length === 0 || undoHistory.historyUndoBusy) return
+  const targetWorkspaceId = workspace.activeWorkspaceId
+  hideHoverCard()
+  const count = historyRecords.value.length
+  const shortcut = formatShortcut('Z')
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.clearHistoryTitle'),
+    message: targetWorkspaceId
+      ? t('confirm.clearHistoryWorkspaceMessage', { n: count, shortcut })
+      : t('confirm.clearHistoryAllMessage', { n: count, shortcut }),
+    confirmText: t('confirm.clearAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   try {
-    await hostClient.debugHistoryClear(workspace.activeWorkspaceId)
-    historyRecords.value = []
+    const deleted = await hostClient.debugHistoryClearReturning(targetWorkspaceId)
+    if (workspace.activeWorkspaceId === targetWorkspaceId) {
+      historyRecords.value = []
+      if (deleted.length > 0) {
+        undoHistory.recordDebugHistoryDeletion(
+          targetWorkspaceId,
+          deleted,
+          'undo.clearHistory',
+          { count: deleted.length },
+        )
+      }
+    }
   } catch {
     // Keep UI state intact if clear fails.
   }
@@ -1778,6 +1811,7 @@ onBeforeUnmount(() => {
     class="collection-sidebar"
     :class="{ 'has-open-menu': createMenuOpen }"
     :style="{ width: `${workbench.sidebarWidth}px` }"
+    :data-sidebar-view="sidebarView"
     data-testid="request-collection-sidebar"
   >
     <!-- Parse Error Diagnostic Banner -->
@@ -2095,7 +2129,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="row-action-btn row-action-btn--danger"
                 :title="t('workbench.historyDelete')"
-                @click="handleDeleteHistory(item.rec.id)"
+                @click="handleDeleteHistory(item.rec)"
               >
                 <Trash2 :size="12" />
               </button>
@@ -2128,14 +2162,6 @@ onBeforeUnmount(() => {
           >
             <Plus :size="13" />
             <span>{{ t('workbench.workspaceCreate') }}</span>
-          </button>
-          <button
-            type="button"
-            class="sm-btn sm-btn--sm"
-            @click="handleOpenFolderQuick"
-          >
-            <FolderOpen :size="13" />
-            <span>{{ t('workbench.workspaceOpen') }}</span>
           </button>
         </div>
       </div>
@@ -3285,16 +3311,24 @@ onBeforeUnmount(() => {
 .view-switch-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   gap: 5px;
+  min-width: 0;
   height: 24px;
-  padding: 0 14px;
+  padding: 0 8px;
   border: none;
   border-radius: var(--sm-wb-radius-xs);
   background: transparent;
   color: var(--sm-wb-text-secondary);
   font-size: 11.5px;
   font-weight: 500;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.view-switch-btn:hover:not(.is-active) {
+  background: var(--sm-wb-hover);
+  color: var(--sm-wb-text);
 }
 
 .view-switch-btn.is-active {

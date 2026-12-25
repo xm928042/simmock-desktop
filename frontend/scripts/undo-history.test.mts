@@ -20,19 +20,24 @@ import { createKvRow } from '../src/utils/apiDraft.ts'
 import {
   createUndoStack,
   DEFAULT_UNDO_LIMIT,
+  estimateDebugHistoryRecordsBytes,
   estimateTabSnapshotBytes,
   LARGE_SNAPSHOT_BYTES,
   pushUndoEntry,
   redoStackStep,
   resolveUndoRoute,
   shouldHandleGlobalUndoShortcut,
+  trimUndoStackByBytes,
   undoStackStep,
 } from '../src/utils/undoStack.ts'
+import type { DebugHistoryRecord } from '../src/types/host.ts'
 
 function setupStores() {
   setActivePinia(createPinia())
   const demoTransport = createBrowserDemoTransport()
   let failSaveRequests = false
+  let failHistoryRestore = false
+  let failHistoryDeleteBatch = false
 
   const transport: HostTransport = {
     async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -41,6 +46,20 @@ function setupStores() {
           code: 'IO_ERROR',
           message_zh: '模拟写入失败',
           message_en: 'Simulated write failure',
+        }
+      }
+      if (cmd === HOST_IPC_COMMANDS.debugHistoryRestore && failHistoryRestore) {
+        throw {
+          code: 'DB_ERROR',
+          message_zh: '模拟恢复失败',
+          message_en: 'Simulated restore failure',
+        }
+      }
+      if (cmd === HOST_IPC_COMMANDS.debugHistoryDeleteBatch && failHistoryDeleteBatch) {
+        throw {
+          code: 'DB_ERROR',
+          message_zh: '模拟批量删除失败',
+          message_en: 'Simulated batch delete failure',
         }
       }
       return demoTransport.invoke<T>(cmd, args)
@@ -59,8 +78,10 @@ function setupStores() {
   workspace.setClient(client)
   requests.setClient(client)
   debug.setClient(client)
+  undoHistory.setClient(client)
 
   return {
+    client,
     workspace,
     requests,
     tabs,
@@ -68,6 +89,12 @@ function setupStores() {
     undoHistory,
     setFailSaveRequests(val: boolean) {
       failSaveRequests = val
+    },
+    setFailHistoryRestore(val: boolean) {
+      failHistoryRestore = val
+    },
+    setFailHistoryDeleteBatch(val: boolean) {
+      failHistoryDeleteBatch = val
     },
   }
 }
@@ -413,4 +440,280 @@ test('undoHistory store undoes/redoes tree mutations and rolls back on persist f
   // Switching/clearing clears tree history
   undoHistory.clearAll()
   assert.equal(undoHistory.getNextAction('undo', { activeTabId: null, focusInSidebar: true }), null)
+})
+
+function makeHistoryRecord(
+  id: string,
+  workspaceId: string | null,
+  createdAtUtc: string,
+  payloadSize = 16,
+): DebugHistoryRecord {
+  const payload = 'x'.repeat(payloadSize)
+  return {
+    id,
+    workspace_id: workspaceId,
+    protocol: 'http',
+    method: 'GET',
+    url: `https://api.example.com/${id}`,
+    status_code: 200,
+    latency_ms: 10,
+    response_size_bytes: payload.length,
+    request_snapshot_json: `{"body":"${payload}"}`,
+    response_snapshot_json: '{"ok":true}',
+    error_json: null,
+    created_at_utc: createdAtUtc,
+  }
+}
+
+test('resolveUndoRoute handles 3-stack sidebar scope and global timeline arbitration', () => {
+  // Sidebar in history view prefers debug_history over newer tab/tree
+  assert.equal(
+    resolveUndoRoute({
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      tabTopSeq: 9,
+      treeTopSeq: 8,
+      historyTopSeq: 3,
+      direction: 'undo',
+    }),
+    'debug_history',
+  )
+  // Empty history stack in history sidebar view falls back by seq
+  assert.equal(
+    resolveUndoRoute({
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      tabTopSeq: 9,
+      treeTopSeq: 4,
+      historyTopSeq: null,
+      direction: 'undo',
+    }),
+    'tab',
+  )
+  // Sidebar in collections view prefers tree
+  assert.equal(
+    resolveUndoRoute({
+      focusInSidebar: true,
+      sidebarScope: 'tree',
+      tabTopSeq: 9,
+      treeTopSeq: 2,
+      historyTopSeq: 10,
+      direction: 'undo',
+    }),
+    'tree',
+  )
+  // Global focus (e.g. after modal close) picks max seq on undo, min seq on redo
+  assert.equal(
+    resolveUndoRoute({
+      focusInSidebar: false,
+      tabTopSeq: 5,
+      treeTopSeq: 3,
+      historyTopSeq: 7,
+      direction: 'undo',
+    }),
+    'debug_history',
+  )
+  assert.equal(
+    resolveUndoRoute({
+      focusInSidebar: false,
+      tabTopSeq: 5,
+      treeTopSeq: 3,
+      historyTopSeq: 7,
+      direction: 'redo',
+    }),
+    'tree',
+  )
+})
+
+test('trimUndoStackByBytes evicts oldest entries while keeping at least the newest one', () => {
+  let stack = createUndoStack<{ records: DebugHistoryRecord[] }>()
+  const makeEntry = (n: number, size: number) => ({
+    id: n,
+    seq: n,
+    labelKey: 'undo.clearHistory',
+    before: { records: [makeHistoryRecord(`h-${n}`, 'ws-1', `2026-12-24T00:00:0${n}Z`, size)] },
+    after: { records: [] },
+    timestamp: n,
+  })
+  stack = pushUndoEntry(stack, makeEntry(1, 200), { canCoalesce: false })
+  stack = pushUndoEntry(stack, makeEntry(2, 200), { canCoalesce: false })
+  stack = pushUndoEntry(stack, makeEntry(3, 200), { canCoalesce: false })
+
+  const oneEntryBytes = estimateDebugHistoryRecordsBytes(stack.past[0].before.records)
+  const trimmed = trimUndoStackByBytes(
+    stack,
+    (entry) => estimateDebugHistoryRecordsBytes(entry.before.records),
+    oneEntryBytes + 10,
+  )
+  assert.equal(trimmed.past.length, 1)
+  assert.equal(trimmed.past[0].id, 3)
+
+  // Even when maxBytes is 0, keep the newest single entry
+  const keepOne = trimUndoStackByBytes(
+    stack,
+    (entry) => estimateDebugHistoryRecordsBytes(entry.before.records),
+    0,
+  )
+  assert.equal(keepOne.past.length, 1)
+  assert.equal(keepOne.past[0].id, 3)
+})
+
+test('undoHistory store undoes/redoes debug history delete and clear without wiping new rows', async () => {
+  const {
+    client,
+    workspace,
+    undoHistory,
+    setFailHistoryRestore,
+    setFailHistoryDeleteBatch,
+  } = setupStores()
+  const list = await workspace.refreshWorkspaces()
+  const wsId = list[0].record.id
+  await workspace.selectWorkspace(wsId)
+
+  const h1 = makeHistoryRecord('h-1', wsId, '2026-12-24T01:00:00Z')
+  const h2 = makeHistoryRecord('h-2', wsId, '2026-12-24T02:00:00Z')
+  const hNew = makeHistoryRecord('h-new', wsId, '2026-12-24T03:00:00Z')
+  await client.debugHistoryRestore([h1, h2])
+
+  // Single delete -> undo -> redo
+  assert.equal(await client.debugHistoryDelete('h-1'), true)
+  undoHistory.recordDebugHistoryDeletion(wsId, [h1], 'undo.deleteHistory')
+  const rev0 = undoHistory.debugHistoryRevision
+
+  const undoSingle = await undoHistory.executeUndo({
+    activeTabId: null,
+    focusInSidebar: true,
+    sidebarScope: 'debug_history',
+    translate,
+  })
+  assert.equal(undoSingle, true)
+  assert.equal(undoHistory.debugHistoryRevision, rev0 + 1)
+  assert.equal(undoHistory.toast?.tone, 'info')
+  let rows = await client.debugHistoryList({ workspace_id: wsId, limit: 50 })
+  assert.deepEqual(rows.map((r) => r.id), ['h-2', 'h-1'])
+
+  const redoSingle = await undoHistory.executeRedo({
+    activeTabId: null,
+    focusInSidebar: false,
+    translate,
+  })
+  assert.equal(redoSingle, true)
+  rows = await client.debugHistoryList({ workspace_id: wsId, limit: 50 })
+  assert.deepEqual(rows.map((r) => r.id), ['h-2'])
+
+  // Clear returning -> undo -> insert new row -> redo deletes ONLY cleared IDs
+  await client.debugHistoryRestore([h1])
+  const cleared = await client.debugHistoryClearReturning(wsId)
+  assert.equal(cleared.length, 2)
+  undoHistory.recordDebugHistoryDeletion(wsId, cleared, 'undo.clearHistory', {
+    count: cleared.length,
+  })
+
+  assert.equal(
+    await undoHistory.executeUndo({
+      activeTabId: null,
+      focusInSidebar: false,
+      translate,
+    }),
+    true,
+  )
+  await client.debugHistoryRestore([hNew])
+
+  // Failure on redo rolls back stack cleanly
+  setFailHistoryDeleteBatch(true)
+  assert.equal(
+    await undoHistory.executeRedo({
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      translate,
+    }),
+    false,
+  )
+  assert.equal(undoHistory.toast?.tone, 'danger')
+  assert.equal(
+    undoHistory.getNextAction('redo', {
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+    })?.labelKey,
+    'undo.clearHistory',
+  )
+  setFailHistoryDeleteBatch(false)
+
+  // Succeed redo: h-1 and h-2 deleted, h-new preserved
+  assert.equal(
+    await undoHistory.executeRedo({
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      translate,
+    }),
+    true,
+  )
+  rows = await client.debugHistoryList({ workspace_id: wsId, limit: 50 })
+  assert.deepEqual(rows.map((r) => r.id), ['h-new'])
+
+  // Failure on undo rolls back stack cleanly
+  setFailHistoryRestore(true)
+  assert.equal(
+    await undoHistory.executeUndo({
+      activeTabId: null,
+      focusInSidebar: false,
+      translate,
+    }),
+    false,
+  )
+  assert.equal(undoHistory.toast?.tone, 'danger')
+  assert.equal(
+    undoHistory.getNextAction('undo', { activeTabId: null, focusInSidebar: false })?.labelKey,
+    'undo.clearHistory',
+  )
+  setFailHistoryRestore(false)
+
+  // clearAll clears history undo stack on workspace switch
+  undoHistory.clearAll()
+  assert.equal(
+    undoHistory.getNextAction('undo', {
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+    }),
+    null,
+  )
+})
+
+test('undoHistory store supports debug history undo/redo in quick-request mode (null workspace)', async () => {
+  const { client, workspace, undoHistory } = setupStores()
+  assert.equal(workspace.activeWorkspaceId, null)
+
+  const q1 = makeHistoryRecord('q-1', null, '2026-12-24T04:00:00Z')
+  await client.debugHistoryRestore([q1])
+  const cleared = await client.debugHistoryClearReturning(null)
+  assert.equal(cleared.length, 1)
+  undoHistory.recordDebugHistoryDeletion(null, cleared, 'undo.clearHistory', { count: 1 })
+
+  assert.equal(
+    await undoHistory.executeUndo({
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      translate,
+    }),
+    true,
+  )
+  let quickRows = await client.debugHistoryList({ workspace_id: '', limit: 50 })
+  assert.deepEqual(quickRows.map((r) => r.id), ['q-1'])
+
+  assert.equal(
+    await undoHistory.executeRedo({
+      activeTabId: null,
+      focusInSidebar: true,
+      sidebarScope: 'debug_history',
+      translate,
+    }),
+    true,
+  )
+  quickRows = await client.debugHistoryList({ workspace_id: '', limit: 50 })
+  assert.deepEqual(quickRows, [])
 })

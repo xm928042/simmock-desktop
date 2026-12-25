@@ -171,8 +171,10 @@ test('Light and Dark MASTER.md tokens satisfy WCAG >= 4.5:1 across text and meth
 
 test('formatShortcut adapts to macOS vs Windows/Linux', () => {
   assert.equal(formatShortcut('K', 'macos'), '⌘K')
+  assert.equal(formatShortcut('Z', 'macos'), '⌘Z')
   assert.equal(formatShortcut('Enter', 'macos'), '⌘↵')
   assert.equal(formatShortcut('K', 'windows'), 'Ctrl+K')
+  assert.equal(formatShortcut('Z', 'windows'), 'Ctrl+Z')
   assert.equal(formatShortcut('K', 'linux'), 'Ctrl+K')
 })
 

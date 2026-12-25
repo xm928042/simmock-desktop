@@ -301,7 +301,15 @@ function handleDuplicateRoute(api: ApiSpec): void {
   }
 }
 
-function handleDeleteRoute(api: ApiSpec): void {
+async function handleDeleteRoute(api: ApiSpec): Promise<void> {
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.deleteApiTitle'),
+    message: t('confirm.deleteApiMessage'),
+    detail: `${api.method} ${api.path}`,
+    confirmText: t('confirm.deleteAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   const key = computeApiKey(api)
   const deleted = workspace.deleteApi(key)
   if (deleted && workbench.selectedMockApiKey === key) {
@@ -324,7 +332,14 @@ function handleCommitNewDir(): void {
   creatingDir.value = false
 }
 
-function handleDeleteDir(dirPath: string): void {
+async function handleDeleteDir(dirPath: string): Promise<void> {
+  const accepted = await workbench.requestConfirm({
+    title: t('confirm.deleteFolderTitle'),
+    message: t('confirm.deleteMockDirMessage', { name: dirPath }),
+    confirmText: t('confirm.deleteAction'),
+    tone: 'danger',
+  })
+  if (!accepted) return
   workspace.deleteDirectory(dirPath)
 }
 

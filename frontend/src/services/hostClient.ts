@@ -13,10 +13,36 @@ import {
   type SyncPlan,
 } from '../types/contracts.ts'
 import {
+  DEFAULT_WORKSPACE_DIR_NAME,
+  getDirectParentDir,
+  normalizePathForCompare,
+  resolveWorkspaceDataDirPreview,
+} from '../utils/workspacePath.ts'
+import {
+  EVENT_CAPTURE_ENTRY_BATCH,
+  EVENT_CAPTURE_INTERCEPT_PENDING,
+  EVENT_CAPTURE_STATUS_CHANGED,
   EVENT_MENU_ACTION,
   EVENT_MOCK_TRAFFIC,
   EVENT_WORKSPACE_CHANGED,
+  type CaInfo,
+  type CaTrustState,
+  type BreakpointScope,
+  type CaptureBreakpointRule,
+  type CaptureEntryDetail,
+  type CaptureEntrySummary,
+  type CaptureLanInfo,
+  type CaptureListFilter,
+  type CaptureRewriteRule,
+  type CaptureSettings,
+  type CaptureStatus,
+  type InterceptPendingEvent,
+  type InterceptResolution,
   type MenuActionEvent,
+  type PendingIntercept,
+  type ReplayAdvancedReport,
+  type ReplayAdvancedRequest,
+  type SysProxySnapshot,
   type ActiveLoadRunSummary,
   type BankOperationExecuteRequest,
   type BankOperationResult,
@@ -74,6 +100,7 @@ import {
   type TemplatizeResult,
   type TrayServiceSummary,
   type UnlistenFn,
+  type WorkspaceFolderInspection,
   type WorkspaceRecord,
   type WorkspaceReloadNotification,
   type WorkspaceSnapshot,
@@ -84,17 +111,20 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (67 canonical commands in Rust)
+// Canonical IPC Command Registry (71 canonical commands in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
-  // Workspace Management (14)
+  // Workspace Management (17)
   workspaceList: 'workspace_list',
   workspaceOpen: 'workspace_open',
   workspaceCreate: 'workspace_create',
+  workspaceInspectFolder: 'workspace_inspect_folder',
   workspaceSave: 'workspace_save',
   workspaceSaveRequests: 'workspace_save_requests',
   workspaceClose: 'workspace_close',
+  workspaceRemove: 'workspace_remove',
+  workspaceOpenInFileManager: 'workspace_open_in_file_manager',
   workspaceGetSnapshot: 'workspace_get_snapshot',
   workspaceSetActiveEnv: 'workspace_set_active_env',
   workspaceSetPortOverride: 'workspace_set_port_override',
@@ -112,12 +142,15 @@ export const HOST_IPC_COMMANDS = {
   exampleVersionsList: 'example_versions_list',
   exampleVersionSnapshot: 'example_version_snapshot',
   exampleVersionRollback: 'example_version_rollback',
-  // Multi-Protocol Debug & Helpers (16)
+  // Multi-Protocol Debug & Helpers (19)
   debugExecuteHttp: 'debug_execute_http',
   debugCancelRequest: 'debug_cancel_request',
   debugHistoryList: 'debug_history_list',
   debugHistoryDelete: 'debug_history_delete',
   debugHistoryClear: 'debug_history_clear',
+  debugHistoryClearReturning: 'debug_history_clear_returning',
+  debugHistoryRestore: 'debug_history_restore',
+  debugHistoryDeleteBatch: 'debug_history_delete_batch',
   debugSaveResponseFile: 'debug_save_response_file',
   debugApplyExtractedVars: 'debug_apply_extracted_vars',
   debugExecuteGraphQl: 'debug_execute_graphql',
@@ -164,6 +197,47 @@ export const HOST_IPC_COMMANDS = {
   updateTrayServices: 'update_tray_services',
   setCloseBehavior: 'set_close_behavior',
   setAppLocale: 'set_app_locale',
+  // HTTP/HTTPS Traffic Capture Proxy (29)
+  captureGetStatus: 'capture_get_status',
+  captureStart: 'capture_start',
+  captureStop: 'capture_stop',
+  capturePauseRecording: 'capture_pause_recording',
+  captureGetSettings: 'capture_get_settings',
+  captureUpdateSettings: 'capture_update_settings',
+  captureSetSystemProxy: 'capture_set_system_proxy',
+  captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
+  captureCheckStaleProxySnapshot: 'capture_check_stale_proxy_snapshot',
+  captureRestoreStaleProxy: 'capture_restore_stale_proxy',
+  captureDismissStaleProxy: 'capture_dismiss_stale_proxy',
+  captureGetCaInfo: 'capture_get_ca_info',
+  captureCheckCaTrust: 'capture_check_ca_trust',
+  captureRegenerateCa: 'capture_regenerate_ca',
+  captureExportCa: 'capture_export_ca',
+  captureAddDomainRule: 'capture_add_domain_rule',
+  captureRemoveDomainRule: 'capture_remove_domain_rule',
+  captureListBreakpoints: 'capture_list_breakpoints',
+  captureSaveBreakpoint: 'capture_save_breakpoint',
+  captureDeleteBreakpoint: 'capture_delete_breakpoint',
+  captureSetBreakpointsEnabled: 'capture_set_breakpoints_enabled',
+  captureSetInterceptModes: 'capture_set_intercept_modes',
+  captureListPendingIntercepts: 'capture_list_pending_intercepts',
+  captureResolveIntercept: 'capture_resolve_intercept',
+  captureResumeAllIntercepts: 'capture_resume_all_intercepts',
+  captureListEntries: 'capture_list_entries',
+  captureGetEntryDetail: 'capture_get_entry_detail',
+  captureDeleteEntries: 'capture_delete_entries',
+  captureDeleteEntriesByHost: 'capture_delete_entries_by_host',
+  captureClearEntries: 'capture_clear_entries',
+  captureReplayEntry: 'capture_replay_entry',
+  captureReplayAdvanced: 'capture_replay_advanced',
+  captureExportHar: 'capture_export_har',
+  captureImportHar: 'capture_import_har',
+  captureLaunchBrowser: 'capture_launch_browser',
+  captureLaunchTerminal: 'capture_launch_terminal',
+  captureListRewriteRules: 'capture_list_rewrite_rules',
+  captureSaveRewriteRule: 'capture_save_rewrite_rule',
+  captureDeleteRewriteRule: 'capture_delete_rewrite_rule',
+  captureGetLanInfo: 'capture_get_lan_info',
 } as const
 
 export interface HostChannelHandle<T> {
@@ -1189,6 +1263,102 @@ export function createBrowserDemoTransport(): HostTransport {
   const secretsVault = new Map<string, Map<string, string>>()
   const listeners = new Map<string, Set<(payload: unknown) => void>>()
   const demoWsSessions = new Map<string, { onEvent: unknown }>()
+  let demoDebugHistory: DebugHistoryRecord[] = []
+  const emitDemo = (eventName: string, payload: unknown): void => {
+    const set = listeners.get(eventName)
+    if (!set) return
+    for (const cb of set) {
+      try {
+        cb(payload)
+      } catch {
+        // Ignore preview listener errors.
+      }
+    }
+  }
+  let demoCaptureSettings: CaptureSettings = {
+    port: 8888,
+    bind_host: '127.0.0.1',
+    auto_system_proxy: false,
+    capture_loopback: false,
+    upstream_proxy_mode: 'auto_follow_original',
+    manual_upstream_proxy: null,
+    https_decrypt_mode: 'all',
+    decrypt_whitelist: [],
+    decrypt_blacklist: [],
+    bypass_domains: ['localhost', '127.0.0.1', '::1', '*.local'],
+    allow_insecure_upstream: false,
+    auto_bypass_https_when_ca_untrusted: true,
+    breakpoint_timeout_secs: 120,
+    breakpoint_max_body_bytes: 4 * 1024 * 1024,
+    replay_skip_breakpoints: true,
+    breakpoint_scope: 'all',
+    breakpoint_skip_static_assets: false,
+    memory_window_limit: 2000,
+    sqlite_max_entries: 10000,
+    body_preview_max_bytes: 2 * 1024 * 1024,
+    clear_on_exit: false,
+    redact_sensitive_on_export: true,
+    throttle_profile: 'off',
+    throttle_latency_ms: 0,
+    throttle_download_kbps: 0,
+    throttle_upload_kbps: 0,
+    hidden_hosts: [],
+  }
+  let demoCaptureStatus: CaptureStatus = {
+    running: false,
+    port: 8888,
+    bind_host: '127.0.0.1',
+    recording_paused: false,
+    system_proxy_enabled: false,
+    active_upstream_proxy: null,
+    breakpoints_enabled: false,
+    intercept_request_enabled: false,
+    intercept_response_enabled: false,
+    breakpoint_scope: 'all',
+    pending_intercept_count: 0,
+    stale_proxy_snapshot: null,
+    total_captured: 0,
+    dropped_samples: 0,
+    ca_trust_state: 'untrusted',
+    https_mitm_active: false,
+    sys_proxy_override_interface: null,
+  }
+  const computeDemoMitmActive = (): boolean => {
+    if (demoCaptureSettings.https_decrypt_mode === 'http_only') return false
+    if (demoCaptureSettings.auto_bypass_https_when_ca_untrusted) {
+      return demoCaInfo.trust_state === 'trusted'
+    }
+    return true
+  }
+  let demoCaptureBreakpoints: CaptureBreakpointRule[] = []
+  let demoCaptureRewriteRules: CaptureRewriteRule[] = []
+  const demoCaptureEntries: CaptureEntryDetail[] = []
+  let demoCaptureSeq = 1
+  const demoCaInfo: CaInfo = {
+    subject: 'SimMock Local Proxy CA (DEMO)',
+    fingerprint_sha256: 'A4:12:8E:30:9C:55:B2:01:44:7F:D1:8A:90:CE:12:55:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:9F',
+    spki_sha256_base64: 'ZGVtb1Nwa2lTaGEyNTZGaW5nZXJwcmludERlbW9LZXk=',
+    not_before_utc: new Date(Date.now() - 86400_000).toISOString(),
+    not_after_utc: new Date(Date.now() + 365 * 3 * 86400_000).toISOString(),
+    cert_path: '~/.local/share/dev.simmock.desktop/capture/ca/root-ca.crt',
+    exported: false,
+    trust_state: 'untrusted',
+  }
+  const compareHistoryDesc = (a: DebugHistoryRecord, b: DebugHistoryRecord): number => {
+    if (b.created_at_utc !== a.created_at_utc) {
+      return b.created_at_utc > a.created_at_utc ? 1 : -1
+    }
+    if (b.id !== a.id) {
+      return b.id > a.id ? 1 : -1
+    }
+    return 0
+  }
+  const matchesHistoryBucket = (rec: DebugHistoryRecord, workspaceId: unknown): boolean => {
+    if (workspaceId === undefined || workspaceId === null) return true
+    const trimmed = String(workspaceId).trim()
+    if (!trimmed) return rec.workspace_id === null
+    return rec.workspace_id === trimmed
+  }
   let versionSeq = 1
   let wsSeq = 1
   let runSeq = 1
@@ -1372,18 +1542,76 @@ export function createBrowserDemoTransport(): HostTransport {
         if (!rootPath) {
           throw hostError('desktop.invalid_input', '工作区路径不能为空', 'root_path must not be empty')
         }
+        const normalizedRoot = rootPath.replace(/[\\/]+$/, '') || rootPath
         for (const entry of workspaces.values()) {
-          if (entry.snapshot.record.root_path === rootPath) {
+          const entryRoot = entry.snapshot.record.root_path.replace(/[\\/]+$/, '') || entry.snapshot.record.root_path
+          if (entryRoot === normalizedRoot) {
             entry.isOpen = true
             entry.snapshot.mock_status = activeMocks.get(entry.snapshot.record.id) ?? null
             return cloneDeep(entry.snapshot)
           }
+        }
+        const childMatches: Array<{ label: string; entry: DemoWorkspaceEntry }> = []
+        for (const entry of workspaces.values()) {
+          if (getDirectParentDir(entry.snapshot.record.root_path) === normalizedRoot) {
+            const parts = entry.snapshot.record.root_path.replace(/[\\/]+$/, '').split(/[\\/]/)
+            childMatches.push({ label: parts[parts.length - 1] ?? entry.snapshot.record.name, entry })
+          }
+        }
+        if (childMatches.length === 1) {
+          const only = childMatches[0].entry
+          only.isOpen = true
+          only.snapshot.mock_status = activeMocks.get(only.snapshot.record.id) ?? null
+          return cloneDeep(only.snapshot)
+        }
+        if (childMatches.length > 1) {
+          const names = childMatches
+            .map((item) => item.label)
+            .sort()
+            .join(', ')
+          throw hostError(
+            'desktop.workspace_selection_ambiguous',
+            `目录 \`${normalizedRoot}\` 下存在多个 SimMock 工作区：${names}，请直接选择具体子工作区目录打开`,
+            `Directory \`${normalizedRoot}\` contains multiple SimMock workspaces: ${names}; please select a specific workspace folder to open`,
+          )
         }
         throw hostError(
           'desktop.not_found',
           `未找到工作区目录 \`${rootPath}\``,
           `Workspace directory \`${rootPath}\` not found`,
         )
+      }
+
+      case HOST_IPC_COMMANDS.workspaceInspectFolder: {
+        const folderPath = String(args.folderPath ?? '').trim()
+        if (!folderPath) {
+          throw hostError('desktop.invalid_input', '目录路径不能为空', 'folder_path must not be empty')
+        }
+        const normalizedFolder = normalizePathForCompare(folderPath)
+        for (const entry of workspaces.values()) {
+          const entryRoot = normalizePathForCompare(entry.snapshot.record.root_path)
+          if (entryRoot === normalizedFolder) {
+            const meta = entry.snapshot.project.project
+            return {
+              status: 'existing_workspace',
+              resolved_path: entry.snapshot.record.root_path,
+              project_code: meta.code,
+              name: meta.name,
+              default_port: meta.default_port,
+              message_zh: null,
+              message_en: null,
+            } satisfies WorkspaceFolderInspection
+          }
+        }
+        return {
+          status: 'empty_or_new',
+          resolved_path: normalizedFolder,
+          project_code: null,
+          name: null,
+          default_port: null,
+          message_zh: null,
+          message_en: null,
+        } satisfies WorkspaceFolderInspection
       }
 
       case HOST_IPC_COMMANDS.workspaceCreate: {
@@ -1394,12 +1622,15 @@ export function createBrowserDemoTransport(): HostTransport {
         if (!rootPath) {
           throw hostError('desktop.invalid_input', '工作区路径不能为空', 'root_path must not be empty')
         }
+        const dataRoot =
+          resolveWorkspaceDataDirPreview(rootPath, name, projectCode) ||
+          resolveWorkspaceDataDirPreview(rootPath, DEFAULT_WORKSPACE_DIR_NAME)
         for (const entry of workspaces.values()) {
-          if (entry.snapshot.record.root_path === rootPath) {
+          if (entry.snapshot.record.root_path === dataRoot) {
             throw hostError(
               'desktop.workspace_already_exists',
-              `目录 \`${rootPath}\` 已存在 \`simmock.project.json\`，请改用打开工作区`,
-              `Directory \`${rootPath}\` already contains \`simmock.project.json\`; open it instead`,
+              `目录 \`${dataRoot}\` 已存在 \`simmock.project.json\`，请改用打开工作区`,
+              `Directory \`${dataRoot}\` already contains \`simmock.project.json\`; open it instead`,
             )
           }
         }
@@ -1443,7 +1674,7 @@ export function createBrowserDemoTransport(): HostTransport {
         }
         const record: WorkspaceRecord = {
           id,
-          root_path: rootPath,
+          root_path: dataRoot,
           project_code: projectCode,
           name,
           local_port_override: null,
@@ -1515,6 +1746,24 @@ export function createBrowserDemoTransport(): HostTransport {
         entry.isOpen = false
         activeMocks.delete(workspaceId)
         entry.snapshot.mock_status = null
+        return undefined
+      }
+
+      case HOST_IPC_COMMANDS.workspaceRemove: {
+        const workspaceId = String(args.workspaceId ?? '')
+        const existed = workspaces.delete(workspaceId)
+        activeMocks.delete(workspaceId)
+        for (const [runId, summary] of activeRuns.entries()) {
+          if (summary.workspace_id === workspaceId) {
+            activeRuns.delete(runId)
+          }
+        }
+        return existed
+      }
+
+      case HOST_IPC_COMMANDS.workspaceOpenInFileManager: {
+        const workspaceId = String(args.workspaceId ?? '')
+        requireWorkspace(workspaceId)
         return undefined
       }
 
@@ -1848,15 +2097,74 @@ export function createBrowserDemoTransport(): HostTransport {
       }
 
       case HOST_IPC_COMMANDS.debugHistoryList: {
-        return []
+        const query = (args.query as DebugHistoryQuery | undefined) ?? {}
+        const limit = Math.max(1, Math.min(500, query.limit ?? 100))
+        const methodFilter = query.method?.trim().toUpperCase() || ''
+        const searchFilter = query.search?.trim().toLowerCase() || ''
+        return demoDebugHistory
+          .filter((rec) => {
+            if (!matchesHistoryBucket(rec, query.workspace_id)) return false
+            if (methodFilter && rec.method.toUpperCase() !== methodFilter) return false
+            if (
+              searchFilter &&
+              !rec.url.toLowerCase().includes(searchFilter) &&
+              !rec.method.toLowerCase().includes(searchFilter)
+            ) {
+              return false
+            }
+            return true
+          })
+          .sort(compareHistoryDesc)
+          .slice(0, limit)
+          .map((rec) => cloneDeep(rec))
       }
 
       case HOST_IPC_COMMANDS.debugHistoryDelete: {
-        return false
+        const id = String(args.id ?? '')
+        const beforeLen = demoDebugHistory.length
+        demoDebugHistory = demoDebugHistory.filter((rec) => rec.id !== id)
+        return demoDebugHistory.length < beforeLen
       }
 
       case HOST_IPC_COMMANDS.debugHistoryClear: {
-        return 0
+        const removed = demoDebugHistory.filter((rec) => matchesHistoryBucket(rec, args.workspaceId))
+        demoDebugHistory = demoDebugHistory.filter((rec) => !matchesHistoryBucket(rec, args.workspaceId))
+        return removed.length
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryClearReturning: {
+        const removed = demoDebugHistory
+          .filter((rec) => matchesHistoryBucket(rec, args.workspaceId))
+          .sort(compareHistoryDesc)
+          .map((rec) => cloneDeep(rec))
+        demoDebugHistory = demoDebugHistory.filter((rec) => !matchesHistoryBucket(rec, args.workspaceId))
+        return removed
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryRestore: {
+        const records = Array.isArray(args.records) ? (args.records as DebugHistoryRecord[]) : []
+        const byId = new Map(demoDebugHistory.map((rec) => [rec.id, rec]))
+        let restored = 0
+        for (const rec of records) {
+          if (!rec || typeof rec.id !== 'string' || !rec.id.trim()) continue
+          byId.set(rec.id, cloneDeep(rec))
+          restored += 1
+        }
+        demoDebugHistory = Array.from(byId.values())
+        return restored
+      }
+
+      case HOST_IPC_COMMANDS.debugHistoryDeleteBatch: {
+        const ids = Array.isArray(args.ids) ? args.ids : []
+        const idSet = new Set(
+          ids
+            .map((raw) => (typeof raw === 'string' ? raw.trim() : ''))
+            .filter((id) => id.length > 0),
+        )
+        if (idSet.size === 0) return 0
+        const beforeLen = demoDebugHistory.length
+        demoDebugHistory = demoDebugHistory.filter((rec) => !idSet.has(rec.id))
+        return beforeLen - demoDebugHistory.length
       }
 
       case HOST_IPC_COMMANDS.debugSaveResponseFile: {
@@ -2886,6 +3194,423 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.saveFile:
         return null
 
+      case HOST_IPC_COMMANDS.captureGetStatus:
+        return { ...demoCaptureStatus }
+      case HOST_IPC_COMMANDS.captureStart:
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          running: true,
+          port: demoCaptureSettings.port,
+          https_mitm_active: computeDemoMitmActive(),
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      case HOST_IPC_COMMANDS.captureStop:
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          running: false,
+          system_proxy_enabled: false,
+          pending_intercept_count: 0,
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      case HOST_IPC_COMMANDS.capturePauseRecording:
+        demoCaptureStatus = { ...demoCaptureStatus, recording_paused: Boolean(args.paused) }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      case HOST_IPC_COMMANDS.captureGetSettings:
+        return { ...demoCaptureSettings }
+      case HOST_IPC_COMMANDS.captureUpdateSettings: {
+        const next = (args.settings ?? demoCaptureSettings) as CaptureSettings
+        demoCaptureSettings = { ...next }
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          port: next.port,
+          bind_host: next.bind_host,
+          https_mitm_active: computeDemoMitmActive(),
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      }
+      case HOST_IPC_COMMANDS.captureSetSystemProxy: {
+        const enabled = Boolean(args.enabled)
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          running: enabled ? true : demoCaptureStatus.running,
+          port: demoCaptureSettings.port,
+          system_proxy_enabled: enabled,
+          https_mitm_active: computeDemoMitmActive(),
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      }
+      case HOST_IPC_COMMANDS.captureDetectUpstreamProxy:
+        return demoCaptureStatus.active_upstream_proxy
+      case HOST_IPC_COMMANDS.captureCheckStaleProxySnapshot:
+        return demoCaptureStatus.stale_proxy_snapshot
+      case HOST_IPC_COMMANDS.captureRestoreStaleProxy:
+      case HOST_IPC_COMMANDS.captureDismissStaleProxy:
+        demoCaptureStatus = { ...demoCaptureStatus, stale_proxy_snapshot: null, system_proxy_enabled: false }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      case HOST_IPC_COMMANDS.captureGetCaInfo:
+        return { ...demoCaInfo }
+      case HOST_IPC_COMMANDS.captureCheckCaTrust:
+        return demoCaInfo.trust_state
+      case HOST_IPC_COMMANDS.captureRegenerateCa:
+        demoCaInfo.exported = false
+        return { ...demoCaInfo }
+      case HOST_IPC_COMMANDS.captureExportCa:
+        demoCaInfo.exported = true
+        return { ...demoCaInfo }
+      case HOST_IPC_COMMANDS.captureAddDomainRule: {
+        const kind = String(args.listKind ?? args.list_kind ?? 'blacklist')
+        const pattern = String(args.pattern ?? '').trim()
+        if (pattern) {
+          const targetKey =
+            kind === 'whitelist'
+              ? 'decrypt_whitelist'
+              : kind === 'bypass'
+                ? 'bypass_domains'
+                : 'decrypt_blacklist'
+          if (!demoCaptureSettings[targetKey].includes(pattern)) {
+            demoCaptureSettings = {
+              ...demoCaptureSettings,
+              [targetKey]: [...demoCaptureSettings[targetKey], pattern],
+            }
+          }
+        }
+        return { ...demoCaptureSettings }
+      }
+      case HOST_IPC_COMMANDS.captureRemoveDomainRule: {
+        const kind = String(args.listKind ?? args.list_kind ?? 'blacklist')
+        const pattern = String(args.pattern ?? '').trim().toLowerCase()
+        const targetKey =
+          kind === 'whitelist'
+            ? 'decrypt_whitelist'
+            : kind === 'bypass'
+              ? 'bypass_domains'
+              : 'decrypt_blacklist'
+        demoCaptureSettings = {
+          ...demoCaptureSettings,
+          [targetKey]: demoCaptureSettings[targetKey].filter((p) => p.toLowerCase() !== pattern),
+        }
+        return { ...demoCaptureSettings }
+      }
+      case HOST_IPC_COMMANDS.captureListBreakpoints:
+        return [...demoCaptureBreakpoints]
+      case HOST_IPC_COMMANDS.captureSaveBreakpoint: {
+        const rule = args.rule as CaptureBreakpointRule
+        const idx = demoCaptureBreakpoints.findIndex((r) => r.id === rule.id)
+        if (idx >= 0) {
+          demoCaptureBreakpoints[idx] = { ...rule }
+        } else {
+          demoCaptureBreakpoints.push({ ...rule })
+        }
+        return [...demoCaptureBreakpoints]
+      }
+      case HOST_IPC_COMMANDS.captureDeleteBreakpoint: {
+        const id = String(args.id ?? '')
+        demoCaptureBreakpoints = demoCaptureBreakpoints.filter((r) => r.id !== id)
+        return [...demoCaptureBreakpoints]
+      }
+      case HOST_IPC_COMMANDS.captureSetBreakpointsEnabled: {
+        const enabled = Boolean(args.enabled)
+        const nextReq = enabled
+          ? !demoCaptureStatus.intercept_request_enabled && !demoCaptureStatus.intercept_response_enabled
+            ? true
+            : demoCaptureStatus.intercept_request_enabled
+          : false
+        const nextResp = enabled
+          ? !demoCaptureStatus.intercept_request_enabled && !demoCaptureStatus.intercept_response_enabled
+            ? true
+            : demoCaptureStatus.intercept_response_enabled
+          : false
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          breakpoints_enabled: nextReq || nextResp,
+          intercept_request_enabled: nextReq,
+          intercept_response_enabled: nextResp,
+          pending_intercept_count: enabled ? demoCaptureStatus.pending_intercept_count : 0,
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      }
+      case HOST_IPC_COMMANDS.captureSetInterceptModes: {
+        const interceptReq = Boolean(args.interceptRequest)
+        const interceptResp = Boolean(args.interceptResponse)
+        const maybeScope = args.scope as BreakpointScope | null | undefined
+        if (maybeScope === 'all' || maybeScope === 'rules_only') {
+          demoCaptureSettings = { ...demoCaptureSettings, breakpoint_scope: maybeScope }
+        }
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          intercept_request_enabled: interceptReq,
+          intercept_response_enabled: interceptResp,
+          breakpoints_enabled: interceptReq || interceptResp,
+          breakpoint_scope: demoCaptureSettings.breakpoint_scope,
+          pending_intercept_count:
+            interceptReq || interceptResp ? demoCaptureStatus.pending_intercept_count : 0,
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return { ...demoCaptureStatus }
+      }
+      case HOST_IPC_COMMANDS.captureListPendingIntercepts:
+        return []
+      case HOST_IPC_COMMANDS.captureResolveIntercept:
+      case HOST_IPC_COMMANDS.captureResumeAllIntercepts:
+        demoCaptureStatus = { ...demoCaptureStatus, pending_intercept_count: 0 }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return 0
+      case HOST_IPC_COMMANDS.captureListEntries:
+        return demoCaptureEntries.map((d) => ({ ...d.summary }))
+      case HOST_IPC_COMMANDS.captureGetEntryDetail: {
+        const id = String(args.id ?? '')
+        return demoCaptureEntries.find((d) => d.summary.id === id) ?? null
+      }
+      case HOST_IPC_COMMANDS.captureDeleteEntries: {
+        const ids = new Set((args.ids as string[] | undefined) ?? [])
+        let removed = 0
+        for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
+          if (ids.has(demoCaptureEntries[i].summary.id)) {
+            demoCaptureEntries.splice(i, 1)
+            removed += 1
+          }
+        }
+        return removed
+      }
+      case HOST_IPC_COMMANDS.captureDeleteEntriesByHost: {
+        const host = String(args.host ?? '').toLowerCase()
+        let removed = 0
+        for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
+          if (demoCaptureEntries[i].summary.host.toLowerCase() === host) {
+            demoCaptureEntries.splice(i, 1)
+            removed += 1
+          }
+        }
+        return removed
+      }
+      case HOST_IPC_COMMANDS.captureClearEntries: {
+        const count = demoCaptureEntries.length
+        demoCaptureEntries.length = 0
+        demoCaptureStatus = { ...demoCaptureStatus, total_captured: 0 }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return count
+      }
+      case HOST_IPC_COMMANDS.captureReplayEntry: {
+        const id = String(args.entryId ?? args.entry_id ?? '')
+        const src = demoCaptureEntries.find((d) => d.summary.id === id)
+        if (!src) {
+          throw hostError('desktop.not_found', '未找到抓包记录', 'Capture entry not found')
+        }
+        const clone: CaptureEntryDetail = {
+          ...src,
+          summary: {
+            ...src.summary,
+            id: `demo-rpl-${demoCaptureSeq}`,
+            seq_no: demoCaptureSeq++,
+            is_replay: true,
+            started_at_ms: Date.now(),
+          },
+        }
+        demoCaptureEntries.unshift(clone)
+        emitDemo(EVENT_CAPTURE_ENTRY_BATCH, [clone.summary])
+        return clone
+      }
+      case HOST_IPC_COMMANDS.captureReplayAdvanced: {
+        const req = args.req as ReplayAdvancedRequest
+        const report: ReplayAdvancedReport = {
+          total: req.count,
+          succeeded: req.count,
+          failed: 0,
+          min_ms: 12,
+          avg_ms: 18,
+          p95_ms: 24,
+          max_ms: 25,
+          entry_ids: [],
+        }
+        return report
+      }
+      case HOST_IPC_COMMANDS.captureExportHar:
+        return JSON.stringify(
+          {
+            log: {
+              version: '1.2',
+              creator: { name: 'SimMock Desktop', version: '1.0.0' },
+              entries: [],
+            },
+          },
+          null,
+          2,
+        )
+      case HOST_IPC_COMMANDS.captureImportHar: {
+        const raw = String(args.harJson ?? args.har_json ?? '')
+        const parsed = JSON.parse(raw) as { log?: { entries?: unknown[] } }
+        if (!parsed.log || !Array.isArray(parsed.log.entries)) {
+          throw hostError('capture.har_invalid', 'HAR 文件缺少 log.entries 数组', 'HAR missing log.entries')
+        }
+        const imported: CaptureEntrySummary[] = []
+        for (const item of parsed.log.entries) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Record<string, unknown>
+          const reqObj = (rec.request && typeof rec.request === 'object' ? rec.request : {}) as Record<string, unknown>
+          const respObj = (rec.response && typeof rec.response === 'object' ? rec.response : {}) as Record<string, unknown>
+          const contentObj = (respObj.content && typeof respObj.content === 'object' ? respObj.content : {}) as Record<string, unknown>
+          const postObj = (reqObj.postData && typeof reqObj.postData === 'object' ? reqObj.postData : {}) as Record<string, unknown>
+          const rawUrl = typeof reqObj.url === 'string' ? reqObj.url : 'https://example.test/'
+          let scheme = 'https'
+          let host = 'example.test'
+          let port = 443
+          let pathPart = '/'
+          let queryString = ''
+          try {
+            const u = new URL(rawUrl)
+            scheme = u.protocol.replace(/:$/, '') || 'https'
+            host = u.hostname || 'example.test'
+            port = u.port ? Number(u.port) : scheme === 'https' || scheme === 'wss' ? 443 : 80
+            pathPart = u.pathname || '/'
+            queryString = u.search.startsWith('?') ? u.search.slice(1) : u.search
+          } catch {
+            // keep defaults
+          }
+          const headerListToMap = (list: unknown): Record<string, string> => {
+            const map: Record<string, string> = {}
+            if (!Array.isArray(list)) return map
+            for (const h of list) {
+              if (!h || typeof h !== 'object') continue
+              const pair = h as { name?: unknown; value?: unknown }
+              if (typeof pair.name === 'string' && typeof pair.value === 'string') {
+                map[pair.name] = pair.value
+              }
+            }
+            return map
+          }
+          const reqHeaders = headerListToMap(reqObj.headers)
+          const respHeaders = headerListToMap(respObj.headers)
+          const mime =
+            typeof contentObj.mimeType === 'string'
+              ? contentObj.mimeType
+              : respHeaders['Content-Type'] ?? respHeaders['content-type'] ?? ''
+          const status = typeof respObj.status === 'number' ? respObj.status : 200
+          const respText = typeof contentObj.text === 'string' ? contentObj.text : ''
+          const reqText = typeof postObj.text === 'string' ? postObj.text : ''
+          const isBase64 = contentObj.encoding === 'base64'
+          const startedIso = typeof rec.startedDateTime === 'string' ? rec.startedDateTime : ''
+          const startedMs = startedIso ? Date.parse(startedIso) || Date.now() : Date.now()
+          const durationMs = typeof rec.time === 'number' && Number.isFinite(rec.time) ? rec.time : 0
+          const seqNo = demoCaptureSeq++
+          const summary: CaptureEntrySummary = {
+            id: `demo-har-${seqNo}`,
+            seq_no: seqNo,
+            scheme,
+            host,
+            port,
+            method: typeof reqObj.method === 'string' ? reqObj.method.toUpperCase() : 'GET',
+            path: pathPart,
+            query_string: queryString,
+            status_code: status,
+            resource_type: mime.includes('json') ? 'json' : mime.includes('html') ? 'html' : mime.startsWith('image/') ? 'image' : 'other',
+            content_type: mime,
+            tls_state: scheme === 'https' ? 'mitm_decrypted' : 'plain_http',
+            is_replay: false,
+            intercepted_phase: null,
+            error_code: null,
+            request_size: reqText.length,
+            response_size: typeof contentObj.size === 'number' ? contentObj.size : respText.length,
+            duration_ms: durationMs,
+            started_at_ms: startedMs,
+            req_truncated: false,
+            resp_truncated: false,
+            is_binary: isBase64,
+            matched_rule: null,
+            ws_frame_count: 0,
+          }
+          const detail: CaptureEntryDetail = {
+            summary,
+            reason: typeof respObj.statusText === 'string' ? respObj.statusText : '',
+            protocol: typeof respObj.httpVersion === 'string' ? respObj.httpVersion : 'HTTP/1.1',
+            client_addr: '127.0.0.1:0',
+            remote_ip: '127.0.0.1',
+            upstream_proxy_used: null,
+            timing: {
+              dns_ms: 0,
+              tcp_ms: 0,
+              tls_ms: 0,
+              ttfb_ms: durationMs,
+              download_ms: 0,
+              total_ms: durationMs,
+            },
+            request_headers: reqHeaders,
+            response_headers: respHeaders,
+            request_body_preview: reqText,
+            response_body_preview: respText,
+            request_body_is_base64: false,
+            response_body_is_base64: isBase64,
+            error_message: null,
+            ws_frames: [],
+          }
+          demoCaptureEntries.push(detail)
+          imported.push({ ...summary })
+        }
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          total_captured: demoCaptureEntries.length,
+        }
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return imported
+      }
+      case HOST_IPC_COMMANDS.captureLaunchBrowser:
+        if (!demoCaptureStatus.running) {
+          demoCaptureStatus = {
+            ...demoCaptureStatus,
+            running: true,
+            port: demoCaptureSettings.port,
+            https_mitm_active: computeDemoMitmActive(),
+          }
+          emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        }
+        return 'Google Chrome'
+      case HOST_IPC_COMMANDS.captureLaunchTerminal:
+        if (!demoCaptureStatus.running) {
+          demoCaptureStatus = {
+            ...demoCaptureStatus,
+            running: true,
+            port: demoCaptureSettings.port,
+            https_mitm_active: computeDemoMitmActive(),
+          }
+          emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        }
+        return 'Terminal'
+      case HOST_IPC_COMMANDS.captureListRewriteRules:
+        return demoCaptureRewriteRules.map((r) => ({ ...r }))
+      case HOST_IPC_COMMANDS.captureSaveRewriteRule: {
+        const rule = args.rule as CaptureRewriteRule
+        const idx = demoCaptureRewriteRules.findIndex((r) => r.id === rule.id)
+        if (idx >= 0) {
+          demoCaptureRewriteRules[idx] = { ...rule }
+        } else {
+          demoCaptureRewriteRules.push({ ...rule })
+        }
+        return demoCaptureRewriteRules.map((r) => ({ ...r }))
+      }
+      case HOST_IPC_COMMANDS.captureDeleteRewriteRule: {
+        const id = String(args.id ?? '')
+        demoCaptureRewriteRules = demoCaptureRewriteRules.filter((r) => r.id !== id)
+        return demoCaptureRewriteRules.map((r) => ({ ...r }))
+      }
+      case HOST_IPC_COMMANDS.captureGetLanInfo: {
+        const lanEnabled = demoCaptureSettings.bind_host === '0.0.0.0'
+        const port = demoCaptureStatus.running ? demoCaptureStatus.port : demoCaptureSettings.port
+        return {
+          lan_ips: ['192.168.1.24'],
+          port,
+          bind_host: demoCaptureSettings.bind_host,
+          lan_enabled: lanEnabled,
+          cert_page_url: `http://192.168.1.24:${port}/cert`,
+          cert_download_url: `http://192.168.1.24:${port}/ca.crt`,
+        }
+      }
+
       default:
         throw hostError(
           'desktop.not_found',
@@ -2964,7 +3689,7 @@ export class HostClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Workspace Management (13 commands)
+  // Workspace Management (17 commands)
   // ---------------------------------------------------------------------------
 
   workspaceList(): Promise<WorkspaceSummary[]> {
@@ -2973,6 +3698,12 @@ export class HostClient {
 
   workspaceOpen(rootPath: string): Promise<WorkspaceSnapshot> {
     return this.invoke<WorkspaceSnapshot>(HOST_IPC_COMMANDS.workspaceOpen, { rootPath })
+  }
+
+  workspaceInspectFolder(folderPath: string): Promise<WorkspaceFolderInspection> {
+    return this.invoke<WorkspaceFolderInspection>(HOST_IPC_COMMANDS.workspaceInspectFolder, {
+      folderPath,
+    })
   }
 
   workspaceCreate(
@@ -3010,6 +3741,14 @@ export class HostClient {
 
   workspaceClose(workspaceId: string): Promise<void> {
     return this.invoke<void>(HOST_IPC_COMMANDS.workspaceClose, { workspaceId })
+  }
+
+  workspaceRemove(workspaceId: string): Promise<boolean> {
+    return this.invoke<boolean>(HOST_IPC_COMMANDS.workspaceRemove, { workspaceId })
+  }
+
+  workspaceOpenInFileManager(workspaceId: string): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.workspaceOpenInFileManager, { workspaceId })
   }
 
   workspaceGetSnapshot(workspaceId: string): Promise<WorkspaceSnapshot> {
@@ -3185,6 +3924,20 @@ export class HostClient {
     return this.invoke<number>(HOST_IPC_COMMANDS.debugHistoryClear, {
       workspaceId: workspaceId ?? null,
     })
+  }
+
+  debugHistoryClearReturning(workspaceId?: string | null): Promise<DebugHistoryRecord[]> {
+    return this.invoke<DebugHistoryRecord[]>(HOST_IPC_COMMANDS.debugHistoryClearReturning, {
+      workspaceId: workspaceId ?? null,
+    })
+  }
+
+  debugHistoryRestore(records: DebugHistoryRecord[]): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.debugHistoryRestore, { records })
+  }
+
+  debugHistoryDeleteBatch(ids: string[]): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.debugHistoryDeleteBatch, { ids })
   }
 
   debugSaveResponseFile(
@@ -3518,6 +4271,237 @@ export class HostClient {
       return () => {}
     }
     return transport.listen<MenuActionEvent>(EVENT_MENU_ACTION, handler)
+  }
+
+  // ---------------------------------------------------------------------------
+  // HTTP/HTTPS Traffic Capture Proxy
+  // ---------------------------------------------------------------------------
+
+  captureGetStatus(): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureGetStatus)
+  }
+
+  captureStart(): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureStart)
+  }
+
+  captureStop(): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureStop)
+  }
+
+  capturePauseRecording(paused: boolean): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.capturePauseRecording, { paused })
+  }
+
+  captureGetSettings(): Promise<CaptureSettings> {
+    return this.invoke<CaptureSettings>(HOST_IPC_COMMANDS.captureGetSettings)
+  }
+
+  captureUpdateSettings(settings: CaptureSettings): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureUpdateSettings, { settings })
+  }
+
+  captureSetSystemProxy(enabled: boolean): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureSetSystemProxy, { enabled })
+  }
+
+  captureDetectUpstreamProxy(): Promise<string | null> {
+    return this.invoke<string | null>(HOST_IPC_COMMANDS.captureDetectUpstreamProxy)
+  }
+
+  captureCheckStaleProxySnapshot(): Promise<SysProxySnapshot | null> {
+    return this.invoke<SysProxySnapshot | null>(HOST_IPC_COMMANDS.captureCheckStaleProxySnapshot)
+  }
+
+  captureRestoreStaleProxy(): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureRestoreStaleProxy)
+  }
+
+  captureDismissStaleProxy(): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureDismissStaleProxy)
+  }
+
+  captureGetCaInfo(): Promise<CaInfo> {
+    return this.invoke<CaInfo>(HOST_IPC_COMMANDS.captureGetCaInfo)
+  }
+
+  captureCheckCaTrust(): Promise<CaTrustState> {
+    return this.invoke<CaTrustState>(HOST_IPC_COMMANDS.captureCheckCaTrust)
+  }
+
+  captureRegenerateCa(): Promise<CaInfo> {
+    return this.invoke<CaInfo>(HOST_IPC_COMMANDS.captureRegenerateCa)
+  }
+
+  captureExportCa(destPath: string): Promise<CaInfo> {
+    return this.invoke<CaInfo>(HOST_IPC_COMMANDS.captureExportCa, { destPath })
+  }
+
+  captureAddDomainRule(
+    listKind: 'whitelist' | 'blacklist' | 'bypass',
+    pattern: string,
+  ): Promise<CaptureSettings> {
+    return this.invoke<CaptureSettings>(HOST_IPC_COMMANDS.captureAddDomainRule, {
+      listKind,
+      pattern,
+    })
+  }
+
+  captureRemoveDomainRule(
+    listKind: 'whitelist' | 'blacklist' | 'bypass',
+    pattern: string,
+  ): Promise<CaptureSettings> {
+    return this.invoke<CaptureSettings>(HOST_IPC_COMMANDS.captureRemoveDomainRule, {
+      listKind,
+      pattern,
+    })
+  }
+
+  captureListBreakpoints(): Promise<CaptureBreakpointRule[]> {
+    return this.invoke<CaptureBreakpointRule[]>(HOST_IPC_COMMANDS.captureListBreakpoints)
+  }
+
+  captureSaveBreakpoint(rule: CaptureBreakpointRule): Promise<CaptureBreakpointRule[]> {
+    return this.invoke<CaptureBreakpointRule[]>(HOST_IPC_COMMANDS.captureSaveBreakpoint, { rule })
+  }
+
+  captureDeleteBreakpoint(id: string): Promise<CaptureBreakpointRule[]> {
+    return this.invoke<CaptureBreakpointRule[]>(HOST_IPC_COMMANDS.captureDeleteBreakpoint, { id })
+  }
+
+  captureSetBreakpointsEnabled(enabled: boolean): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureSetBreakpointsEnabled, { enabled })
+  }
+
+  captureSetInterceptModes(
+    interceptRequest: boolean,
+    interceptResponse: boolean,
+    scope?: BreakpointScope | null,
+  ): Promise<CaptureStatus> {
+    return this.invoke<CaptureStatus>(HOST_IPC_COMMANDS.captureSetInterceptModes, {
+      interceptRequest,
+      interceptResponse,
+      scope: scope ?? null,
+    })
+  }
+
+  captureListPendingIntercepts(): Promise<PendingIntercept[]> {
+    return this.invoke<PendingIntercept[]>(HOST_IPC_COMMANDS.captureListPendingIntercepts)
+  }
+
+  captureResolveIntercept(
+    interceptId: string,
+    resolution: InterceptResolution,
+  ): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureResolveIntercept, {
+      interceptId,
+      resolution,
+    })
+  }
+
+  captureResumeAllIntercepts(): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureResumeAllIntercepts)
+  }
+
+  captureListEntries(filter: CaptureListFilter = {}): Promise<CaptureEntrySummary[]> {
+    return this.invoke<CaptureEntrySummary[]>(HOST_IPC_COMMANDS.captureListEntries, { filter })
+  }
+
+  captureGetEntryDetail(id: string): Promise<CaptureEntryDetail | null> {
+    return this.invoke<CaptureEntryDetail | null>(HOST_IPC_COMMANDS.captureGetEntryDetail, { id })
+  }
+
+  captureDeleteEntries(ids: string[]): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureDeleteEntries, { ids })
+  }
+
+  captureDeleteEntriesByHost(host: string): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureDeleteEntriesByHost, { host })
+  }
+
+  captureClearEntries(): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureClearEntries)
+  }
+
+  captureReplayEntry(entryId: string, skipBreakpoints: boolean): Promise<CaptureEntryDetail> {
+    return this.invoke<CaptureEntryDetail>(HOST_IPC_COMMANDS.captureReplayEntry, {
+      entryId,
+      skipBreakpoints,
+    })
+  }
+
+  captureReplayAdvanced(req: ReplayAdvancedRequest): Promise<ReplayAdvancedReport> {
+    return this.invoke<ReplayAdvancedReport>(HOST_IPC_COMMANDS.captureReplayAdvanced, { req })
+  }
+
+  captureExportHar(
+    ids: string[] | null,
+    filter: CaptureListFilter | null,
+    redactSensitive: boolean,
+  ): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.captureExportHar, {
+      ids,
+      filter,
+      redactSensitive,
+    })
+  }
+
+  captureImportHar(harJson: string): Promise<CaptureEntrySummary[]> {
+    return this.invoke<CaptureEntrySummary[]>(HOST_IPC_COMMANDS.captureImportHar, { harJson })
+  }
+
+  captureLaunchBrowser(): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.captureLaunchBrowser)
+  }
+
+  captureLaunchTerminal(): Promise<string> {
+    return this.invoke<string>(HOST_IPC_COMMANDS.captureLaunchTerminal)
+  }
+
+  captureListRewriteRules(): Promise<CaptureRewriteRule[]> {
+    return this.invoke<CaptureRewriteRule[]>(HOST_IPC_COMMANDS.captureListRewriteRules)
+  }
+
+  captureSaveRewriteRule(rule: CaptureRewriteRule): Promise<CaptureRewriteRule[]> {
+    return this.invoke<CaptureRewriteRule[]>(HOST_IPC_COMMANDS.captureSaveRewriteRule, { rule })
+  }
+
+  captureDeleteRewriteRule(id: string): Promise<CaptureRewriteRule[]> {
+    return this.invoke<CaptureRewriteRule[]>(HOST_IPC_COMMANDS.captureDeleteRewriteRule, { id })
+  }
+
+  captureGetLanInfo(): Promise<CaptureLanInfo> {
+    return this.invoke<CaptureLanInfo>(HOST_IPC_COMMANDS.captureGetLanInfo)
+  }
+
+  async onCaptureEntryBatch(
+    handler: (batch: CaptureEntrySummary[]) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<CaptureEntrySummary[]>(EVENT_CAPTURE_ENTRY_BATCH, handler)
+  }
+
+  async onCaptureStatusChanged(
+    handler: (status: CaptureStatus) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<CaptureStatus>(EVENT_CAPTURE_STATUS_CHANGED, handler)
+  }
+
+  async onCaptureInterceptPending(
+    handler: (event: InterceptPendingEvent) => void,
+  ): Promise<UnlistenFn> {
+    const transport = this.resolveTransport()
+    if (!transport.listen) {
+      return () => {}
+    }
+    return transport.listen<InterceptPendingEvent>(EVENT_CAPTURE_INTERCEPT_PENDING, handler)
   }
 }
 

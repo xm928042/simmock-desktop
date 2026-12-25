@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod capture;
 pub mod commands;
 pub mod error;
 pub mod host_runtime;
@@ -20,6 +21,10 @@ use tauri_plugin_window_state::{StateFlags, WindowExt};
 use tokio::sync::{broadcast, watch, OnceCell};
 use tokio::task::JoinHandle;
 
+use crate::capture::capture_store::CaptureStore;
+use crate::capture::manager::CaptureManager;
+use crate::capture::mitm_ca::MitmCaManager;
+use crate::capture::sys_proxy::NativeOsProxyBackend;
 use crate::error::DesktopHostError;
 use crate::host_runtime::DesktopHostRuntime;
 use crate::keyring::KeyringVault;
@@ -336,6 +341,9 @@ impl HostShutdownGuard {
 /// with the Tauri event loop regardless of which thread initiates shutdown.
 pub async fn shutdown_all_services(app: &AppHandle) {
     let cleanup = || async {
+        if let Some(capture) = app.try_state::<CaptureManager>() {
+            capture.shutdown().await;
+        }
         if let Some(load_worker) = app.try_state::<LoadWorkerManager>() {
             load_worker.shutdown_all().await;
         }
@@ -515,19 +523,31 @@ pub fn run() {
             })?;
             let resource_dir = handle.path().resource_dir().ok();
 
-            let (keyring_vault, host_runtime, load_worker) =
+            let handle_for_capture = handle.clone();
+            let (keyring_vault, host_runtime, load_worker, capture_manager) =
                 tauri::async_runtime::block_on(async {
                     let vault = KeyringVault::with_data_dir(data_dir.clone());
                     let db = RuntimeDb::open(&data_dir.join("runtime.db")).await?;
+                    let capture_store = CaptureStore::init(db.pool().clone()).await?;
+                    let ca = Arc::new(MitmCaManager::with_data_dir(&data_dir));
+                    let capture_mgr = CaptureManager::new(
+                        capture_store,
+                        ca,
+                        vault.clone(),
+                        Arc::new(NativeOsProxyBackend),
+                        Some(handle_for_capture),
+                    )
+                    .await?;
                     let runtime = DesktopHostRuntime::new(db, vault.clone())?;
                     let worker = LoadWorkerManager::new(runtime.clone(), resource_dir);
-                    Ok::<_, DesktopHostError>((vault, runtime, worker))
+                    Ok::<_, DesktopHostError>((vault, runtime, worker, capture_mgr))
                 })
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
 
             app.manage(keyring_vault);
             app.manage(host_runtime.clone());
             app.manage(load_worker);
+            app.manage(capture_manager);
 
             spawn_host_event_forwarders(handle, host_runtime, tray, &guard);
 
@@ -538,9 +558,12 @@ pub fn run() {
             commands::workspace_list,
             commands::workspace_open,
             commands::workspace_create,
+            commands::workspace_inspect_folder,
             commands::workspace_save,
             commands::workspace_save_requests,
             commands::workspace_close,
+            commands::workspace_remove,
+            commands::workspace_open_in_file_manager,
             commands::workspace_get_snapshot,
             commands::workspace_set_active_env,
             commands::workspace_set_port_override,
@@ -564,6 +587,9 @@ pub fn run() {
             commands::debug_history_list,
             commands::debug_history_delete,
             commands::debug_history_clear,
+            commands::debug_history_clear_returning,
+            commands::debug_history_restore,
+            commands::debug_history_delete_batch,
             commands::debug_save_response_file,
             commands::debug_apply_extracted_vars,
             commands::debug_execute_graphql,
@@ -610,6 +636,47 @@ pub fn run() {
             commands::update_tray_services,
             commands::set_close_behavior,
             commands::set_app_locale,
+            // HTTP/HTTPS Traffic Capture Proxy
+            commands::capture_get_status,
+            commands::capture_start,
+            commands::capture_stop,
+            commands::capture_pause_recording,
+            commands::capture_get_settings,
+            commands::capture_update_settings,
+            commands::capture_set_system_proxy,
+            commands::capture_detect_upstream_proxy,
+            commands::capture_check_stale_proxy_snapshot,
+            commands::capture_restore_stale_proxy,
+            commands::capture_dismiss_stale_proxy,
+            commands::capture_get_ca_info,
+            commands::capture_check_ca_trust,
+            commands::capture_regenerate_ca,
+            commands::capture_export_ca,
+            commands::capture_add_domain_rule,
+            commands::capture_remove_domain_rule,
+            commands::capture_list_breakpoints,
+            commands::capture_save_breakpoint,
+            commands::capture_delete_breakpoint,
+            commands::capture_set_breakpoints_enabled,
+            commands::capture_set_intercept_modes,
+            commands::capture_list_pending_intercepts,
+            commands::capture_resolve_intercept,
+            commands::capture_resume_all_intercepts,
+            commands::capture_list_entries,
+            commands::capture_get_entry_detail,
+            commands::capture_delete_entries,
+            commands::capture_delete_entries_by_host,
+            commands::capture_clear_entries,
+            commands::capture_replay_entry,
+            commands::capture_replay_advanced,
+            commands::capture_export_har,
+            commands::capture_import_har,
+            commands::capture_launch_browser,
+            commands::capture_launch_terminal,
+            commands::capture_list_rewrite_rules,
+            commands::capture_save_rewrite_rule,
+            commands::capture_delete_rewrite_rule,
+            commands::capture_get_lan_info,
         ])
         .build(tauri::generate_context!())
     {

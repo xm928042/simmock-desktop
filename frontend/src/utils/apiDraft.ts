@@ -132,6 +132,22 @@ export function reconcileHeaderKvRows(
   })
 }
 
+export const HTTP_METHODS = [
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+] as const
+
+export const SSE_METHODS = ['GET', 'POST'] as const
+
+const GRAPHQL_METHODS = ['POST', 'GET'] as const
+const WEBSOCKET_METHODS = ['GET'] as const
+const GRPC_METHODS = ['POST'] as const
+
 export function defaultMethodForProtocol(protocol: ProtocolKind): string {
   switch (protocol) {
     case 'graphql':
@@ -143,6 +159,32 @@ export function defaultMethodForProtocol(protocol: ProtocolKind): string {
     default:
       return 'GET'
   }
+}
+
+export function allowedMethodsForProtocol(protocol: ProtocolKind): readonly string[] {
+  switch (protocol) {
+    case 'sse':
+      return SSE_METHODS
+    case 'graphql':
+      return GRAPHQL_METHODS
+    case 'websocket':
+      return WEBSOCKET_METHODS
+    case 'grpc':
+      return GRPC_METHODS
+    case 'http':
+    default:
+      return HTTP_METHODS
+  }
+}
+
+export function normalizeMethodForProtocol(
+  protocol: ProtocolKind,
+  method?: string | null,
+): string {
+  const upper = (method ?? '').trim().toUpperCase()
+  return allowedMethodsForProtocol(protocol).includes(upper)
+    ? upper
+    : defaultMethodForProtocol(protocol)
 }
 
 /**

@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
   ArrowLeftRight,
   Copy,
-  FolderOpen,
   FolderPlus,
   Layers,
   Plus,
@@ -21,6 +20,7 @@ import LoadRunnerWorkbenchPane from './components/load/LoadRunnerWorkbenchPane.v
 import MockRoutesSidebar from './components/mock/MockRoutesSidebar.vue'
 import MockServiceWorkbenchPane from './components/mock/MockServiceWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
+import ConfirmDialogModal from './components/modals/ConfirmDialogModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
 import ImportExportModal from './components/modals/ImportExportModal.vue'
@@ -37,6 +37,7 @@ import WorkbenchTabStrip from './components/workbench/WorkbenchTabStrip.vue'
 import { setLocale as setI18nLocale } from './i18n/index.ts'
 import { hostClient, isTauriRuntime } from './services/hostClient.ts'
 import { useBankStore } from './stores/bank.ts'
+import { useCaptureStore } from './stores/capture.ts'
 import { useDebugStore } from './stores/debug.ts'
 import { useLoadStore } from './stores/load.ts'
 import { useRequestsStore } from './stores/requests.ts'
@@ -53,8 +54,8 @@ import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
 import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
 import {
+  getSidebarUndoScope,
   isEditableTextElement,
-  isInsideCollectionSidebar,
   isInsideMonacoElement,
   shouldHandleGlobalUndoShortcut,
 } from './utils/undoStack.ts'
@@ -66,6 +67,9 @@ import {
 import { collectWorkspaceVarCatalog } from './utils/varContext.ts'
 
 const { t } = useI18n()
+const TrafficCaptureWorkbenchPane = defineAsyncComponent(
+  () => import('./components/capture/TrafficCaptureWorkbenchPane.vue'),
+)
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
 const requests = useRequestsStore()
@@ -73,6 +77,7 @@ const tabs = useTabsStore()
 const debug = useDebugStore()
 const sync = useSyncStore()
 const bank = useBankStore()
+const capture = useCaptureStore()
 const scenarios = useScenariosStore()
 const load = useLoadStore()
 const traffic = useTrafficStore()
@@ -117,11 +122,13 @@ const unlistenFns: UnlistenFn[] = []
 
 const commandShortcut = computed(() => formatShortcut('K'))
 
-const showSidebar = computed(
+const hasSidebar = computed(
   () =>
-    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service') &&
-    !workbench.sidebarCollapsed,
+    Boolean(workspace.activeWorkspaceId) &&
+    (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service'),
 )
+
+const showSidebar = computed(() => hasSidebar.value && !workbench.sidebarCollapsed)
 
 const showWelcome = computed(
   () =>
@@ -372,9 +379,11 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
         event.target === activeInputEl && activeInputHasLocalEdits,
     })
     if (undoDir) {
+      const sidebarScope = getSidebarUndoScope(event.target)
       const opts = {
         activeTabId: tabs.activeTab?.id ?? null,
-        focusInSidebar: isInsideCollectionSidebar(event.target),
+        focusInSidebar: sidebarScope !== null,
+        sidebarScope: sidebarScope ?? undefined,
         translate: (k: string, params?: Record<string, string | number>) =>
           params ? t(k, params) : t(k),
       }
@@ -394,6 +403,29 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
   if (!isMod) return
 
   const key = event.key.toLowerCase()
+  if (event.shiftKey && !event.altKey && !hasBlockingModalOpen()) {
+    if (key === 'c') {
+      event.preventDefault()
+      workbench.setActiveModule('traffic_capture')
+      return
+    }
+    if (key === 'p') {
+      event.preventDefault()
+      void capture.toggleProxy()
+      return
+    }
+    if (key === 'y') {
+      event.preventDefault()
+      void capture.setSystemProxy(!capture.status.system_proxy_enabled)
+      return
+    }
+    if (key === 'b') {
+      event.preventDefault()
+      void capture.setBreakpointsEnabled(!capture.status.breakpoints_enabled)
+      return
+    }
+  }
+
   if (key === ',') {
     event.preventDefault()
     workbench.setSettingsModalOpen(!workbench.settingsModalOpen)
@@ -402,7 +434,9 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
 
   if (key === '\\') {
     event.preventDefault()
-    workbench.toggleSidebar()
+    if (hasSidebar.value) {
+      workbench.toggleSidebar()
+    }
     return
   }
 
@@ -452,7 +486,9 @@ async function handleMenuAction(action: string): Promise<void> {
       workbench.setCommandPaletteOpen(true)
       break
     case 'toggle_sidebar':
-      workbench.toggleSidebar()
+      if (hasSidebar.value) {
+        workbench.toggleSidebar()
+      }
       break
     case 'toggle_traffic':
       workbench.toggleTrafficDrawer()
@@ -466,6 +502,34 @@ async function handleMenuAction(action: string): Promise<void> {
       }
       break
     }
+    case 'capture_open_module':
+      workbench.setActiveModule('traffic_capture')
+      break
+    case 'capture_toggle_proxy':
+      await capture.toggleProxy()
+      break
+    case 'capture_toggle_system_proxy':
+      await capture.setSystemProxy(!capture.status.system_proxy_enabled)
+      break
+    case 'capture_toggle_recording':
+      await capture.toggleRecording()
+      break
+    case 'capture_toggle_breakpoints':
+      await capture.setBreakpointsEnabled(!capture.status.breakpoints_enabled)
+      break
+    case 'capture_resume_all':
+      await capture.resumeAllIntercepts()
+      break
+    case 'capture_clear':
+      await capture.clearEntries()
+      break
+    case 'capture_cert_guide':
+      workbench.setActiveModule('traffic_capture')
+      capture.certGuideOpen = true
+      break
+    case 'capture_settings':
+      workbench.openSettingsModal('capture')
+      break
     default:
       break
   }
@@ -545,6 +609,8 @@ onMounted(async () => {
   }
 
   await registerHostListeners()
+  void capture.hydrate()
+  void capture.subscribeEvents()
 
   const list = await workspace.refreshWorkspaces()
   await workspace.refreshMockStatuses()
@@ -563,6 +629,7 @@ onBeforeUnmount(() => {
   offContextMenuGuard = null
   offTabsClosed?.()
   offTabsClosed = null
+  capture.unsubscribeEvents()
   workbench.onLocaleChange(null)
   while (unlistenFns.length > 0) {
     const dispose = unlistenFns.pop()
@@ -652,11 +719,11 @@ function badgeForRequest(req: SavedRequestSpec) {
 
     <!-- Zones 2, 3 & 4: Activity Rail + Collapsible Collection Sidebar + Main Canvas -->
     <div class="sm-workbench-body">
-      <ActivityRail />
+      <ActivityRail :show-sidebar-toggle="hasSidebar" />
 
       <RequestCollectionSidebar v-if="showSidebar && workbench.activeModule === 'api_caller'" />
       <MockRoutesSidebar
-        v-else-if="showSidebar && workbench.activeModule === 'mock_service' && workspace.activeWorkspaceId"
+        v-else-if="showSidebar && workbench.activeModule === 'mock_service'"
       />
 
       <main class="sm-workbench-main" data-testid="workbench-main">
@@ -671,6 +738,9 @@ function badgeForRequest(req: SavedRequestSpec) {
 
         <!-- Load Runner Module -->
         <LoadRunnerWorkbenchPane v-else-if="workbench.activeModule === 'load'" />
+
+        <!-- HTTP/HTTPS Traffic Capture Workbench (independent of active workspace) -->
+        <TrafficCaptureWorkbenchPane v-else-if="workbench.activeModule === 'traffic_capture'" />
 
         <!-- Welcome Onboarding Screen (No Active Workspace & No Open Tabs) -->
         <section v-else-if="showWelcome" class="welcome-pane sm-scroll" data-testid="welcome-pane">
@@ -696,15 +766,6 @@ function badgeForRequest(req: SavedRequestSpec) {
               >
                 <FolderPlus :size="14" />
                 <span>{{ t('workbench.workspaceCreate') }}</span>
-              </button>
-              <button
-                type="button"
-                class="sm-btn"
-                data-testid="welcome-open-folder"
-                @click="handleOpenLocalFolder"
-              >
-                <FolderOpen :size="14" />
-                <span>{{ t('workbench.workspaceOpen') }}</span>
               </button>
               <button
                 v-if="workspace.workspaces.length > 0"
@@ -853,6 +914,7 @@ function badgeForRequest(req: SavedRequestSpec) {
     <ImportExportModal />
     <EnvironmentManagerModal />
     <LoadNonLoopbackConfirmModal />
+    <ConfirmDialogModal />
 
     <div
       v-if="undoHistory.toast"

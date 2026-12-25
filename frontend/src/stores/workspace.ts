@@ -484,6 +484,44 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
+  async function removeWorkspace(workspaceId: string): Promise<boolean> {
+    const opSeq = ++workspaceOpSeq
+    beginLoad()
+    lastError.value = null
+    const removingProjectCode =
+      workspaces.value.find((w) => w.record.id === workspaceId)?.record.project_code ??
+      (snapshot.value?.record.id === workspaceId ? snapshot.value.record.project_code : undefined)
+    try {
+      await client.workspaceRemove(workspaceId)
+      if (activeWorkspaceId.value === workspaceId) {
+        activeWorkspaceId.value = null
+        snapshot.value = null
+        draftProject.value = null
+        isDirty.value = false
+        requestsDirty.value = false
+        externalChangeConflict.value = null
+        pendingActiveEnvTarget = undefined
+      }
+      if (portConflict.value?.workspaceId === workspaceId) {
+        portConflict.value = null
+      }
+      secretKeyCache.value = pruneSecretKeyCacheForWorkspace(
+        secretKeyCache.value,
+        workspaceId,
+        removingProjectCode,
+      )
+      await refreshWorkspaces()
+      return true
+    } catch (err: unknown) {
+      if (opSeq === workspaceOpSeq) {
+        lastError.value = parseHostError(err)
+      }
+      return false
+    } finally {
+      endLoad()
+    }
+  }
+
   function mutateDraftProject(mutator: (project: SimMockProjectEnvelope) => void): void {
     if (!draftProject.value) return
     mutator(draftProject.value)
@@ -1419,6 +1457,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     createWorkspace,
     selectWorkspace,
     closeWorkspace,
+    removeWorkspace,
     applyCommittedSnapshot,
     setRequestsDirty,
     applyRequestsSnapshot,

@@ -7,10 +7,14 @@ import {
   ChevronDown,
   ChevronUp,
   Folder,
+  Play,
+  Radar,
+  Square,
   Terminal,
 } from 'lucide-vue-next'
 import LiveTrafficDrawer from '../traffic/LiveTrafficDrawer.vue'
 import OutboundConsoleDrawer from '../traffic/OutboundConsoleDrawer.vue'
+import { useCaptureStore } from '../../stores/capture.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useLoadStore } from '../../stores/load.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
@@ -20,6 +24,7 @@ import { formatShortcut } from '../../utils/shortcut.ts'
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const capture = useCaptureStore()
 const load = useLoadStore()
 const debug = useDebugStore()
 
@@ -54,6 +59,10 @@ const latestLoadTick = computed(() => {
   const ticks = load.liveTicks
   return ticks.length > 0 ? ticks[ticks.length - 1] : null
 })
+
+async function handleToggleCaptureFromStatus(): Promise<void> {
+  await capture.toggleProxy()
+}
 
 function formatRps(rps: number): string {
   if (!Number.isFinite(rps) || rps < 0) return '0'
@@ -167,6 +176,70 @@ onBeforeUnmount(() => {
           <span>{{ t('workbench.statusMocksRunning', { n: runningMocks.length }) }}</span>
           <span v-if="runningPortsText" class="status-ports sm-mono">{{ runningPortsText }}</span>
         </button>
+
+        <span class="status-sep" aria-hidden="true" />
+
+        <div class="status-capture-group" data-testid="status-capture-group">
+          <button
+            type="button"
+            class="status-btn status-capture-btn"
+            :class="{
+              'status-btn--danger': Boolean(capture.status.stale_proxy_snapshot),
+              'is-running': capture.status.running,
+            }"
+            :title="t('capture.toolbar.statusTooltip')"
+            data-testid="status-capture-btn"
+            @click="workbench.setActiveModule('traffic_capture')"
+          >
+            <AlertTriangle v-if="capture.status.stale_proxy_snapshot" :size="12" />
+            <Radar v-else :size="12" />
+            <span v-if="capture.status.stale_proxy_snapshot">
+              {{ t('capture.toolbar.statusStaleAlert') }}
+            </span>
+            <template v-else>
+              <span class="sm-mono">
+                {{
+                  t('capture.toolbar.statusRunningCount', {
+                    port: capture.status.port,
+                    n: capture.status.total_captured,
+                  })
+                }}
+              </span>
+              <span v-if="capture.status.system_proxy_enabled" class="status-capture-tag">
+                {{ t('capture.toolbar.statusSysProxy') }}
+              </span>
+              <span
+                v-if="capture.status.pending_intercept_count > 0"
+                class="status-paused-pill sm-mono"
+              >
+                {{
+                  t('capture.toolbar.statusHeld', {
+                    n: capture.status.pending_intercept_count,
+                  })
+                }}
+              </span>
+            </template>
+          </button>
+          <button
+            type="button"
+            class="status-btn status-capture-toggle"
+            :aria-label="
+              capture.status.running
+                ? t('capture.toolbar.stopProxy')
+                : t('capture.toolbar.startProxy')
+            "
+            :title="
+              capture.status.running
+                ? t('capture.toolbar.stopProxy')
+                : t('capture.toolbar.startProxy')
+            "
+            data-testid="status-capture-toggle"
+            @click="handleToggleCaptureFromStatus"
+          >
+            <Square v-if="capture.status.running" :size="10" />
+            <Play v-else :size="10" />
+          </button>
+        </div>
 
         <span v-if="workspace.hasUnsavedChanges" class="status-item status-dirty">
           <span class="dirty-dot" />
@@ -435,6 +508,29 @@ onBeforeUnmount(() => {
 
 .status-mock-btn {
   min-width: 134px;
+}
+
+.status-capture-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.status-capture-btn.is-running {
+  color: var(--sm-wb-success);
+}
+
+.status-capture-tag {
+  padding: 0 4px;
+  border-radius: var(--sm-wb-radius-xs);
+  background: var(--sm-wb-accent-soft);
+  color: var(--sm-wb-accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.status-capture-toggle {
+  padding: 0 4px;
 }
 
 .status-console-btn {
