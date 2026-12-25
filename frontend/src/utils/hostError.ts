@@ -6,6 +6,17 @@ export interface PortInUseMatch {
   port: number | null
 }
 
+export interface LocalMockNotRunningContext {
+  hasActiveWorkspace: boolean
+  mockRunning: boolean
+  expectedMockPort: number | null
+  requestUrl: string | null | undefined
+}
+
+export interface LocalMockNotRunningMatch {
+  port: number
+}
+
 const SECRET_LEAK_ERROR_CODES = new Set<string>([
   'protocol.secret_leak_detected',
   'protocol.secret_plaintext_forbidden',
@@ -198,4 +209,91 @@ export function isSecretLeakError(err: unknown): boolean {
     code.includes('secret_leak') ||
     code.includes('secret_plaintext')
   )
+}
+
+const CONNECTION_REFUSED_RE =
+  /connection refused|os error (?:61|111|10061)|econnrefused|actively refused|积极拒绝/i
+
+const LOCAL_HOST_PORT_RE = /(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):(\d{1,5})/i
+
+function parseLocalPortFromText(text: string | null | undefined): number | null {
+  if (!text) return null
+  const match = LOCAL_HOST_PORT_RE.exec(text)
+  if (!match?.[1]) return null
+  const port = Number(match[1])
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null
+}
+
+function parseLocalPortFromUrl(rawUrl: string | null | undefined): number | null {
+  const trimmed = rawUrl?.trim()
+  if (!trimmed) return null
+  let parsed: URL | null = null
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    try {
+      parsed = new URL(`http://${trimmed}`)
+    } catch {
+      return null
+    }
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isLocal =
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host === '[::1]' ||
+    host === '::1' ||
+    host === '0.0.0.0'
+  if (!isLocal) return null
+  const portNum = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === 'https:' || parsed.protocol === 'wss:'
+      ? 443
+      : 80
+  return Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : null
+}
+
+export function detectLocalMockNotRunningError(
+  err: unknown,
+  ctx: LocalMockNotRunningContext,
+): LocalMockNotRunningMatch | null {
+  if (!err) return null
+  const parsed = parseHostError(err)
+
+  if (parsed.code === 'desktop.mock_not_running') {
+    const port =
+      extractPortFromText(parsed.message_en) ??
+      extractPortFromText(parsed.message_zh) ??
+      ctx.expectedMockPort ??
+      9000
+    return { port }
+  }
+
+  if (
+    !ctx.hasActiveWorkspace ||
+    ctx.mockRunning ||
+    !ctx.expectedMockPort ||
+    ctx.expectedMockPort <= 0
+  ) {
+    return null
+  }
+
+  const isRefused =
+    CONNECTION_REFUSED_RE.test(parsed.message_en) ||
+    CONNECTION_REFUSED_RE.test(parsed.message_zh) ||
+    Boolean(parsed.details && CONNECTION_REFUSED_RE.test(parsed.details))
+  if (!isRefused) {
+    return null
+  }
+
+  const targetPort =
+    parseLocalPortFromText(parsed.message_en) ??
+    parseLocalPortFromText(parsed.message_zh) ??
+    parseLocalPortFromText(parsed.details) ??
+    parseLocalPortFromUrl(ctx.requestUrl)
+
+  if (targetPort === ctx.expectedMockPort) {
+    return { port: ctx.expectedMockPort }
+  }
+  return null
 }

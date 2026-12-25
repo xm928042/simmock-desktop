@@ -9,6 +9,10 @@ import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import { computeApiKey, protocolDisplayBadge } from '../../utils/apiDraft.ts'
 import {
+  computeContextMenuPosition,
+  measureMenuNaturalSize,
+} from '../../utils/contextMenu.ts'
+import {
   buildTabBreadcrumbSegments,
   placeTabTooltip,
   type TabTooltipRect,
@@ -41,15 +45,24 @@ const tooltipPos = ref({ left: 0, top: 0 })
 let tooltipShowTimer: ReturnType<typeof setTimeout> | null = null
 let tooltipGraceTimer: ReturnType<typeof setTimeout> | null = null
 
+const contextMenuRef = ref<HTMLElement | null>(null)
 const contextMenu = ref<{
   open: boolean
+  anchorX: number
+  anchorY: number
   x: number
   y: number
+  maxWidth: number
+  maxHeight: number
   tabId: string
 }>({
   open: false,
+  anchorX: 0,
+  anchorY: 0,
   x: 0,
   y: 0,
+  maxWidth: 0,
+  maxHeight: 0,
   tabId: '',
 })
 
@@ -268,22 +281,53 @@ function handleTabDblClick(tab: WorkbenchTab): void {
   startRenameTab(tab)
 }
 
+function repositionContextMenu(): void {
+  const menu = contextMenu.value
+  const el = contextMenuRef.value
+  if (!menu.open || !el || typeof window === 'undefined') return
+  const { width, height } = measureMenuNaturalSize(el)
+  const pos = computeContextMenuPosition(
+    { x: menu.anchorX, y: menu.anchorY },
+    {
+      menuWidth: width,
+      menuHeight: height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      padding: 8,
+    },
+  )
+  menu.x = pos.left
+  menu.y = pos.top
+  menu.maxWidth = pos.maxWidth
+  menu.maxHeight = pos.maxHeight
+}
+
 function handleTabContextMenu(event: MouseEvent, tab: WorkbenchTab): void {
   clearHoverTooltip()
   overflowOpen.value = false
-  const menuWidth = 188
-  const menuHeight = 184
-  const padding = 8
-  const maxX =
-    typeof window !== 'undefined' ? Math.max(padding, window.innerWidth - menuWidth - padding) : event.clientX
-  const maxY =
-    typeof window !== 'undefined' ? Math.max(padding, window.innerHeight - menuHeight - padding) : event.clientY
+  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : event.clientX + 188 + 8
+  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : event.clientY + 184 + 8
+  const pos = computeContextMenuPosition(
+    { x: event.clientX, y: event.clientY },
+    {
+      menuWidth: 188,
+      menuHeight: 184,
+      viewportWidth,
+      viewportHeight,
+      padding: 8,
+    },
+  )
   contextMenu.value = {
     open: true,
-    x: Math.max(padding, Math.min(event.clientX, maxX)),
-    y: Math.max(padding, Math.min(event.clientY, maxY)),
+    anchorX: event.clientX,
+    anchorY: event.clientY,
+    x: pos.left,
+    y: pos.top,
+    maxWidth: pos.maxWidth,
+    maxHeight: pos.maxHeight,
     tabId: tab.id,
   }
+  void nextTick(() => repositionContextMenu())
 }
 
 function toggleOverflowMenu(): void {
@@ -398,12 +442,16 @@ watch([visibleTooltipPathSegments, visibleTooltipTitle, visibleTooltipSubtitle],
 onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
   document.addEventListener('keydown', handleKeyDown)
+  window.addEventListener('resize', repositionContextMenu)
+  window.addEventListener('blur', closeContextMenu)
 })
 
 onBeforeUnmount(() => {
   clearHoverTooltip()
   document.removeEventListener('mousedown', handleDocumentClick)
   document.removeEventListener('keydown', handleKeyDown)
+  window.removeEventListener('resize', repositionContextMenu)
+  window.removeEventListener('blur', closeContextMenu)
 })
 </script>
 
@@ -567,40 +615,48 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Context Menu -->
-    <div
-      v-if="contextMenu.open"
-      class="tab-menu tab-menu--context"
-      :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
-      role="menu"
-      @mousedown.stop
-    >
-      <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextRename">
-        <Pencil :size="13" />
-        <span>{{ t('workbench.tabRename') }}</span>
-      </button>
-      <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextPin">
-        <PinOff v-if="getContextTab()?.pinned" :size="13" />
-        <Pin v-else :size="13" />
-        <span>
-          {{ getContextTab()?.pinned ? t('workbench.tabUnpin') : t('workbench.tabPin') }}
-        </span>
-      </button>
-      <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextClose">
-        <X :size="13" />
-        <span>{{ t('workbench.tabClose') }}</span>
-      </button>
-      <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextCloseOthers">
-        <span>{{ t('workbench.tabCloseOthers') }}</span>
-      </button>
-      <button
-        type="button"
-        class="tab-menu-item tab-menu-item--danger"
-        role="menuitem"
-        @click="handleContextCloseAll"
+    <Teleport to="body">
+      <div
+        v-if="contextMenu.open"
+        ref="contextMenuRef"
+        class="tab-menu tab-menu--context"
+        :style="{
+          left: `${contextMenu.x}px`,
+          top: `${contextMenu.y}px`,
+          maxWidth: `${contextMenu.maxWidth}px`,
+          maxHeight: `${contextMenu.maxHeight}px`,
+        }"
+        role="menu"
+        @mousedown.stop
       >
-        <span>{{ t('workbench.tabCloseAll') }}</span>
-      </button>
-    </div>
+        <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextRename">
+          <Pencil :size="13" />
+          <span>{{ t('workbench.tabRename') }}</span>
+        </button>
+        <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextPin">
+          <PinOff v-if="getContextTab()?.pinned" :size="13" />
+          <Pin v-else :size="13" />
+          <span>
+            {{ getContextTab()?.pinned ? t('workbench.tabUnpin') : t('workbench.tabPin') }}
+          </span>
+        </button>
+        <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextClose">
+          <X :size="13" />
+          <span>{{ t('workbench.tabClose') }}</span>
+        </button>
+        <button type="button" class="tab-menu-item" role="menuitem" @click="handleContextCloseOthers">
+          <span>{{ t('workbench.tabCloseOthers') }}</span>
+        </button>
+        <button
+          type="button"
+          class="tab-menu-item tab-menu-item--danger"
+          role="menuitem"
+          @click="handleContextCloseAll"
+        >
+          <span>{{ t('workbench.tabCloseAll') }}</span>
+        </button>
+      </div>
+    </Teleport>
 
     <Teleport to="body">
       <Transition name="tab-tooltip">
@@ -870,6 +926,14 @@ onBeforeUnmount(() => {
 
 .tab-menu--context {
   position: fixed;
+  z-index: calc(var(--sm-z-menubar) + 5);
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+}
+
+.tab-menu--context > * {
+  flex-shrink: 0;
 }
 
 .tab-menu-item {

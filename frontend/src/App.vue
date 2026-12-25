@@ -3,7 +3,6 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch 
 import { useI18n } from 'vue-i18n'
 import {
   AlertTriangle,
-  ArrowLeftRight,
   Copy,
   FolderPlus,
   Layers,
@@ -13,6 +12,7 @@ import {
   Send,
   Zap,
 } from 'lucide-vue-next'
+import CaptureCertGuideModal from './components/capture/CaptureCertGuideModal.vue'
 import ApiWorkbenchPane from './components/api/ApiWorkbenchPane.vue'
 import DataBankWorkbenchPane from './components/bank/DataBankWorkbenchPane.vue'
 import LoadNonLoopbackConfirmModal from './components/load/LoadNonLoopbackConfirmModal.vue'
@@ -20,6 +20,7 @@ import LoadRunnerWorkbenchPane from './components/load/LoadRunnerWorkbenchPane.v
 import MockRoutesSidebar from './components/mock/MockRoutesSidebar.vue'
 import MockServiceWorkbenchPane from './components/mock/MockServiceWorkbenchPane.vue'
 import CommandPaletteModal from './components/modals/CommandPaletteModal.vue'
+import AboutModal from './components/modals/AboutModal.vue'
 import ConfirmDialogModal from './components/modals/ConfirmDialogModal.vue'
 import CreateWorkspaceModal from './components/modals/CreateWorkspaceModal.vue'
 import EnvironmentManagerModal from './components/modals/EnvironmentManagerModal.vue'
@@ -30,6 +31,7 @@ import SettingsModal from './components/modals/SettingsModal.vue'
 import ScenarioWorkbenchPane from './components/scenarios/ScenarioWorkbenchPane.vue'
 import SyncWorkbenchPane from './components/sync/SyncWorkbenchPane.vue'
 import ActivityRail from './components/workbench/ActivityRail.vue'
+import DesktopWindowBar from './components/workbench/DesktopWindowBar.vue'
 import RequestCollectionSidebar from './components/workbench/RequestCollectionSidebar.vue'
 import StatusBar from './components/workbench/StatusBar.vue'
 import TopWorkbenchBar from './components/workbench/TopWorkbenchBar.vue'
@@ -52,13 +54,16 @@ import type { ProtocolKind, SavedRequestSpec, UnlistenFn } from './types/host.ts
 import { protocolDisplayBadge } from './utils/apiDraft.ts'
 import { installGlobalContextMenuGuard } from './utils/contextMenu.ts'
 import { formatHostError } from './utils/hostError.ts'
-import { detectClientPlatform, formatShortcut } from './utils/shortcut.ts'
+import { detectClientPlatform, formatShortcut, type PlatformOS } from './utils/shortcut.ts'
+import type { DesktopMenuAction } from './utils/appMenuModel.ts'
 import {
   getSidebarUndoScope,
   isEditableTextElement,
   isInsideMonacoElement,
   shouldHandleGlobalUndoShortcut,
 } from './utils/undoStack.ts'
+import { formatCaptureUndoLabel } from './utils/captureHelpers.ts'
+import { applyThemeToDocument } from './utils/themeTransition.ts'
 import {
   setCompletionCaptureVars,
   setCompletionEnvVars,
@@ -112,8 +117,16 @@ watch(
   },
 )
 
+watch(
+  () => capture.mutationSeq,
+  () => {
+    activeInputHasLocalEdits = false
+  },
+)
+
 const welcomeError = ref('')
 const reloadingExternal = ref(false)
+const clientPlatform = ref<PlatformOS>(detectClientPlatform())
 
 let unmounted = false
 let offTabsClosed: (() => void) | null = null
@@ -122,13 +135,81 @@ const unlistenFns: UnlistenFn[] = []
 
 const commandShortcut = computed(() => formatShortcut('K'))
 
-const hasSidebar = computed(
+const hasWorkbenchSidebar = computed(
   () =>
     Boolean(workspace.activeWorkspaceId) &&
     (workbench.activeModule === 'api_caller' || workbench.activeModule === 'mock_service'),
 )
 
-const showSidebar = computed(() => hasSidebar.value && !workbench.sidebarCollapsed)
+const hasSidebar = computed(
+  () => workbench.activeModule === 'traffic_capture' || hasWorkbenchSidebar.value,
+)
+
+const SIDEBAR_ANIMATION_FALLBACK_MS = 300
+const SIDEBAR_REDUCED_FALLBACK_MS = 140
+const sidebarAnimating = ref(false)
+let sidebarAnimTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSidebarAnimTimer(): void {
+  if (sidebarAnimTimer !== null) {
+    clearTimeout(sidebarAnimTimer)
+    sidebarAnimTimer = null
+  }
+}
+
+function handleSidebarTransitionEnd(event: TransitionEvent): void {
+  if (event.target !== event.currentTarget || event.propertyName !== 'width') return
+  clearSidebarAnimTimer()
+  sidebarAnimating.value = false
+}
+
+watch(
+  () => workbench.sidebarCollapsed,
+  () => {
+    if (!hasWorkbenchSidebar.value) {
+      clearSidebarAnimTimer()
+      sidebarAnimating.value = false
+      return
+    }
+    clearSidebarAnimTimer()
+    sidebarAnimating.value = true
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const fallbackMs = prefersReduced
+      ? SIDEBAR_REDUCED_FALLBACK_MS
+      : SIDEBAR_ANIMATION_FALLBACK_MS
+    sidebarAnimTimer = setTimeout(() => {
+      sidebarAnimTimer = null
+      sidebarAnimating.value = false
+    }, fallbackMs)
+  },
+)
+
+watch(hasWorkbenchSidebar, (visible) => {
+  if (!visible) {
+    clearSidebarAnimTimer()
+    sidebarAnimating.value = false
+  }
+})
+
+const showSidebar = computed(() => {
+  if (!hasSidebar.value) return false
+  if (workbench.activeModule === 'traffic_capture') {
+    return capture.showDomainTree
+  }
+  return !workbench.sidebarCollapsed
+})
+
+function handleToggleActiveSidebar(): void {
+  if (!hasSidebar.value) return
+  if (workbench.activeModule === 'traffic_capture') {
+    capture.toggleDomainTree()
+  } else {
+    workbench.toggleSidebar()
+  }
+}
 
 const showWelcome = computed(
   () =>
@@ -171,15 +252,10 @@ const quickCreateProtocols: Array<{
 function hasBlockingModalOpen(): boolean {
   return (
     workbench.hasOpenModal ||
+    capture.hasOpenModal ||
     Boolean(workspace.portConflict) ||
     Boolean(load.pendingNonLoopbackConfirm)
   )
-}
-
-function applyThemeAttr(nextTheme: 'dark' | 'light'): void {
-  if (typeof document === 'undefined' || !document.documentElement) return
-  document.documentElement.dataset.theme = nextTheme
-  document.documentElement.classList.toggle('dark', nextTheme === 'dark')
 }
 
 watch(
@@ -192,7 +268,7 @@ watch(
 watch(
   () => workbench.theme,
   (nextTheme) => {
-    applyThemeAttr(nextTheme)
+    applyThemeToDocument(nextTheme, { animate: true })
   },
 )
 
@@ -363,8 +439,38 @@ function handleDismissExternalReload(): void {
   workspace.dismissExternalReload()
 }
 
+async function executeCaptureUndoOrRedo(direction: 'undo' | 'redo'): Promise<void> {
+  const translate = (k: string, params?: Record<string, string | number>) =>
+    params ? t(k, params) : t(k)
+  const res =
+    direction === 'undo' ? await capture.undoEntries() : await capture.redoEntries()
+  if (!res) {
+    if (capture.lastError) {
+      undoHistory.showUndoToast(
+        'danger',
+        t(direction === 'undo' ? 'undo.capturePersistFailed' : 'undo.captureRedoPersistFailed'),
+        4000,
+      )
+    }
+    return
+  }
+  if (!res.performed || !res.action_kind) return
+  const actionLabel = formatCaptureUndoLabel(
+    {
+      action_kind: res.action_kind,
+      affected_count: res.affected_count,
+      host: res.host,
+    },
+    translate,
+  )
+  undoHistory.showUndoToast(
+    'info',
+    t(direction === 'undo' ? 'undo.undoneToast' : 'undo.redoneToast', { action: actionLabel }),
+  )
+}
+
 function handleGlobalKeyDown(event: KeyboardEvent): void {
-  if (workbench.activeModule === 'api_caller') {
+  if (workbench.activeModule === 'api_caller' || workbench.activeModule === 'traffic_capture') {
     const undoDir = shouldHandleGlobalUndoShortcut({
       key: event.key,
       metaKey: event.metaKey,
@@ -379,6 +485,14 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
         event.target === activeInputEl && activeInputHasLocalEdits,
     })
     if (undoDir) {
+      if (workbench.activeModule === 'traffic_capture') {
+        const canRun = undoDir === 'undo' ? capture.canUndo : capture.canRedo
+        if (canRun) {
+          event.preventDefault()
+          void executeCaptureUndoOrRedo(undoDir)
+        }
+        return
+      }
       const sidebarScope = getSidebarUndoScope(event.target)
       const opts = {
         activeTabId: tabs.activeTab?.id ?? null,
@@ -403,7 +517,11 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
   if (!isMod) return
 
   const key = event.key.toLowerCase()
-  if (event.shiftKey && !event.altKey && !hasBlockingModalOpen()) {
+  const inEditableOrMonaco =
+    event.isComposing ||
+    isInsideMonacoElement(event.target) ||
+    isEditableTextElement(event.target)
+  if (event.shiftKey && !event.altKey && !hasBlockingModalOpen() && !inEditableOrMonaco) {
     if (key === 'c') {
       event.preventDefault()
       workbench.setActiveModule('traffic_capture')
@@ -411,22 +529,35 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
     }
     if (key === 'p') {
       event.preventDefault()
-      void capture.toggleProxy()
+      void capture.toggleProxy().then((ok) => {
+        if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
+          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+        }
+      })
       return
     }
     if (key === 'y') {
       event.preventDefault()
-      void capture.setSystemProxy(!capture.status.system_proxy_enabled)
+      void capture.setSystemProxy(!capture.status.system_proxy_enabled).then((ok) => {
+        if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
+          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+        }
+      })
       return
     }
     if (key === 'b') {
       event.preventDefault()
-      void capture.setBreakpointsEnabled(!capture.status.breakpoints_enabled)
+      void capture.setBreakpointsEnabled(!capture.status.breakpoints_enabled).then((ok) => {
+        if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
+          undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+        }
+      })
       return
     }
   }
 
   if (key === ',') {
+    if (capture.hasOpenModal) return
     event.preventDefault()
     workbench.setSettingsModalOpen(!workbench.settingsModalOpen)
     return
@@ -434,19 +565,19 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
 
   if (key === '\\') {
     event.preventDefault()
-    if (hasSidebar.value) {
-      workbench.toggleSidebar()
-    }
+    handleToggleActiveSidebar()
     return
   }
 
   if (key === 'k') {
+    if (capture.hasOpenModal) return
     event.preventDefault()
     workbench.setCommandPaletteOpen(!workbench.commandPaletteOpen)
     return
   }
 
   if (key === 'j') {
+    if (capture.hasOpenModal) return
     event.preventDefault()
     workbench.toggleTrafficDrawer()
     return
@@ -459,6 +590,12 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
     return
   }
 
+  if (key === 'q' && clientPlatform.value !== 'macos' && !event.shiftKey && !event.altKey) {
+    event.preventDefault()
+    void hostClient.appQuit().catch(() => {})
+    return
+  }
+
   if (key === 'w') {
     if (hasBlockingModalOpen()) return
     const active = tabs.activeTab
@@ -468,10 +605,138 @@ function handleGlobalKeyDown(event: KeyboardEvent): void {
   }
 }
 
+async function executeMenuUndoOrRedo(direction: 'undo' | 'redo'): Promise<void> {
+  const active = document.activeElement
+  const hasLocalInputEdits =
+    isEditableTextElement(active) &&
+    (active !== activeInputEl || activeInputHasLocalEdits)
+  if (isInsideMonacoElement(active) || hasLocalInputEdits) {
+    try {
+      document.execCommand(direction)
+    } catch {
+      // Ignore unsupported execCommand fallbacks.
+    }
+    return
+  }
+  if (workbench.activeModule === 'traffic_capture') {
+    const canRun = direction === 'undo' ? capture.canUndo : capture.canRedo
+    if (canRun) {
+      await executeCaptureUndoOrRedo(direction)
+    }
+    return
+  }
+  if (workbench.activeModule === 'api_caller') {
+    const sidebarScope = getSidebarUndoScope(active)
+    const opts = {
+      activeTabId: tabs.activeTab?.id ?? null,
+      focusInSidebar: sidebarScope !== null,
+      sidebarScope: sidebarScope ?? undefined,
+      translate: (k: string, params?: Record<string, string | number>) =>
+        params ? t(k, params) : t(k),
+    }
+    if (undoHistory.getNextAction(direction, opts)) {
+      if (direction === 'undo') {
+        await undoHistory.executeUndo(opts)
+      } else {
+        await undoHistory.executeRedo(opts)
+      }
+    }
+  }
+}
+
+async function handleDesktopMenuAction(action: DesktopMenuAction): Promise<void> {
+  switch (action) {
+    case 'edit_undo':
+      await executeMenuUndoOrRedo('undo')
+      return
+    case 'edit_redo':
+      await executeMenuUndoOrRedo('redo')
+      return
+    case 'edit_cut':
+      try {
+        document.execCommand('cut')
+      } catch {
+        // Ignore unsupported execCommand fallbacks.
+      }
+      return
+    case 'edit_copy':
+      try {
+        document.execCommand('copy')
+      } catch {
+        // Ignore unsupported execCommand fallbacks.
+      }
+      return
+    case 'edit_paste': {
+      const active = document.activeElement
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        try {
+          const text = await navigator.clipboard.readText()
+          const start = active.selectionStart ?? active.value.length
+          const end = active.selectionEnd ?? active.value.length
+          active.setRangeText(text, start, end, 'end')
+          active.dispatchEvent(new Event('input', { bubbles: true }))
+          return
+        } catch {
+          // Fall back to execCommand when clipboard readText is blocked.
+        }
+      }
+      try {
+        document.execCommand('paste')
+      } catch {
+        // Ignore unsupported execCommand fallbacks.
+      }
+      return
+    }
+    case 'edit_select_all': {
+      const active = document.activeElement
+      if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+        active.select()
+        return
+      }
+      try {
+        document.execCommand('selectAll')
+      } catch {
+        // Ignore unsupported execCommand fallbacks.
+      }
+      return
+    }
+    case 'toggle_theme':
+      await workbench.toggleTheme()
+      return
+    case 'open_logs_dir':
+      try {
+        await hostClient.openLogsDir()
+      } catch {
+        // Non-fatal in browser preview environments.
+      }
+      return
+    case 'open_shortcuts':
+      workbench.openSettingsModal('shortcuts')
+      return
+    case 'open_about':
+      workbench.setAboutModalOpen(true)
+      return
+    case 'app_quit':
+      try {
+        await hostClient.appQuit()
+      } catch {
+        // Non-fatal in browser preview environments.
+      }
+      return
+    case 'window_minimize':
+    case 'window_toggle_maximize':
+    case 'window_close':
+      return
+    default:
+      await handleMenuAction(action)
+      break
+  }
+}
+
 async function handleMenuAction(action: string): Promise<void> {
   switch (action) {
     case 'settings':
-      workbench.setSettingsModalOpen(true)
+      workbench.openSettingsModal('general')
       break
     case 'new_request':
       if (!hasBlockingModalOpen()) handleQuickCreateRequest('http')
@@ -486,9 +751,7 @@ async function handleMenuAction(action: string): Promise<void> {
       workbench.setCommandPaletteOpen(true)
       break
     case 'toggle_sidebar':
-      if (hasSidebar.value) {
-        workbench.toggleSidebar()
-      }
+      handleToggleActiveSidebar()
       break
     case 'toggle_traffic':
       workbench.toggleTrafficDrawer()
@@ -596,11 +859,12 @@ onMounted(async () => {
   })
 
   await workbench.hydratePreferences()
-  applyThemeAttr(workbench.theme)
+  applyThemeToDocument(workbench.theme, { animate: false })
   setI18nLocale(workbench.locale)
 
   try {
     const platform = await hostClient.getPlatformInfo()
+    clientPlatform.value = platform.os
     if (typeof document !== 'undefined' && document.documentElement) {
       document.documentElement.dataset.platform = platform.os
     }
@@ -621,6 +885,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  clearSidebarAnimTimer()
   window.removeEventListener('keydown', handleGlobalKeyDown)
   document.removeEventListener('focusin', handleDocumentFocusIn, true)
   document.removeEventListener('input', handleDocumentInput, true)
@@ -648,6 +913,14 @@ function badgeForRequest(req: SavedRequestSpec) {
 
 <template>
   <div class="sm-workbench-shell" data-testid="workbench-shell">
+    <!-- Zone 0: Integrated Frameless Title + Menu Bar (Windows & Linux only) -->
+    <DesktopWindowBar
+      v-if="clientPlatform !== 'macos'"
+      :has-sidebar="hasSidebar"
+      :sidebar-visible="showSidebar"
+      @action="handleDesktopMenuAction"
+    />
+
     <!-- Zone 1: Top Workbench Bar -->
     <TopWorkbenchBar />
 
@@ -721,10 +994,25 @@ function badgeForRequest(req: SavedRequestSpec) {
     <div class="sm-workbench-body">
       <ActivityRail :show-sidebar-toggle="hasSidebar" />
 
-      <RequestCollectionSidebar v-if="showSidebar && workbench.activeModule === 'api_caller'" />
-      <MockRoutesSidebar
-        v-else-if="showSidebar && workbench.activeModule === 'mock_service'"
-      />
+      <div
+        v-if="hasWorkbenchSidebar"
+        class="sm-sidebar-slot"
+        :class="{
+          'is-collapsed': workbench.sidebarCollapsed,
+          'is-animating': sidebarAnimating,
+        }"
+        :style="{ '--sm-sidebar-w': `${workbench.sidebarWidth}px` }"
+        :inert="workbench.sidebarCollapsed || undefined"
+        :aria-hidden="workbench.sidebarCollapsed ? 'true' : undefined"
+        data-testid="workbench-sidebar-slot"
+        data-sm-motion-preserve
+        @transitionend="handleSidebarTransitionEnd"
+      >
+        <div class="sm-sidebar-slot-inner" data-sm-motion-preserve>
+          <RequestCollectionSidebar v-if="workbench.activeModule === 'api_caller'" />
+          <MockRoutesSidebar v-else-if="workbench.activeModule === 'mock_service'" />
+        </div>
+      </div>
 
       <main class="sm-workbench-main" data-testid="workbench-main">
         <!-- Three-Way Sync & Conflict Diff Workbench -->
@@ -844,31 +1132,17 @@ function badgeForRequest(req: SavedRequestSpec) {
                 </button>
               </div>
 
-              <div class="empty-secondary-actions">
+              <div
+                v-if="requests.activeRequests.length === 0 && workspace.activeApis.length > 0"
+                class="empty-secondary-actions"
+              >
                 <button
-                  type="button"
-                  class="sm-btn sm-btn--primary"
-                  @click="tabs.openQuickRequestTab('http')"
-                >
-                  <Zap :size="14" />
-                  <span>{{ t('workbench.quickRequest') }}</span>
-                </button>
-                <button
-                  v-if="requests.activeRequests.length === 0 && workspace.activeApis.length > 0"
                   type="button"
                   class="sm-btn"
                   @click="handleCopyFromMockInEmptyState"
                 >
                   <Copy :size="14" />
                   <span>{{ t('workbench.copyFromMockRoutes') }}</span>
-                </button>
-                <button
-                  type="button"
-                  class="sm-btn"
-                  @click="workbench.setImportExportModalOpen(true)"
-                >
-                  <ArrowLeftRight :size="14" />
-                  <span>{{ t('topbar.importExport') }}</span>
                 </button>
               </div>
 
@@ -911,10 +1185,12 @@ function badgeForRequest(req: SavedRequestSpec) {
     <ParseErrorDrawer />
     <CommandPaletteModal />
     <SettingsModal />
+    <AboutModal />
     <ImportExportModal />
     <EnvironmentManagerModal />
     <LoadNonLoopbackConfirmModal />
     <ConfirmDialogModal />
+    <CaptureCertGuideModal />
 
     <div
       v-if="undoHistory.toast"

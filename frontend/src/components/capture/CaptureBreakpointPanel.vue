@@ -17,7 +17,9 @@ import {
 } from 'lucide-vue-next'
 import SmSelect from '../common/SmSelect.vue'
 import { useCaptureStore } from '../../stores/capture.ts'
+import { useWorkbenchStore } from '../../stores/workbench.ts'
 import type { InterceptAction } from '../../types/host.ts'
+import { formatHostError } from '../../utils/hostError.ts'
 import {
   applyQueryRowsToUrl,
   headersRecordToRows,
@@ -35,6 +37,7 @@ import { formatShortcut } from '../../utils/shortcut.ts'
 
 const { t } = useI18n()
 const capture = useCaptureStore()
+const workbench = useWorkbenchStore()
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
 const STATUS_PRESETS = [
@@ -87,12 +90,35 @@ const editHeaderRows = ref<CaptureKvRow[]>([])
 const editHeadersJson = ref('{}')
 const editFormRows = ref<CaptureKvRow[]>([])
 const editBody = ref('')
+const editBodyIsBase64 = ref(false)
 const headersError = ref('')
+const submitting = ref(false)
 const nowMs = ref(Date.now())
 
 let tickTimer: ReturnType<typeof setInterval> | null = null
 let syncingUrlFromRows = false
 let syncingRowsFromUrl = false
+let lastSyncedQueryStr = ''
+let expiredRefreshSentForId: string | null = null
+let savedReqDraft: {
+  statusCode: number
+  reason: string
+  headerRows: CaptureKvRow[]
+  headersJson: string
+  headersMode: HeadersMode
+  body: string
+  bodyIsBase64: boolean
+  formRows: CaptureKvRow[]
+  bodyMode: BodyMode
+  tab: EditorTab
+} | null = null
+
+function extractRawQueryString(rawUrl: string): string {
+  const hashIdx = rawUrl.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl
+  const qIdx = beforeHash.indexOf('?')
+  return qIdx >= 0 ? beforeHash.slice(qIdx + 1) : ''
+}
 
 const remainingSecs = computed(() => {
   const item = activeItem.value
@@ -105,8 +131,10 @@ const activeQueryCount = computed(
   () => editQueryRows.value.filter((r) => r.enabled && (r.key.trim() || r.value)).length,
 )
 
-const activeHeadersCount = computed(
-  () => editHeaderRows.value.filter((r) => r.enabled && r.key.trim()).length,
+const activeHeadersCount = computed(() =>
+  headersMode.value === 'json'
+    ? Object.keys(currentHeadersMap.value).length
+    : editHeaderRows.value.filter((r) => r.enabled && r.key.trim()).length,
 )
 
 const currentHeadersMap = computed<Record<string, string>>(() => {
@@ -146,12 +174,14 @@ function syncDraftFromActive(): void {
   const item = activeItem.value
   headersError.value = ''
   mockReplyMode.value = false
+  savedReqDraft = null
   headersMode.value = 'kv'
   if (!item) return
   editMethod.value = item.method.toUpperCase()
   syncingRowsFromUrl = true
   editUrl.value = item.url
   editQueryRows.value = parseUrlQueryRows(item.url)
+  lastSyncedQueryStr = extractRawQueryString(item.url)
   syncingRowsFromUrl = false
   editStatusCode.value = item.status_code ?? 200
   editReason.value = item.reason || 'OK'
@@ -159,6 +189,7 @@ function syncDraftFromActive(): void {
   editHeaderRows.value = headersRecordToRows(hdrs)
   editHeadersJson.value = JSON.stringify(hdrs, null, 2)
   editBody.value = item.body_text ?? ''
+  editBodyIsBase64.value = Boolean(item.is_binary)
   if (item.phase === 'request' && !item.is_binary && isFormUrlEncodedContentType(hdrs)) {
     editFormRows.value = parseFormUrlEncodedRows(item.body_text ?? '')
     bodyMode.value = 'form'
@@ -172,22 +203,43 @@ function syncDraftFromActive(): void {
 watch(
   () => activeItem.value?.intercept_id,
   () => {
+    expiredRefreshSentForId = null
     syncDraftFromActive()
   },
   { immediate: true },
 )
 
+watch(remainingSecs, (secs) => {
+  const item = activeItem.value
+  if (secs === 0 && item && expiredRefreshSentForId !== item.intercept_id) {
+    expiredRefreshSentForId = item.intercept_id
+    void capture.refreshPendingIntercepts()
+  }
+})
+
+watch(canShowFormMode, (allowed) => {
+  if (!allowed && bodyMode.value === 'form') {
+    editBody.value = serializeFormUrlEncodedRows(editFormRows.value)
+    bodyMode.value = 'raw'
+  }
+})
+
 watch(editUrl, (nextUrl) => {
   if (syncingUrlFromRows || syncingRowsFromUrl) return
+  const nextQueryStr = extractRawQueryString(nextUrl)
+  if (nextQueryStr === lastSyncedQueryStr) return
   syncingRowsFromUrl = true
   editQueryRows.value = parseUrlQueryRows(nextUrl)
+  lastSyncedQueryStr = nextQueryStr
   syncingRowsFromUrl = false
 })
 
 function syncQueryRowsToUrl(): void {
   if (syncingRowsFromUrl) return
   syncingUrlFromRows = true
-  editUrl.value = applyQueryRowsToUrl(editUrl.value, editQueryRows.value)
+  const nextUrl = applyQueryRowsToUrl(editUrl.value, editQueryRows.value)
+  editUrl.value = nextUrl
+  lastSyncedQueryStr = extractRawQueryString(nextUrl)
   syncingUrlFromRows = false
 }
 
@@ -285,86 +337,167 @@ function applyStatusPreset(code: number, reason: string): void {
 }
 
 function enterMockReplyMode(): void {
+  savedReqDraft = {
+    statusCode: editStatusCode.value,
+    reason: editReason.value,
+    headerRows: editHeaderRows.value.map((r) => ({ ...r })),
+    headersJson: editHeadersJson.value,
+    headersMode: headersMode.value,
+    body: editBody.value,
+    bodyIsBase64: editBodyIsBase64.value,
+    formRows: editFormRows.value.map((r) => ({ ...r })),
+    bodyMode: bodyMode.value,
+    tab: activeTab.value,
+  }
   mockReplyMode.value = true
   editStatusCode.value = 200
   editReason.value = 'OK'
   const mockHeaders = { 'Content-Type': 'application/json; charset=utf-8' }
   editHeaderRows.value = headersRecordToRows(mockHeaders)
   editHeadersJson.value = JSON.stringify(mockHeaders, null, 2)
+  headersMode.value = 'kv'
   editBody.value = '{\n  "ok": true\n}'
+  editBodyIsBase64.value = false
   bodyMode.value = 'raw'
   activeTab.value = 'body'
   headersError.value = ''
 }
 
 function exitMockReplyMode(): void {
+  mockReplyMode.value = false
+  headersError.value = ''
+  if (savedReqDraft) {
+    editStatusCode.value = savedReqDraft.statusCode
+    editReason.value = savedReqDraft.reason
+    editHeaderRows.value = savedReqDraft.headerRows
+    editHeadersJson.value = savedReqDraft.headersJson
+    headersMode.value = savedReqDraft.headersMode
+    editBody.value = savedReqDraft.body
+    editBodyIsBase64.value = savedReqDraft.bodyIsBase64
+    editFormRows.value = savedReqDraft.formRows
+    bodyMode.value = savedReqDraft.bodyMode
+    activeTab.value = savedReqDraft.tab
+    savedReqDraft = null
+    return
+  }
   syncDraftFromActive()
+}
+
+function isValidBase64Input(raw: string): boolean {
+  const cleaned = raw.replace(/\s+/g, '')
+  if (!cleaned) return true
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) return false
+  try {
+    atob(cleaned)
+    return true
+  } catch {
+    return false
+  }
 }
 
 async function submitAction(action: InterceptAction): Promise<void> {
   const item = activeItem.value
-  if (!item) return
+  if (!item || submitting.value) return
+  submitting.value = true
+  try {
+    if (action === 'skip' || action === 'abort') {
+      const ok = await capture.resolveIntercept(item.intercept_id, { action })
+      if (!ok) {
+        if (capture.lastError) {
+          capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
+        }
+        return
+      }
+      capture.setNotice('success', t('capture.toast.interceptResolved'))
+      return
+    }
 
-  if (action === 'skip' || action === 'abort') {
-    await capture.resolveIntercept(item.intercept_id, { action })
+    const headers = resolveHeadersForSubmit()
+    if (!headers) {
+      activeTab.value = 'headers'
+      return
+    }
+
+    const bodyPayload =
+      canShowFormMode.value && bodyMode.value === 'form'
+        ? serializeFormUrlEncodedRows(editFormRows.value)
+        : editBody.value
+
+    if (action !== 'mock_reply' && editBodyIsBase64.value && !isValidBase64Input(bodyPayload)) {
+      headersError.value = t('capture.inspector.binaryNotice')
+      activeTab.value = 'body'
+      return
+    }
+
+    if (action === 'mock_reply') {
+      const ok = await capture.resolveIntercept(item.intercept_id, {
+        action: 'mock_reply',
+        status_code: Math.min(599, Math.max(100, Math.round(Number(editStatusCode.value) || 200))),
+        reason: editReason.value.trim() || 'OK',
+        headers,
+        body_text: bodyPayload,
+        body_is_base64: false,
+      })
+      if (!ok) {
+        if (capture.lastError) {
+          capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
+        }
+        return
+      }
+      mockReplyMode.value = false
+      savedReqDraft = null
+      capture.setNotice('success', t('capture.toast.interceptResolved'))
+      return
+    }
+
+    const ok = isRequestPhase.value
+      ? await capture.resolveIntercept(item.intercept_id, {
+          action: 'execute',
+          method: editMethod.value,
+          url: editUrl.value.trim(),
+          headers,
+          body_text: bodyPayload,
+          body_is_base64: editBodyIsBase64.value,
+        })
+      : await capture.resolveIntercept(item.intercept_id, {
+          action: 'execute',
+          status_code: Math.min(599, Math.max(100, Math.round(Number(editStatusCode.value) || 200))),
+          reason: editReason.value.trim() || 'OK',
+          headers,
+          body_text: bodyPayload,
+          body_is_base64: editBodyIsBase64.value,
+        })
+    if (!ok) {
+      if (capture.lastError) {
+        capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
+      }
+      return
+    }
     capture.setNotice('success', t('capture.toast.interceptResolved'))
-    return
+  } finally {
+    submitting.value = false
   }
-
-  const headers = resolveHeadersForSubmit()
-  if (!headers) {
-    activeTab.value = 'headers'
-    return
-  }
-
-  const bodyPayload =
-    isRequestPhase.value && !mockReplyMode.value && bodyMode.value === 'form'
-      ? serializeFormUrlEncodedRows(editFormRows.value)
-      : editBody.value
-
-  if (action === 'mock_reply') {
-    await capture.resolveIntercept(item.intercept_id, {
-      action: 'mock_reply',
-      status_code: Math.min(599, Math.max(100, Math.round(Number(editStatusCode.value) || 200))),
-      reason: editReason.value.trim() || 'OK',
-      headers,
-      body_text: bodyPayload,
-      body_is_base64: false,
-    })
-    mockReplyMode.value = false
-    capture.setNotice('success', t('capture.toast.interceptResolved'))
-    return
-  }
-
-  if (isRequestPhase.value) {
-    await capture.resolveIntercept(item.intercept_id, {
-      action: 'execute',
-      method: editMethod.value,
-      url: editUrl.value.trim(),
-      headers,
-      body_text: bodyPayload,
-      body_is_base64: item.is_binary,
-    })
-  } else {
-    await capture.resolveIntercept(item.intercept_id, {
-      action: 'execute',
-      status_code: Math.min(599, Math.max(100, Math.round(Number(editStatusCode.value) || 200))),
-      reason: editReason.value.trim() || 'OK',
-      headers,
-      body_text: bodyPayload,
-      body_is_base64: item.is_binary,
-    })
-  }
-  capture.setNotice('success', t('capture.toast.interceptResolved'))
 }
 
 async function handleResumeAll(): Promise<void> {
-  const n = await capture.resumeAllIntercepts()
-  capture.setNotice('success', t('capture.toast.allResumed', { n }))
+  if (submitting.value) return
+  submitting.value = true
+  try {
+    const n = await capture.resumeAllIntercepts()
+    if (capture.lastError) {
+      capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
+      return
+    }
+    capture.setNotice('success', t('capture.toast.allResumed', { n }))
+  } finally {
+    submitting.value = false
+  }
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
-  if (!activeItem.value) return
+  if (!activeItem.value || capture.hasOpenModal || workbench.hasOpenModal || Boolean(workbench.confirmDialog)) {
+    return
+  }
   const mod = event.metaKey || event.ctrlKey
   if (mod && event.key === 'Enter') {
     event.preventDefault()
@@ -720,6 +853,16 @@ onBeforeUnmount(() => {
 
       <!-- Body Editor (Raw / Form-urlencoded KV) -->
       <div v-else class="bp-editor-block bp-editor-block--grow">
+        <div v-if="editBodyIsBase64 && !mockReplyMode" class="sm-alert sm-alert--warning">
+          <span>{{ t('capture.inspector.binaryNotice') }} (Base64)</span>
+          <button
+            type="button"
+            class="sm-btn sm-btn--ghost sm-btn--sm"
+            @click="editBodyIsBase64 = false"
+          >
+            {{ t('capture.breakpoint.bodyModeRaw') }}
+          </button>
+        </div>
         <div class="bp-sub-toolbar">
           <span class="bp-field-label">{{ t('capture.breakpoint.bodyLabel') }}</span>
           <div class="bp-mode-group">
@@ -809,10 +952,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.truncate {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .bp-panel {
   display: flex;
   flex-direction: column;
-  height: 100%;
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   background: var(--sm-bg-surface);
@@ -821,16 +972,17 @@ onBeforeUnmount(() => {
 .bp-header {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  background: var(--sm-warning-soft);
-  border-bottom: 1px solid var(--sm-warning);
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--sm-bg-canvas);
+  border-bottom: 1px solid var(--sm-border);
+  box-shadow: inset 0 2px 0 var(--sm-warning-dot);
   flex-shrink: 0;
 }
 
 .bp-title-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -842,27 +994,29 @@ onBeforeUnmount(() => {
   gap: 5px;
   padding: 2px 8px;
   border-radius: var(--sm-radius-pill);
-  border: 1px solid var(--sm-warning);
-  background: var(--sm-bg-surface);
+  border: 1px solid var(--sm-warning-border);
+  background: var(--sm-warning-soft);
   color: var(--sm-warning);
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bp-rule-name {
-  font-size: 12px;
-  color: var(--sm-text-regular);
+  font-size: 11.5px;
+  color: var(--sm-text-secondary);
   min-width: 0;
   flex: 1 1 auto;
 }
 
 .bp-countdown {
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--sm-warning);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .bp-actions {
@@ -886,10 +1040,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--sm-border);
-  background: var(--sm-bg-subtle);
+  background: var(--sm-bg-surface);
   overflow-x: auto;
+  scrollbar-width: thin;
   flex-shrink: 0;
 }
 
@@ -897,20 +1052,34 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  height: 24px;
   max-width: 260px;
-  padding: 3px 8px;
+  padding: 0 8px;
   border-radius: var(--sm-radius-sm);
   border: 1px solid var(--sm-border);
   background: var(--sm-bg-surface);
   color: var(--sm-text-secondary);
   font-size: 11px;
   white-space: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background 150ms var(--sm-ease-out),
+    border-color 150ms var(--sm-ease-out),
+    color 150ms var(--sm-ease-out);
+}
+
+.bp-queue-chip:hover {
+  background: var(--sm-bg-subtle);
+  color: var(--sm-text-primary);
 }
 
 .bp-queue-chip.is-active {
-  border-color: var(--sm-warning);
+  border-color: var(--sm-warning-border);
   color: var(--sm-text-primary);
   background: var(--sm-warning-soft);
+  font-weight: 500;
 }
 
 .bp-phase-tag {
@@ -918,6 +1087,7 @@ onBeforeUnmount(() => {
   border-radius: var(--sm-radius-sm);
   font-size: 10px;
   font-weight: 600;
+  flex-shrink: 0;
 }
 
 .bp-phase-tag.is-req {
@@ -931,7 +1101,9 @@ onBeforeUnmount(() => {
 }
 
 .chip-url {
-  max-width: 150px;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 148px;
 }
 
 .bp-mock-banner {
@@ -947,7 +1119,7 @@ onBeforeUnmount(() => {
 }
 
 .bp-target-bar {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--sm-border-subtle);
   background: var(--sm-bg-canvas);
   flex-shrink: 0;
@@ -1007,6 +1179,7 @@ onBeforeUnmount(() => {
 .bp-url-input {
   flex: 1 1 auto;
   min-width: 0;
+  height: var(--sm-compact-h);
 }
 
 .bp-inline-field {
@@ -1060,7 +1233,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
+  padding: 8px 12px;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
@@ -1122,7 +1295,7 @@ onBeforeUnmount(() => {
 .bp-kv-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .bp-kv-row {
@@ -1133,11 +1306,15 @@ onBeforeUnmount(() => {
 
 .bp-kv-check {
   flex-shrink: 0;
+  accent-color: var(--sm-primary);
+  cursor: pointer;
 }
 
 .bp-kv-input {
   flex: 0 1 150px;
   min-width: 90px;
+  height: var(--sm-compact-h);
+  font-size: 12px;
 }
 
 .bp-kv-input--val {

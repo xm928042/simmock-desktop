@@ -583,6 +583,7 @@ export function buildTrafficCurl(entry: TrafficRecordItem, hostBaseUrl?: string)
 }
 
 const HOP_BY_HOP_HEADERS = new Set([
+  'content-encoding',
   'content-length',
   'transfer-encoding',
   'connection',

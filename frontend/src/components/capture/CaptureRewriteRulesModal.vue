@@ -159,9 +159,14 @@ watch(
   (open) => {
     if (open) {
       formError.value = ''
-      if (capture.rewriteRules.length > 0 && !draftId.value) {
+      const existing = draftId.value
+        ? capture.rewriteRules.find((r) => r.id === draftId.value)
+        : undefined
+      if (existing) {
+        loadRule(existing)
+      } else if (capture.rewriteRules.length > 0) {
         loadRule(capture.rewriteRules[0])
-      } else if (!draftId.value) {
+      } else {
         startNewRule()
       }
     }
@@ -170,11 +175,24 @@ watch(
 
 async function handleSave(): Promise<void> {
   formError.value = ''
-  const parsedPort = draftMockPort.value.trim() ? Number(draftMockPort.value.trim()) : null
-  if (parsedPort !== null && (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535)) {
-    formError.value = t('capture.toast.invalidPort')
-    return
+  let parsedPort: number | null = null
+  if (draftKind.value === 'map_local_mock' && draftMockPort.value.trim()) {
+    parsedPort = Number(draftMockPort.value.trim())
+    if (!Number.isInteger(parsedPort) || parsedPort < 1024 || parsedPort > 65535) {
+      formError.value = t('capture.toast.invalidPort')
+      return
+    }
   }
+  const normalizedActions = draftKind.value === 'rewrite'
+    ? draftActions.value.map((act) => {
+        if (act.type === 'set_response_status') {
+          const code = Math.round(Number(act.status_code))
+          return { ...act, status_code: Number.isInteger(code) ? Math.min(599, Math.max(100, code)) : 200 }
+        }
+        return cloneAction(act)
+      })
+    : []
+  const sortOrder = Math.max(1, Math.round(Number(draftSortOrder.value) || 1))
 
   const rule: CaptureRewriteRule = {
     id: draftId.value || `rw-${Date.now()}`,
@@ -193,8 +211,8 @@ async function handleSave(): Promise<void> {
     mock_port: draftKind.value === 'map_local_mock' ? parsedPort : null,
     mock_path_override:
       draftKind.value === 'map_local_mock' ? draftMockPathOverride.value.trim() || null : null,
-    actions: draftKind.value === 'rewrite' ? draftActions.value.map(cloneAction) : [],
-    sort_order: Number(draftSortOrder.value) || 1,
+    actions: normalizedActions,
+    sort_order: sortOrder,
   }
 
   const ok = await capture.saveRewriteRule(rule)
@@ -203,11 +221,19 @@ async function handleSave(): Promise<void> {
     return
   }
   draftId.value = rule.id
+  draftSortOrder.value = sortOrder
   capture.setNotice('success', t('capture.toast.rewriteSaved'))
 }
 
 async function handleDelete(id: string): Promise<void> {
-  await capture.deleteRewriteRule(id)
+  formError.value = ''
+  const ok = await capture.deleteRewriteRule(id)
+  if (!ok) {
+    if (capture.lastError) {
+      formError.value = formatHostError(capture.lastError, workbench.locale)
+    }
+    return
+  }
   if (draftId.value === id) {
     if (capture.rewriteRules.length > 0) {
       loadRule(capture.rewriteRules[0])
@@ -218,7 +244,14 @@ async function handleDelete(id: string): Promise<void> {
 }
 
 async function handleToggleEnabled(rule: CaptureRewriteRule): Promise<void> {
-  await capture.saveRewriteRule({ ...rule, enabled: !rule.enabled })
+  formError.value = ''
+  const ok = await capture.saveRewriteRule({ ...rule, enabled: !rule.enabled })
+  if (!ok) {
+    if (capture.lastError) {
+      formError.value = formatHostError(capture.lastError, workbench.locale)
+    }
+    return
+  }
   if (draftId.value === rule.id) {
     draftEnabled.value = !rule.enabled
   }

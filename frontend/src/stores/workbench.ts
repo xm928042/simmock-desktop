@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { hostClient, type HostClient } from '../services/hostClient.ts'
 import type { WorkspaceTrafficNotification } from '../types/host.ts'
+import { applyThemeToDocument } from '../utils/themeTransition.ts'
 
 export type ActivityModule =
   | 'api_caller'
@@ -138,13 +139,6 @@ function writePersistedPrefs(prefs: PersistedWorkbenchPrefs): void {
   }
 }
 
-function applyThemeToDocument(theme: WorkbenchTheme): void {
-  if (typeof document === 'undefined' || !document.documentElement) return
-  const root = document.documentElement
-  root.dataset.theme = theme
-  root.classList.toggle('dark', theme === 'dark')
-}
-
 export const useWorkbenchStore = defineStore('workbench', () => {
   let client: HostClient = hostClient
   let localeListener: ((next: WorkbenchLocale) => void) | null = null
@@ -171,6 +165,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   const createWorkspaceModalOpen = ref<boolean>(false)
   const envManagerModalOpen = ref<boolean>(false)
   const saveToMockModalOpen = ref<boolean>(false)
+  const aboutModalOpen = ref<boolean>(false)
   const confirmDialog = ref<ConfirmDialogState | null>(null)
   let confirmResolver: ((accepted: boolean) => void) | null = null
 
@@ -183,6 +178,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       createWorkspaceModalOpen.value ||
       envManagerModalOpen.value ||
       saveToMockModalOpen.value ||
+      aboutModalOpen.value ||
       confirmDialog.value !== null,
   )
 
@@ -310,6 +306,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     saveToMockModalOpen.value = open
   }
 
+  function setAboutModalOpen(open: boolean): void {
+    aboutModalOpen.value = open
+  }
+
   function requestConfirm(options: ConfirmDialogOptions): Promise<boolean> {
     if (confirmResolver) {
       const prev = confirmResolver
@@ -349,7 +349,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     if (saved.theme !== undefined) theme.value = saved.theme
     if (saved.locale !== undefined) locale.value = saved.locale
 
-    applyThemeToDocument(theme.value)
+    applyThemeToDocument(theme.value, { animate: false })
     localeListener?.(locale.value)
     try {
       await client.setWindowThemeBg(theme.value)
@@ -364,8 +364,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   async function setTheme(nextTheme: WorkbenchTheme): Promise<void> {
+    const changed = theme.value !== nextTheme
     theme.value = nextTheme
-    applyThemeToDocument(nextTheme)
+    applyThemeToDocument(nextTheme, { animate: changed })
     persist()
     try {
       await client.setWindowThemeBg(nextTheme)
@@ -443,6 +444,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     createWorkspaceModalOpen,
     envManagerModalOpen,
     saveToMockModalOpen,
+    aboutModalOpen,
     confirmDialog,
     hasOpenModal,
     theme,
@@ -474,6 +476,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     closeCreateWorkspaceModal,
     setEnvManagerModalOpen,
     setSaveToMockModalOpen,
+    setAboutModalOpen,
     requestConfirm,
     resolveConfirm,
     hydratePreferences,

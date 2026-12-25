@@ -8,13 +8,14 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Code2,
   Copy,
   Download,
   FileDown,
   GitCompare,
   Loader2,
+  Play,
+  RotateCw,
   Server,
   Sparkles,
   Trash2,
@@ -32,6 +33,7 @@ import {
   type TabDebugState,
 } from '../../stores/debug.ts'
 import { useWorkbenchStore, type SplitDirection } from '../../stores/workbench.ts'
+import { useWorkspaceStore } from '../../stores/workspace.ts'
 import type {
   ApiSpec,
   AssertionOutcome,
@@ -42,7 +44,7 @@ import type {
 } from '../../types/host.ts'
 import { createDefaultExampleStub, inferCompactSchema } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
-import { formatHostError } from '../../utils/hostError.ts'
+import { detectLocalMockNotRunningError, formatHostError } from '../../utils/hostError.ts'
 import { parseSetCookieHeaders } from '../../utils/httpDebugHelpers.ts'
 import {
   MAX_PREVIEW_HTML_CHARS,
@@ -78,6 +80,7 @@ const emit = defineEmits<{
   (event: 'append-stub', stub: ExampleStub): void
   (event: 'toggle-collapse'): void
   (event: 'save-to-mock'): void
+  (event: 'retry-request'): void
 }>()
 
 const { t } = useI18n()
@@ -91,6 +94,42 @@ const expectedSourceOptions = computed<SmSelectOption[]>(() => [
 ])
 const debug = useDebugStore()
 const workbench = useWorkbenchStore()
+const workspace = useWorkspaceStore()
+const startingMock = ref(false)
+
+const mockNotRunningMatch = computed(() =>
+  detectLocalMockNotRunningError(props.state.lastError, {
+    hasActiveWorkspace: Boolean(workspace.activeWorkspaceId),
+    mockRunning: Boolean(workspace.activeMockStatus?.running),
+    expectedMockPort: workspace.effectivePort,
+    requestUrl: props.state.url,
+  }),
+)
+const isMockRunningNow = computed(() => Boolean(workspace.activeMockStatus?.running))
+const errorBannerText = computed(() => {
+  if (!props.state.lastError) return ''
+  if (mockNotRunningMatch.value && props.state.lastError.code !== 'desktop.mock_not_running') {
+    return t('api.mockNotRunningHint', { port: mockNotRunningMatch.value.port })
+  }
+  return formatHostError(props.state.lastError, workbench.locale)
+})
+
+async function handleStartMockAndRetry(): Promise<void> {
+  if (startingMock.value) return
+  if (isMockRunningNow.value) {
+    emit('retry-request')
+    return
+  }
+  startingMock.value = true
+  try {
+    const status = await workspace.startMock()
+    if (status?.running) {
+      emit('retry-request')
+    }
+  } finally {
+    startingMock.value = false
+  }
+}
 
 const MAX_MONACO_CHARS = 2 * 1024 * 1024
 
@@ -980,28 +1019,30 @@ function handleConfirmAppendStub(): void {
 </script>
 
 <template>
-  <!-- Collapsed Horizontal Rail -->
-  <button
-    v-if="collapsed && splitDirection === 'horizontal'"
-    type="button"
-    class="response-collapsed-rail"
-    :aria-expanded="false"
-    :title="t('api.responseExpand')"
-    :aria-label="t('api.responseExpand')"
-    @click="emit('toggle-collapse')"
-  >
-    <ChevronLeft :size="14" class="rail-chevron" />
-    <Loader2 v-if="state.running" :size="12" class="spin-icon rail-spinner" />
-    <span v-else-if="state.lastError" class="rail-status-dot rail-status-dot--danger" />
-    <span
-      v-else-if="statusSummary"
-      class="rail-status-dot"
-      :class="`rail-status-dot--${statusSummary.tone}`"
-    />
-    <span class="rail-label">{{ t('debug.response') }}</span>
-  </button>
+  <Transition name="sm-resp-mode" mode="out-in">
+    <!-- Collapsed Horizontal Rail -->
+    <button
+      v-if="collapsed && splitDirection === 'horizontal'"
+      key="rail"
+      type="button"
+      class="response-collapsed-rail"
+      :aria-expanded="false"
+      :title="t('api.responseExpand')"
+      :aria-label="t('api.responseExpand')"
+      @click="emit('toggle-collapse')"
+    >
+      <ChevronLeft :size="14" class="rail-chevron" />
+      <Loader2 v-if="state.running" :size="12" class="spin-icon rail-spinner" />
+      <span v-else-if="state.lastError" class="rail-status-dot rail-status-dot--danger" />
+      <span
+        v-else-if="statusSummary"
+        class="rail-status-dot"
+        :class="`rail-status-dot--${statusSummary.tone}`"
+      />
+      <span class="rail-label">{{ t('debug.response') }}</span>
+    </button>
 
-  <div v-else class="response-pane">
+    <div v-else key="pane" class="response-pane">
     <!-- Top Response Summary Bar -->
     <div
       class="response-header"
@@ -1110,21 +1151,52 @@ function handleConfirmAppendStub(): void {
           :aria-label="collapsed ? t('api.responseExpand') : t('api.responseCollapse')"
           @click.stop="emit('toggle-collapse')"
         >
-          <ChevronUp v-if="collapsed" :size="14" />
-          <ChevronDown v-else-if="splitDirection === 'vertical'" :size="14" />
+          <ChevronDown
+            v-if="splitDirection === 'vertical'"
+            :size="14"
+            class="response-collapse-chevron"
+            :class="{ 'is-collapsed': collapsed }"
+            data-sm-motion-preserve
+          />
           <ChevronRight v-else :size="14" />
         </button>
       </div>
     </div>
 
-    <template v-if="!collapsed">
+    <Transition name="sm-resp-body">
+      <div v-if="!collapsed" class="response-body-shell">
       <!-- Error Banner -->
       <div v-if="state.lastError" class="response-banner">
-      <div class="sm-alert sm-alert--danger" role="alert">
-        <XCircle :size="15" class="banner-icon" />
-        <span>{{ formatHostError(state.lastError, workbench.locale) }}</span>
+        <div
+          class="sm-alert response-banner-alert"
+          :class="mockNotRunningMatch ? 'sm-alert--warning' : 'sm-alert--danger'"
+          role="alert"
+        >
+          <XCircle :size="15" class="banner-icon" />
+          <span class="response-banner-text">{{ errorBannerText }}</span>
+          <button
+            v-if="mockNotRunningMatch && workspace.activeWorkspaceId"
+            type="button"
+            class="sm-btn sm-btn--sm response-banner-action"
+            :class="{ 'sm-btn--primary': !isMockRunningNow }"
+            :disabled="startingMock || state.running"
+            @click="handleStartMockAndRetry"
+          >
+            <Loader2 v-if="startingMock" :size="12" class="spin-icon" />
+            <Play v-else-if="!isMockRunningNow" :size="12" />
+            <RotateCw v-else :size="12" />
+            <span>
+              {{
+                startingMock
+                  ? t('api.startingMock')
+                  : isMockRunningNow
+                    ? t('api.retryRequest')
+                    : t('api.startMockAndRetry')
+              }}
+            </span>
+          </button>
+        </div>
       </div>
-    </div>
 
     <!-- Templatize Preview Card -->
     <div v-if="templatizeOpen && state.templatizeResult !== null" class="templatize-drawer">
@@ -1814,8 +1886,10 @@ function handleConfirmAppendStub(): void {
         :theme="theme"
       />
     </div>
-    </template>
+      </div>
+    </Transition>
   </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -1838,6 +1912,9 @@ function handleConfirmAppendStub(): void {
   border-bottom: 1px solid var(--sm-wb-border);
   background: var(--sm-wb-panel);
   flex-wrap: wrap;
+  transition:
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease);
 }
 
 .response-header--collapsed {
@@ -1849,6 +1926,54 @@ function handleConfirmAppendStub(): void {
 
 .response-header--collapsed:hover {
   background: var(--sm-wb-hover);
+}
+
+.response-body-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.response-collapse-chevron {
+  transition: transform 200ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.response-collapse-chevron.is-collapsed {
+  transform: rotate(180deg);
+}
+
+.sm-resp-mode-enter-active {
+  transition: opacity 150ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-resp-mode-leave-active {
+  transition: opacity 100ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-resp-mode-enter-from,
+.sm-resp-mode-leave-to {
+  opacity: 0;
+}
+
+.sm-resp-body-enter-active {
+  transition:
+    opacity 180ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 180ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-resp-body-leave-active {
+  transition:
+    opacity 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 120ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-resp-body-enter-from,
+.sm-resp-body-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
 }
 
 .response-collapsed-rail {
@@ -1865,6 +1990,23 @@ function handleConfirmAppendStub(): void {
   color: var(--sm-wb-text-secondary);
   cursor: pointer;
   flex-shrink: 0;
+  transition:
+    background var(--sm-wb-ease),
+    color var(--sm-wb-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .response-collapse-chevron,
+  .sm-resp-body-enter-active,
+  .sm-resp-body-leave-active {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+
+  .sm-resp-mode-enter-active,
+  .sm-resp-mode-leave-active {
+    transition: opacity 100ms ease !important;
+  }
 }
 
 .response-collapsed-rail:hover {
@@ -1964,9 +2106,24 @@ function handleConfirmAppendStub(): void {
   padding: 8px 12px 0;
 }
 
+.response-banner-alert {
+  align-items: center;
+  gap: 10px;
+}
+
+.response-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.response-banner-action {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .banner-icon {
   flex-shrink: 0;
-  margin-top: 2px;
 }
 
 .templatize-drawer {

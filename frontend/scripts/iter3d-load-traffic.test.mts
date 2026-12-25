@@ -73,6 +73,7 @@ function makeTrafficEvent(overrides: Partial<MockTrafficEvent> = {}): MockTraffi
     },
     response_headers: {
       'content-type': 'application/json',
+      'Content-Encoding': 'gzip',
       'content-length': '19',
       connection: 'keep-alive',
     },
@@ -450,6 +451,8 @@ test('traffic helpers filter mixed traffic records, build POSIX-escaped cURL, an
   assert.equal(jsonStub.status_code, 201)
   assert.equal(jsonStub.response_format, 'json')
   assert.equal(jsonStub.response_headers['content-length'], undefined)
+  assert.equal(jsonStub.response_headers['Content-Encoding'], undefined)
+  assert.equal(jsonStub.response_headers['content-encoding'], undefined)
   assert.equal(jsonStub.response_headers.connection, undefined)
   assert.equal(jsonStub.response_headers['content-type'], 'application/json')
 

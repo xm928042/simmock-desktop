@@ -134,6 +134,9 @@ const ZH_NON_CJK_ALLOWLIST = new Set<string>([
   'load.latP99',
   'load.latP999',
   'statusBar.loadMetrics',
+  'menuBar.mock',
+  'capture.toolbar.harShort',
+  'capture.table.colIndex',
 ])
 
 test('hygiene: zero legacy sidecar references across frontend/src', () => {
@@ -315,4 +318,12 @@ test('hygiene: package.json and README.md contain zero element-plus or legacy si
   const readmeRaw = fs.readFileSync(readmePath, 'utf8')
   assert.equal(/sidecar|VITE_SIDECAR|Element Plus|FastAPI/i.test(readmeRaw), false, 'README.md still contains legacy sidecar or Element Plus docs')
   assert.equal(/\bv[123]\b/.test(readmeRaw), false, 'README.md must not carry v1/v2/v3 version suffix baggage')
+})
+
+test('hygiene: redundant settings button stays removed from capture toolbar', () => {
+  const capturePath = path.join(srcDir, 'components', 'capture', 'TrafficCaptureWorkbenchPane.vue')
+  const captureSource = fs.readFileSync(capturePath, 'utf8')
+  const toolbarMatch = /<header\s+class="cap-toolbar">([\s\S]*?)<\/header>/.exec(captureSource)
+  assert.ok(toolbarMatch, 'Expected <header class="cap-toolbar"> in TrafficCaptureWorkbenchPane.vue')
+  assert.equal(/<Settings\b/.test(toolbarMatch[1]), false, 'Capture toolbar must not render a duplicate <Settings> button')
 })

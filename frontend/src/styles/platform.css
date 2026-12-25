@@ -7,6 +7,11 @@
   --sm-topbar-left-inset: 12px;
 }
 
+:root[data-platform='windows']:not([data-window-maximized='true']) .sm-workbench-shell,
+:root[data-platform='linux']:not([data-window-maximized='true']) .sm-workbench-shell {
+  border: 1px solid var(--sm-wb-border-strong);
+}
+
 .sm-scroll {
   overflow: auto;
   scrollbar-gutter: stable;

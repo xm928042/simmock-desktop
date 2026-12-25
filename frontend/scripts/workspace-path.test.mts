@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_WORKSPACE_DIR_NAME,
   extractExistingWorkspacePath,
+  formatDisplayPath,
   getDirectParentDir,
   normalizePathForCompare,
   pathEndsWithDirName,
@@ -137,4 +138,13 @@ test('workspacePath: extractExistingWorkspacePath extracts path on already-exist
   assert.ok(modalSource.includes('data-testid="create-ws-submit-btn"'))
   assert.ok(modalSource.includes('workspaceInspectFolder'))
   assert.ok(modalSource.includes('extractExistingWorkspacePath'))
+})
+
+test('workspacePath: formatDisplayPath strips Windows verbatim prefixes cleanly', () => {
+  assert.equal(formatDisplayPath(''), '')
+  assert.equal(formatDisplayPath('\\\\?\\C:\\Users\\demo\\test'), 'C:\\Users\\demo\\test')
+  assert.equal(formatDisplayPath('\\\\?\\d:/work/api'), 'd:/work/api')
+  assert.equal(formatDisplayPath('\\\\?\\UNC\\server\\share\\proj'), '\\\\server\\share\\proj')
+  assert.equal(formatDisplayPath('/Users/demo/SimMock'), '/Users/demo/SimMock')
+  assert.equal(formatDisplayPath('C:\\Users\\demo\\test'), 'C:\\Users\\demo\\test')
 })

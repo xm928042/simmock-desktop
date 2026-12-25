@@ -1,6 +1,7 @@
 //! Local HTTP/HTTPS traffic capture proxy, MITM root CA, system proxy control,
 //! declarative request/response breakpoints, and SQLite WAL capture store.
 
+pub mod app_resolver;
 pub mod breakpoints;
 pub mod capture_store;
 pub mod manager;

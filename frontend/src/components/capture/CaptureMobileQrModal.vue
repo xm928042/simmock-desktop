@@ -14,6 +14,7 @@ const workbench = useWorkbenchStore()
 const selectedIp = ref('')
 const formError = ref('')
 
+const hasRealLanIp = computed<boolean>(() => (capture.lanInfo?.lan_ips?.length ?? 0) > 0)
 const lanIps = computed<string[]>(() => {
   const list = capture.lanInfo?.lan_ips ?? []
   return list.length > 0 ? list : ['127.0.0.1']
@@ -25,11 +26,16 @@ const activeIp = computed<string>(() => {
 })
 
 const activePort = computed<number>(() => capture.lanInfo?.port || capture.status.port || capture.settings.port)
-const lanEnabled = computed<boolean>(() => capture.settings.bind_host === '0.0.0.0')
+const lanEnabled = computed<boolean>(
+  () =>
+    capture.lanInfo?.lan_enabled ??
+    (capture.settings.bind_host === '0.0.0.0' || capture.settings.bind_host === '::'),
+)
 const certPageUrl = computed<string>(() => `http://${activeIp.value}:${activePort.value}/cert`)
 const certDownloadUrl = computed<string>(() => `http://${activeIp.value}:${activePort.value}/ca.crt`)
 
 const qrCode = computed(() => {
+  if (!hasRealLanIp.value) return null
   try {
     return encodeQrSvg(certPageUrl.value, 2)
   } catch {
@@ -53,7 +59,13 @@ async function handleToggleLan(enabled: boolean): Promise<void> {
     return
   }
   if (enabled && !capture.status.running) {
-    await capture.toggleProxy()
+    const started = await capture.toggleProxy()
+    if (!started) {
+      if (capture.lastError) {
+        formError.value = formatHostError(capture.lastError, workbench.locale)
+      }
+      return
+    }
   }
   await capture.refreshLanInfo()
   capture.setNotice(
@@ -148,6 +160,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', handleKeyDown))
 
             <div v-if="!lanEnabled" class="sm-alert sm-alert--warning">
               <span>{{ t('capture.mobile.loopbackWarning') }}</span>
+            </div>
+            <div v-else-if="!hasRealLanIp" class="sm-alert sm-alert--warning">
+              <span>{{ t('capture.mobile.qrFallback') }}</span>
             </div>
 
             <div class="qr-grid">

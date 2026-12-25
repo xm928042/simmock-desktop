@@ -35,7 +35,11 @@ import {
   protocolDisplayBadge,
 } from '../../utils/apiDraft.ts'
 import { formatDurationMs } from '../../utils/durationFormat.ts'
-import { computeFloatingMenuPosition } from '../../utils/contextMenu.ts'
+import {
+  computeContextMenuPosition,
+  computeFloatingMenuPosition,
+  measureMenuNaturalSize,
+} from '../../utils/contextMenu.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
 import {
@@ -116,12 +120,20 @@ interface TreeDropTarget {
 interface DirActionMenuState {
   dirPath: string
   isRoot: boolean
+  mode: 'pointer' | 'anchor'
+  anchorLeft: number
+  anchorTop: number
+  anchorBottom: number
   top: number
   left: number
 }
 
 interface RequestActionMenuState {
   request: SavedRequestSpec
+  mode: 'pointer' | 'anchor'
+  anchorLeft: number
+  anchorTop: number
+  anchorBottom: number
   top: number
   left: number
 }
@@ -192,6 +204,8 @@ const sidebarError = ref('')
 
 const createMenuRef = ref<HTMLElement | null>(null)
 const dirActionMenuRef = ref<HTMLElement | null>(null)
+const dirSubmenuRef = ref<HTMLElement | null>(null)
+const dirSubmenuStyle = ref<Record<string, string>>({})
 const requestActionMenuRef = ref<HTMLElement | null>(null)
 const sidebarRootRef = ref<HTMLElement | null>(null)
 const sidebarTreeRef = ref<HTMLElement | null>(null)
@@ -596,7 +610,117 @@ function closeCreateMenu(): void {
 function closeDirActionMenu(): void {
   dirActionMenu.value = null
   dirActionSubmenuOpen.value = false
+  dirSubmenuStyle.value = {}
 }
+
+function repositionDirActionMenu(): void {
+  const menu = dirActionMenu.value
+  const el = dirActionMenuRef.value
+  if (!menu || !el) return
+  const { width, height } = measureMenuNaturalSize(el)
+  if (menu.mode === 'pointer') {
+    const pos = computeContextMenuPosition(
+      { x: menu.anchorLeft, y: menu.anchorTop },
+      {
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        padding: 8,
+      },
+    )
+    menu.left = pos.left
+    menu.top = pos.top
+  } else {
+    const pos = computeFloatingMenuPosition(
+      { left: menu.anchorLeft, top: menu.anchorTop, bottom: menu.anchorBottom },
+      {
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        gap: 4,
+      },
+    )
+    menu.left = pos.left
+    menu.top = pos.top
+  }
+  if (dirActionSubmenuOpen.value) {
+    void repositionDirSubmenu()
+  }
+}
+
+function repositionRequestActionMenu(): void {
+  const menu = requestActionMenu.value
+  const el = requestActionMenuRef.value
+  if (!menu || !el) return
+  const { width, height } = measureMenuNaturalSize(el)
+  if (menu.mode === 'pointer') {
+    const pos = computeContextMenuPosition(
+      { x: menu.anchorLeft, y: menu.anchorTop },
+      {
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        padding: 8,
+      },
+    )
+    menu.left = pos.left
+    menu.top = pos.top
+  } else {
+    const pos = computeFloatingMenuPosition(
+      { left: menu.anchorLeft, top: menu.anchorTop, bottom: menu.anchorBottom },
+      {
+        menuWidth: width,
+        menuHeight: height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        gap: 4,
+      },
+    )
+    menu.left = pos.left
+    menu.top = pos.top
+  }
+}
+
+function repositionOpenMenus(): void {
+  repositionDirActionMenu()
+  repositionRequestActionMenu()
+}
+
+async function repositionDirSubmenu(): Promise<void> {
+  dirSubmenuStyle.value = {}
+  await nextTick()
+  const el = dirSubmenuRef.value
+  if (!el || !dirActionSubmenuOpen.value) return
+  const rect = el.getBoundingClientRect()
+  const style: Record<string, string> = {}
+  const padding = 8
+  if (rect.right > window.innerWidth - padding) {
+    style.left = 'auto'
+    style.right = '100%'
+    style.paddingLeft = '0'
+    style.paddingRight = '6px'
+  }
+  if (rect.bottom > window.innerHeight - padding) {
+    const rawShift = rect.bottom - (window.innerHeight - padding)
+    const maxShift = Math.max(0, rect.top - padding)
+    const shiftY = Math.min(rawShift, maxShift)
+    if (shiftY > 0) {
+      style.top = `${-4 - shiftY}px`
+    }
+  }
+  dirSubmenuStyle.value = style
+}
+
+watch(dirActionSubmenuOpen, (open) => {
+  if (open) {
+    void repositionDirSubmenu()
+  } else {
+    dirSubmenuStyle.value = {}
+  }
+})
 
 function closeRequestActionMenu(): void {
   requestActionMenu.value = null
@@ -639,24 +763,45 @@ function toggleDirActionMenu(dirPath: string, isRoot: boolean, event: MouseEvent
     },
   )
   dirActionSubmenuOpen.value = false
-  dirActionMenu.value = { dirPath, isRoot, top, left }
+  dirActionMenu.value = {
+    dirPath,
+    isRoot,
+    mode: 'anchor',
+    anchorLeft: rect.left,
+    anchorTop: rect.top,
+    anchorBottom: rect.bottom,
+    top,
+    left,
+  }
+  void nextTick(() => repositionDirActionMenu())
 }
 
 function openDirContextMenu(dirPath: string, isRoot: boolean, event: MouseEvent): void {
   if (isDraggingActive.value) return
   closeCreateMenu()
   closeRequestActionMenu()
-  const { top, left } = computeFloatingMenuPosition(
-    { left: event.clientX, top: event.clientY, bottom: event.clientY },
+  const { top, left } = computeContextMenuPosition(
+    { x: event.clientX, y: event.clientY },
     {
       menuWidth: DIR_MENU_WIDTH_PX,
       menuHeight: DIR_MENU_EST_HEIGHT_PX,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
+      padding: 8,
     },
   )
   dirActionSubmenuOpen.value = false
-  dirActionMenu.value = { dirPath, isRoot, top, left }
+  dirActionMenu.value = {
+    dirPath,
+    isRoot,
+    mode: 'pointer',
+    anchorLeft: event.clientX,
+    anchorTop: event.clientY,
+    anchorBottom: event.clientY,
+    top,
+    left,
+  }
+  void nextTick(() => repositionDirActionMenu())
 }
 
 function toggleRequestActionMenu(req: SavedRequestSpec, event: MouseEvent): void {
@@ -680,7 +825,16 @@ function toggleRequestActionMenu(req: SavedRequestSpec, event: MouseEvent): void
       gap: 4,
     },
   )
-  requestActionMenu.value = { request: req, top, left }
+  requestActionMenu.value = {
+    request: req,
+    mode: 'anchor',
+    anchorLeft: rect.left,
+    anchorTop: rect.top,
+    anchorBottom: rect.bottom,
+    top,
+    left,
+  }
+  void nextTick(() => repositionRequestActionMenu())
 }
 
 function openRequestContextMenu(req: SavedRequestSpec, event: MouseEvent): void {
@@ -688,16 +842,26 @@ function openRequestContextMenu(req: SavedRequestSpec, event: MouseEvent): void 
   if (isDraggingActive.value) return
   closeCreateMenu()
   closeDirActionMenu()
-  const { top, left } = computeFloatingMenuPosition(
-    { left: event.clientX, top: event.clientY, bottom: event.clientY },
+  const { top, left } = computeContextMenuPosition(
+    { x: event.clientX, y: event.clientY },
     {
       menuWidth: DIR_MENU_WIDTH_PX,
       menuHeight: REQ_MENU_EST_HEIGHT_PX,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
+      padding: 8,
     },
   )
-  requestActionMenu.value = { request: req, top, left }
+  requestActionMenu.value = {
+    request: req,
+    mode: 'pointer',
+    anchorLeft: event.clientX,
+    anchorTop: event.clientY,
+    anchorBottom: event.clientY,
+    top,
+    left,
+  }
+  void nextTick(() => repositionRequestActionMenu())
 }
 
 function handleCreateRequest(protocol: ProtocolKind, directoryPath = ''): void {
@@ -1545,7 +1709,19 @@ function handleDocumentKeydown(event: KeyboardEvent): void {
 onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
   document.addEventListener('keydown', handleDocumentKeydown)
+  window.addEventListener('resize', repositionOpenMenus)
+  window.addEventListener('blur', closeAllRowMenus)
 })
+
+watch(
+  () => workbench.sidebarCollapsed,
+  (collapsed) => {
+    if (collapsed) {
+      closeCreateMenu()
+      closeAllRowMenus()
+    }
+  },
+)
 
 async function loadHistory(): Promise<void> {
   const seq = ++historySeq
@@ -1800,6 +1976,8 @@ onBeforeUnmount(() => {
   document.body.classList.remove(BODY_DRAGGING_CLASS)
   document.removeEventListener('mousedown', handleDocumentClick)
   document.removeEventListener('keydown', handleDocumentKeydown)
+  window.removeEventListener('resize', repositionOpenMenus)
+  window.removeEventListener('blur', closeAllRowMenus)
   document.removeEventListener('mousemove', onResizeMove)
   document.removeEventListener('mouseup', onResizeEnd)
 })
@@ -2510,7 +2688,12 @@ onBeforeUnmount(() => {
             <ChevronRight :size="12" class="dir-menu-arrow" />
           </button>
 
-          <div v-if="dirActionSubmenuOpen" class="dir-menu-submenu-bridge">
+          <div
+            v-if="dirActionSubmenuOpen"
+            ref="dirSubmenuRef"
+            class="dir-menu-submenu-bridge"
+            :style="dirSubmenuStyle"
+          >
             <div class="dir-menu-submenu" role="menu">
               <button
                 v-for="opt in protocolCreateOptions"
@@ -3418,7 +3601,7 @@ body.sm-tree-dragging-active * {
 
 .dir-action-menu {
   position: fixed;
-  z-index: var(--sm-wb-z-popover);
+  z-index: calc(var(--sm-z-menubar) + 5);
   min-width: 160px;
   padding: 4px;
   border-radius: var(--sm-wb-radius-md);
@@ -3441,7 +3624,7 @@ body.sm-tree-dragging-active * {
   top: -4px;
   left: 100%;
   padding-left: 6px;
-  z-index: var(--sm-wb-z-popover);
+  z-index: calc(var(--sm-z-menubar) + 5);
 }
 
 .dir-menu-submenu {

@@ -408,7 +408,7 @@ onMounted(async () => {
       maxTokenizationLineLength: readOnly ? 4000 : 20000,
       minimap: { enabled: false },
       contextmenu: false,
-      fontFamily: "JetBrains Mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace",
+      fontFamily: "JetBrains Mono, ui-monospace, 'SFMono-Regular', Menlo, Consolas, 'Noto Sans SC Variable', 'PingFang SC', 'Microsoft YaHei UI', monospace",
       fontSize: 12.5,
       lineHeight: 20,
       tabSize: 2,

@@ -1502,18 +1502,13 @@ impl LoadWorkerManager {
         }
 
         // 7. Spawn isolated `simmock-cli worker --stdio-ipc` subprocess.
-        let mut cmd = Command::new(&cli_path);
+        let mut cmd = crate::process_util::background_tokio_command(&cli_path);
         cmd.args(["worker", "--stdio-ipc"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         configure_restricted_worker_env(&mut cmd, &secret_injection.env_vars);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -3197,7 +3192,7 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            std::process::Command::new("tasklist")
+            crate::process_util::background_std_command("tasklist")
                 .args(["/FI", &format!("PID eq {pid}")])
                 .output()
                 .is_ok_and(|out| {

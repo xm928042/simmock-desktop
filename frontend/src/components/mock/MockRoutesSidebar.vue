@@ -383,6 +383,15 @@ onMounted(() => {
   document.addEventListener('mousedown', handleDocumentClick)
 })
 
+watch(
+  () => workbench.sidebarCollapsed,
+  (collapsed) => {
+    if (collapsed) {
+      newRouteMenuOpen.value = false
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer)
   document.removeEventListener('mousedown', handleDocumentClick)

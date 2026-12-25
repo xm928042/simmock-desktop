@@ -7,6 +7,7 @@ pub mod host_runtime;
 pub mod keyring;
 pub mod load_worker;
 pub mod menu;
+pub mod process_util;
 pub mod runtime_db;
 pub mod tray;
 pub mod watcher;
@@ -508,11 +509,12 @@ pub fn run() {
             let tray = handle.state::<TrayState>().inner().clone();
             let guard = handle.state::<HostShutdownGuard>().inner().clone();
             let _ = tray.build_tray(&handle);
-            let _ = menu::install_app_menu(&handle);
             if let Some(win) = handle.get_webview_window("main") {
-                restore_and_sanitize_main_window(&win);
+                #[cfg(not(target_os = "macos"))]
+                let _ = win.set_decorations(false);
                 let _ = win.set_theme(Some(tauri::Theme::Dark));
             }
+            let _ = menu::install_app_menu(&handle);
 
             let data_dir = handle.path().app_data_dir().map_err(|err| {
                 Box::new(DesktopHostError::io(
@@ -636,6 +638,7 @@ pub fn run() {
             commands::update_tray_services,
             commands::set_close_behavior,
             commands::set_app_locale,
+            commands::app_quit,
             // HTTP/HTTPS Traffic Capture Proxy
             commands::capture_get_status,
             commands::capture_start,
@@ -645,6 +648,7 @@ pub fn run() {
             commands::capture_update_settings,
             commands::capture_set_system_proxy,
             commands::capture_detect_upstream_proxy,
+            commands::capture_probe_upstream_proxy,
             commands::capture_check_stale_proxy_snapshot,
             commands::capture_restore_stale_proxy,
             commands::capture_dismiss_stale_proxy,
@@ -666,7 +670,10 @@ pub fn run() {
             commands::capture_get_entry_detail,
             commands::capture_delete_entries,
             commands::capture_delete_entries_by_host,
+            commands::capture_delete_entries_by_app,
             commands::capture_clear_entries,
+            commands::capture_undo_entries,
+            commands::capture_redo_entries,
             commands::capture_replay_entry,
             commands::capture_replay_advanced,
             commands::capture_export_har,
@@ -681,7 +688,19 @@ pub fn run() {
         .build(tauri::generate_context!())
     {
         Ok(app) => {
-            app.run(|app_handle, event| match event {
+            let initial_window_shown = Arc::new(AtomicBool::new(false));
+            app.run(move |app_handle, event| match event {
+                RunEvent::Ready => {
+                    if initial_window_shown
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            restore_and_sanitize_main_window(&win);
+                            let _ = win.set_focus();
+                        }
+                    }
+                }
                 RunEvent::ExitRequested { api, .. } => {
                     let completed = app_handle
                         .try_state::<HostShutdownGuard>()

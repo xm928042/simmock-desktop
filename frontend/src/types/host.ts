@@ -1032,6 +1032,16 @@ export type InterceptAction = 'execute' | 'skip' | 'mock_reply' | 'abort'
 export type BreakpointScope = 'all' | 'rules_only'
 export type RewriteRuleKind = 'map_local_mock' | 'map_local_file' | 'map_remote' | 'rewrite'
 
+export type ClientAppKind = 'local_app' | 'remote_device' | 'replay' | 'unknown'
+
+export type CaptureBookmarkKind = 'host' | 'app'
+
+export interface CaptureBookmark {
+  kind: CaptureBookmarkKind
+  key: string
+  label: string
+}
+
 export interface CaptureSettings {
   port: number
   bind_host: string
@@ -1060,6 +1070,9 @@ export interface CaptureSettings {
   throttle_download_kbps: number
   throttle_upload_kbps: number
   hidden_hosts: string[]
+  identify_client_app?: boolean
+  hidden_apps?: string[]
+  pinned_bookmarks?: CaptureBookmark[]
 }
 
 export interface SysProxySnapshot {
@@ -1073,6 +1086,38 @@ export interface SysProxySnapshot {
   created_at_utc: string
 }
 
+export type CaptureUndoActionKind =
+  | 'clear_all'
+  | 'delete_entries'
+  | 'delete_by_host'
+  | 'delete_by_app'
+  | 'mark_host_color'
+  | 'mark_hosts_color'
+  | 'mark_entry_color'
+  | 'mark_entries_color'
+  | 'clear_all_marks'
+
+export interface CaptureUndoMeta {
+  step_id?: number
+  action_kind: CaptureUndoActionKind
+  affected_count: number
+  host: string | null
+}
+
+export interface CaptureUndoResult {
+  performed: boolean
+  step_id?: number | null
+  action_kind: CaptureUndoActionKind | null
+  affected_count: number
+  host: string | null
+  entries: CaptureEntrySummary[]
+  total_captured: number
+  can_undo: boolean
+  can_redo: boolean
+  next_undo: CaptureUndoMeta | null
+  next_redo: CaptureUndoMeta | null
+}
+
 export interface CaptureStatus {
   running: boolean
   port: number
@@ -1080,6 +1125,7 @@ export interface CaptureStatus {
   recording_paused: boolean
   system_proxy_enabled: boolean
   active_upstream_proxy: string | null
+  upstream_proxy_error?: string | null
   breakpoints_enabled: boolean
   intercept_request_enabled: boolean
   intercept_response_enabled: boolean
@@ -1091,6 +1137,16 @@ export interface CaptureStatus {
   ca_trust_state: CaTrustState
   https_mitm_active: boolean
   sys_proxy_override_interface: string | null
+  can_undo?: boolean
+  can_redo?: boolean
+  next_undo?: CaptureUndoMeta | null
+  next_redo?: CaptureUndoMeta | null
+}
+
+export interface UpstreamProxyProbeResult {
+  proxy_url: string | null
+  reachable: boolean
+  error: string | null
 }
 
 export interface CaptureTiming {
@@ -1127,6 +1183,10 @@ export interface CaptureEntrySummary {
   is_binary: boolean
   matched_rule?: string | null
   ws_frame_count?: number
+  client_app_id?: string | null
+  client_app_name?: string | null
+  client_pid?: number | null
+  client_app_kind?: ClientAppKind
 }
 
 export interface CapturedWsFrame {
@@ -1167,6 +1227,7 @@ export interface CaptureListFilter {
   methods?: string[]
   status_groups?: string[]
   host_focus?: string | null
+  app_focus?: string | null
   only_replayed?: boolean
   only_intercepted?: boolean
   limit?: number | null

@@ -1795,6 +1795,35 @@ impl DesktopHostRuntime {
         guard.get(workspace_id).map(|m| m.port)
     }
 
+    /// Returns the workspace's configured local mock port (`local_port_override` or `default_port`),
+    /// if the workspace is open and configured with a non-zero port.
+    async fn configured_mock_port(&self, workspace_id: &str) -> Option<u16> {
+        let guard = self.inner.open_workspaces.read().await;
+        let state = guard.get(workspace_id)?;
+        let port = state
+            .record
+            .local_port_override
+            .unwrap_or(state.load_result.project.project.default_port);
+        (port > 0).then_some(port)
+    }
+
+    async fn rewrite_mock_not_running_if_applicable(
+        &self,
+        err: DesktopHostError,
+        workspace_id: Option<&str>,
+        target_url: &str,
+        running_mock_port: Option<u16>,
+    ) -> DesktopHostError {
+        if running_mock_port.is_some() || !is_connection_refused_error(&err) {
+            return err;
+        }
+        let Some(ws_id) = workspace_id else {
+            return err;
+        };
+        let expected_port = self.configured_mock_port(ws_id).await;
+        maybe_rewrite_mock_not_running_error(err, target_url, expected_port, running_mock_port)
+    }
+
     // =========================================================================
     // In-Process Multi-Protocol Debug, Data Bank, Scenario, Helpers & Sync
     // =========================================================================
@@ -2211,6 +2240,7 @@ impl DesktopHostRuntime {
                 body_preview: req_body_preview,
             };
 
+            let target_url_for_err = rendered_url.clone();
             let runner_req = RunnerHttpRequest {
                 method: req.method,
                 url: rendered_url,
@@ -2231,9 +2261,9 @@ impl DesktopHostRuntime {
             .with_local_mock_port(local_port)
             .with_allow_insecure_tls(true);
 
-            let resp = if let Some(rx) = cancel_waiter {
+            let exec_res = if let Some(rx) = cancel_waiter {
                 tokio::select! {
-                    res = client.execute(runner_req) => res.map_err(DesktopHostError::from)?,
+                    res = client.execute(runner_req) => res.map_err(DesktopHostError::from),
                     _ = rx => {
                         return Err(DesktopHostError::new(
                             "debug.cancelled",
@@ -2243,7 +2273,20 @@ impl DesktopHostRuntime {
                     }
                 }
             } else {
-                client.execute(runner_req).await.map_err(DesktopHostError::from)?
+                client.execute(runner_req).await.map_err(DesktopHostError::from)
+            };
+            let resp = match exec_res {
+                Ok(resp) => resp,
+                Err(err) => {
+                    return Err(self
+                        .rewrite_mock_not_running_if_applicable(
+                            err,
+                            req_ws_id.as_deref(),
+                            &target_url_for_err,
+                            local_port,
+                        )
+                        .await);
+                }
             };
 
             let body_size_bytes = resp.body.len();
@@ -2455,7 +2498,8 @@ impl DesktopHostRuntime {
             )
             .with_local_mock_port(local_port);
 
-            client
+            let target_url_for_err = url.clone();
+            match client
                 .execute(GraphQlClientRequest {
                     url,
                     query: req.query,
@@ -2466,6 +2510,17 @@ impl DesktopHostRuntime {
                 })
                 .await
                 .map_err(DesktopHostError::from)
+            {
+                Ok(resp) => Ok(resp),
+                Err(err) => Err(self
+                    .rewrite_mock_not_running_if_applicable(
+                        err,
+                        req.workspace_id.as_deref(),
+                        &target_url_for_err,
+                        local_port,
+                    )
+                    .await),
+            }
         }
         .await;
 
@@ -2541,6 +2596,7 @@ impl DesktopHostRuntime {
             )
             .with_local_mock_port(local_port);
 
+            let target_url_for_err = url.clone();
             let sse_req = SseClientRequest {
                 url,
                 method: req.method,
@@ -2560,7 +2616,17 @@ impl DesktopHostRuntime {
                 }
             };
             let (res, ()) = tokio::join!(stream_fut, forward_fut);
-            res.map_err(DesktopHostError::from)
+            match res.map_err(DesktopHostError::from) {
+                Ok(resp) => Ok(resp),
+                Err(err) => Err(self
+                    .rewrite_mock_not_running_if_applicable(
+                        err,
+                        req.workspace_id.as_deref(),
+                        &target_url_for_err,
+                        local_port,
+                    )
+                    .await),
+            }
         }
         .await;
 
@@ -2641,8 +2707,9 @@ impl DesktopHostRuntime {
             )
             .with_local_mock_port(local_port);
 
+            let target_url_for_err = url.clone();
             let (tx, rx) = mpsc::channel::<WsLiveEvent>(64);
-            let handle = client
+            let handle = match client
                 .connect_cancellable(
                     WsConnectRequest {
                         url,
@@ -2654,7 +2721,20 @@ impl DesktopHostRuntime {
                     Some(cancel_rx),
                 )
                 .await
-                .map_err(DesktopHostError::from)?;
+                .map_err(DesktopHostError::from)
+            {
+                Ok(handle) => handle,
+                Err(err) => {
+                    return Err(self
+                        .rewrite_mock_not_running_if_applicable(
+                            err,
+                            req.workspace_id.as_deref(),
+                            &target_url_for_err,
+                            local_port,
+                        )
+                        .await);
+                }
+            };
             Ok::<_, DesktopHostError>((handle, rx))
         }
         .await;
@@ -2878,6 +2958,7 @@ impl DesktopHostRuntime {
             )
             .with_local_mock_port(local_port);
 
+            let target_url_for_err = url.clone();
             let ws_req = WsClientRequest {
                 url,
                 headers,
@@ -2895,7 +2976,17 @@ impl DesktopHostRuntime {
                 }
             };
             let (res, ()) = tokio::join!(ws_fut, forward_fut);
-            res.map_err(DesktopHostError::from)
+            match res.map_err(DesktopHostError::from) {
+                Ok(resp) => Ok(resp),
+                Err(err) => Err(self
+                    .rewrite_mock_not_running_if_applicable(
+                        err,
+                        req.workspace_id.as_deref(),
+                        &target_url_for_err,
+                        local_port,
+                    )
+                    .await),
+            }
         }
         .await;
 
@@ -2964,7 +3055,8 @@ impl DesktopHostRuntime {
             )
             .with_local_mock_port(local_port);
 
-            client
+            let target_url_for_err = endpoint.clone();
+            match client
                 .invoke(
                     &registry,
                     GrpcClientRequest {
@@ -2979,6 +3071,17 @@ impl DesktopHostRuntime {
                 )
                 .await
                 .map_err(DesktopHostError::from)
+            {
+                Ok(resp) => Ok(resp),
+                Err(err) => Err(self
+                    .rewrite_mock_not_running_if_applicable(
+                        err,
+                        workspace_id,
+                        &target_url_for_err,
+                        local_port,
+                    )
+                    .await),
+            }
         }
         .await;
 
@@ -4652,6 +4755,71 @@ fn is_port_in_use_error(err_en: &str, bind_addr: SocketAddr) -> bool {
         std::net::TcpListener::bind(bind_addr),
         Err(io_err) if io_err.kind() == std::io::ErrorKind::AddrInUse
     )
+}
+
+fn is_connection_refused_error(err: &DesktopHostError) -> bool {
+    if err.code != "runner.connect_failed" {
+        return false;
+    }
+    let check = |raw: &str| {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("connection refused")
+            || lower.contains("os error 61")
+            || lower.contains("os error 111")
+            || lower.contains("os error 10061")
+            || lower.contains("econnrefused")
+            || lower.contains("actively refused")
+            || raw.contains("积极拒绝")
+    };
+    check(&err.message_en)
+        || check(&err.message_zh)
+        || err.details.as_deref().is_some_and(check)
+}
+
+fn url_targets_local_port(raw_target: &str, expected_port: u16) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parsed = url::Url::parse(trimmed)
+        .or_else(|_| url::Url::parse(&format!("http://{trimmed}")));
+    let Ok(url) = parsed else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let is_local = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"
+    );
+    is_local && url.port_or_known_default() == Some(expected_port)
+}
+
+fn maybe_rewrite_mock_not_running_error(
+    err: DesktopHostError,
+    target_url: &str,
+    expected_mock_port: Option<u16>,
+    running_mock_port: Option<u16>,
+) -> DesktopHostError {
+    if running_mock_port.is_some() {
+        return err;
+    }
+    let Some(port) = expected_mock_port.filter(|&p| p > 0) else {
+        return err;
+    };
+    if is_connection_refused_error(&err) && url_targets_local_port(target_url, port) {
+        return DesktopHostError::new(
+            "desktop.mock_not_running",
+            format!(
+                "当前请求指向本地 Mock 服务（127.0.0.1:{port}），但 Mock 服务尚未启动，请先开启 Mock 服务后重试"
+            ),
+            format!(
+                "This request targets the local Mock server (127.0.0.1:{port}), which is not running. Please start the Mock server and try again"
+            ),
+        );
+    }
+    err
 }
 
 fn build_expanded_tpl_ctx(
@@ -9008,5 +9176,70 @@ service Greeter {
         assert!(parent_inspection.project_code.is_none());
 
         runtime.shutdown_all().await;
+    }
+
+    #[test]
+    fn maybe_rewrite_mock_not_running_error_matches_local_mock_port_only() {
+        let refused = || {
+            DesktopHostError::new(
+                "runner.connect_failed",
+                "网络连接失败：TCP 连接 `127.0.0.1:9000` 失败: Connection refused (os error 61)",
+                "Network connection failed: TCP connect to `127.0.0.1:9000` failed: Connection refused (os error 61)",
+            )
+        };
+
+        for target in [
+            "http://127.0.0.1:9000/api/items",
+            "http://localhost:9000/api/items",
+            "ws://[::1]:9000/ws",
+            "127.0.0.1:9000",
+        ] {
+            let rewritten =
+                maybe_rewrite_mock_not_running_error(refused(), target, Some(9000), None);
+            assert_eq!(rewritten.code, "desktop.mock_not_running", "target={target}");
+            assert!(rewritten.message_zh.contains("127.0.0.1:9000"));
+            assert!(rewritten.message_en.contains("127.0.0.1:9000"));
+        }
+
+        // Different port -> unchanged
+        let diff_port = maybe_rewrite_mock_not_running_error(
+            refused(),
+            "http://127.0.0.1:8080/api",
+            Some(9000),
+            None,
+        );
+        assert_eq!(diff_port.code, "runner.connect_failed");
+
+        // External host with same port -> unchanged
+        let external = maybe_rewrite_mock_not_running_error(
+            refused(),
+            "http://example.com:9000/api",
+            Some(9000),
+            None,
+        );
+        assert_eq!(external.code, "runner.connect_failed");
+
+        // Mock already running -> unchanged
+        let already_running = maybe_rewrite_mock_not_running_error(
+            refused(),
+            "http://127.0.0.1:9000/api",
+            Some(9000),
+            Some(9000),
+        );
+        assert_eq!(already_running.code, "runner.connect_failed");
+
+        // Non-refused error (timeout/TLS) -> unchanged
+        let tls_err = DesktopHostError::new(
+            "runner.connect_failed",
+            "网络连接失败：TLS 握手失败",
+            "Network connection failed: TLS handshake failed",
+        );
+        let unchanged_tls = maybe_rewrite_mock_not_running_error(
+            tls_err,
+            "http://127.0.0.1:9000/api",
+            Some(9000),
+            None,
+        );
+        assert_eq!(unchanged_tls.code, "runner.connect_failed");
     }
 }

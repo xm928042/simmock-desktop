@@ -2,6 +2,8 @@
   /* Fonts */
   --sm-font-sans:
     'Inter',
+    'Noto Sans SC Variable',
+    'Noto Sans SC',
     -apple-system,
     BlinkMacSystemFont,
     'PingFang SC',
@@ -10,7 +12,6 @@
     'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Noto Sans CJK SC',
-    'Noto Sans SC',
     sans-serif;
   --sm-font-mono:
     'JetBrains Mono',
@@ -19,6 +20,10 @@
     Menlo,
     Consolas,
     'Liberation Mono',
+    'Noto Sans SC Variable',
+    'Noto Sans SC',
+    'PingFang SC',
+    'Microsoft YaHei UI',
     monospace;
 
   /* Surfaces & Borders (Light Mode) */
@@ -51,12 +56,14 @@
   --sm-success-border: #b7ebc6;
   --sm-success-dot: #16a34a;
 
-  --sm-warning: #805500;
-  --sm-warning-soft: #f6efdd;
+  --sm-warning: #8a5200;
+  --sm-warning-soft: #fdf8ec;
+  --sm-warning-border: #ead8b1;
   --sm-warning-dot: #d97706;
 
   --sm-danger: #b3352f;
   --sm-danger-soft: #f7e5e3;
+  --sm-danger-border: #ebc2bd;
   --sm-danger-dot: #dc2626;
 
   /* Code / Monaco */
@@ -81,6 +88,35 @@
   --sm-method-patch-bg: #ede9fe;
   --sm-method-other-fg: #475569;
   --sm-method-other-bg: #f1f5f9;
+
+  /* Capture Color Marks */
+  --sm-mark-red-dot: #dc2626;
+  --sm-mark-red-bg: rgba(220, 38, 38, 0.1);
+  --sm-mark-red-bg-hover: rgba(220, 38, 38, 0.16);
+  --sm-mark-amber-dot: #eab308;
+  --sm-mark-amber-check: #0f172a;
+  --sm-mark-amber-bg: rgba(234, 179, 8, 0.16);
+  --sm-mark-amber-bg-hover: rgba(234, 179, 8, 0.24);
+  --sm-mark-green-dot: #16a34a;
+  --sm-mark-green-bg: rgba(22, 163, 74, 0.1);
+  --sm-mark-green-bg-hover: rgba(22, 163, 74, 0.16);
+  --sm-mark-cyan-dot: #0097a7;
+  --sm-mark-cyan-bg: rgba(0, 151, 167, 0.11);
+  --sm-mark-cyan-bg-hover: rgba(0, 151, 167, 0.17);
+  --sm-mark-blue-dot: #2563eb;
+  --sm-mark-blue-bg: rgba(37, 99, 235, 0.1);
+  --sm-mark-blue-bg-hover: rgba(37, 99, 235, 0.16);
+  --sm-mark-purple-dot: #9333ea;
+  --sm-mark-purple-bg: rgba(147, 51, 234, 0.1);
+  --sm-mark-purple-bg-hover: rgba(147, 51, 234, 0.16);
+
+  /* Row & Tree Selection */
+  --sm-row-selected-bg: #cfe3f5;
+  --sm-row-selected-border: rgba(47, 102, 144, 0.58);
+  --sm-row-selected-halo: #ffffff;
+
+  /* Capture Timing Overhead */
+  --sm-timing-overhead: #0d9488;
 
   /* Shadows (Floating layers only) */
   --sm-shadow-popover: 0 4px 12px rgba(15, 23, 42, 0.08);
@@ -110,6 +146,9 @@
   --sm-icon-md: 16px;
   --sm-icon-lg: 18px;
   --sm-topbar-h: 44px;
+  --sm-windowbar-h: 34px;
+  --sm-window-close-hover-bg: #e81123;
+  --sm-window-close-hover-fg: #ffffff;
 
   /* Motion Curves */
   --sm-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -122,6 +161,7 @@
   --sm-z-drawer: 40;
   --sm-z-monaco-widget: 60;
   --sm-z-popover: 80;
+  --sm-z-menubar: 90;
   --sm-z-modal: 100;
   --sm-z-toast: 120;
 
@@ -180,10 +220,30 @@ button:disabled {
   outline-offset: 1px;
 }
 
+:root.sm-theme-transitioning,
+:root.sm-theme-transitioning *:not([data-sm-motion-preserve]),
+:root.sm-theme-transitioning *:not([data-sm-motion-preserve])::before,
+:root.sm-theme-transitioning *:not([data-sm-motion-preserve])::after {
+  transition-property:
+    background-color,
+    border-color,
+    color,
+    fill,
+    stroke,
+    box-shadow,
+    outline-color !important;
+  transition-duration: 280ms !important;
+  transition-timing-function: var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
-  *::after {
+  *::after,
+  :root.sm-theme-transitioning,
+  :root.sm-theme-transitioning *:not([data-sm-motion-preserve]),
+  :root.sm-theme-transitioning *:not([data-sm-motion-preserve])::before,
+  :root.sm-theme-transitioning *:not([data-sm-motion-preserve])::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-property: opacity, color, background-color, border-color !important;

@@ -25,6 +25,7 @@ import type { EnvironmentSpec } from '../../types/host.ts'
 import { isValidMockPort } from '../../utils/apiDraft.ts'
 import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut, detectClientPlatform } from '../../utils/shortcut.ts'
+import { formatDisplayPath } from '../../utils/workspacePath.ts'
 
 interface HoveredWorkspaceTooltip {
   id: string
@@ -170,7 +171,7 @@ function showWorkspacePathTooltip(event: MouseEvent | FocusEvent, workspaceId: s
     WS_PATH_TOOLTIP_MARGIN,
     Math.min(vh - WS_PATH_TOOLTIP_HEIGHT - WS_PATH_TOOLTIP_MARGIN, itemRect.top),
   )
-  hoveredWorkspace.value = { id: workspaceId, rootPath, top, left }
+  hoveredWorkspace.value = { id: workspaceId, rootPath: formatDisplayPath(rootPath), top, left }
 }
 
 function handleWorkspaceFocusOut(event: FocusEvent): void {
@@ -389,7 +390,7 @@ function handleOpenEnvManager(): void {
         <button
           type="button"
           class="ws-trigger"
-          :title="workspace.snapshot?.record.root_path || t('workbench.workspaceSelect')"
+          :title="formatDisplayPath(workspace.snapshot?.record.root_path ?? '') || t('workbench.workspaceSelect')"
           @click="toggleWsMenu"
         >
           <span
@@ -428,7 +429,7 @@ function handleOpenEnvManager(): void {
               class="sm-status-dot"
               :class="{ 'sm-status-dot--running': item.mock_running }"
             />
-            <div class="popover-item-meta" :title="item.record.root_path">
+            <div class="popover-item-meta" :title="formatDisplayPath(item.record.root_path)">
               <div class="popover-item-title">
                 <span class="truncate">{{ item.record.name || item.record.project_code }}</span>
                 <span v-if="item.mock_running && item.mock_port !== null" class="port-tag sm-mono">

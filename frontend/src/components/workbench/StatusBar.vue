@@ -17,9 +17,12 @@ import OutboundConsoleDrawer from '../traffic/OutboundConsoleDrawer.vue'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useDebugStore } from '../../stores/debug.ts'
 import { useLoadStore } from '../../stores/load.ts'
+import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
+import { formatHostError } from '../../utils/hostError.ts'
 import { formatShortcut } from '../../utils/shortcut.ts'
+import { formatDisplayPath } from '../../utils/workspacePath.ts'
 
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
@@ -27,6 +30,7 @@ const workspace = useWorkspaceStore()
 const capture = useCaptureStore()
 const load = useLoadStore()
 const debug = useDebugStore()
+const undoHistory = useUndoHistoryStore()
 
 const activeDrawerTab = ref<'traffic' | 'console'>('traffic')
 const isResizing = ref(false)
@@ -53,7 +57,7 @@ const runningPortsText = computed(() => {
   return runningMocks.value.map((s) => `:${s.port}`).join(', ')
 })
 
-const workspacePath = computed(() => workspace.snapshot?.record.root_path ?? '')
+const workspacePath = computed(() => formatDisplayPath(workspace.snapshot?.record.root_path ?? ''))
 
 const latestLoadTick = computed(() => {
   const ticks = load.liveTicks
@@ -61,7 +65,10 @@ const latestLoadTick = computed(() => {
 })
 
 async function handleToggleCaptureFromStatus(): Promise<void> {
-  await capture.toggleProxy()
+  const ok = await capture.toggleProxy()
+  if (!ok && capture.lastError && workbench.activeModule !== 'traffic_capture') {
+    undoHistory.showUndoToast('danger', formatHostError(capture.lastError, workbench.locale), 4000)
+  }
 }
 
 function formatRps(rps: number): string {
@@ -223,6 +230,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="status-btn status-capture-toggle"
+            :disabled="capture.busy"
             :aria-label="
               capture.status.running
                 ? t('capture.toolbar.stopProxy')

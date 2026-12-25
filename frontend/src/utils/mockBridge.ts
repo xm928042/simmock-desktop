@@ -27,6 +27,7 @@ import type { TrafficRecordItem } from './loadDraft.ts'
 import { defaultPathForProtocol, extractUrlPath } from './requestDraft.ts'
 
 const HOP_BY_HOP_HEADER_NAMES = new Set([
+  'content-encoding',
   'content-length',
   'transfer-encoding',
   'connection',

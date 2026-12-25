@@ -67,9 +67,22 @@ const themeTooltip = computed(() =>
   workbench.theme === 'dark' ? t('topbar.themeLight') : t('topbar.themeDark'),
 )
 
-const sidebarTooltip = computed(() =>
-  workbench.sidebarCollapsed ? t('workbench.expandSidebar') : t('workbench.collapseSidebar'),
+const isSidebarCollapsed = computed(() =>
+  workbench.activeModule === 'traffic_capture'
+    ? !capture.showDomainTree
+    : workbench.sidebarCollapsed,
 )
+
+const sidebarTooltip = computed(() => {
+  if (workbench.activeModule === 'traffic_capture') {
+    return capture.showDomainTree
+      ? t('capture.toolbar.toggleTreeHideTip')
+      : t('capture.toolbar.toggleTreeShowTip')
+  }
+  return workbench.sidebarCollapsed
+    ? t('workbench.expandSidebar')
+    : t('workbench.collapseSidebar')
+})
 
 const visibleTooltipKey = ref<TooltipKey | null>(null)
 const tooltipInstant = ref(false)
@@ -155,6 +168,14 @@ function selectModule(mod: ActivityModule): void {
   workbench.setActiveModule(mod)
 }
 
+function handleToggleSidebar(): void {
+  if (workbench.activeModule === 'traffic_capture') {
+    capture.toggleDomainTree()
+  } else {
+    workbench.toggleSidebar()
+  }
+}
+
 async function handleToggleTheme(): Promise<void> {
   await workbench.toggleTheme()
 }
@@ -217,29 +238,62 @@ onBeforeUnmount(() => {
         v-if="props.showSidebarToggle"
         type="button"
         class="rail-btn"
+        data-testid="rail-sidebar-toggle-btn"
         :aria-label="sidebarTooltip"
+        :aria-pressed="!isSidebarCollapsed"
+        :aria-expanded="!isSidebarCollapsed"
         @mouseenter="showTooltip('sidebar', $event)"
         @mouseleave="hideTooltip('sidebar')"
         @focus="showTooltip('sidebar', $event)"
         @blur="hideTooltip('sidebar')"
-        @click="workbench.toggleSidebar()"
+        @click="handleToggleSidebar"
       >
-        <PanelLeftOpen v-if="workbench.sidebarCollapsed" :size="17" :stroke-width="1.8" />
-        <PanelLeftClose v-else :size="17" :stroke-width="1.8" />
+        <span class="rail-icon-swap rail-icon-swap--sidebar" aria-hidden="true">
+          <span
+            class="rail-icon-swap__layer rail-icon-swap__layer--sidebar-open"
+            :class="{ 'is-visible': isSidebarCollapsed }"
+            data-sm-motion-preserve
+          >
+            <PanelLeftOpen :size="17" :stroke-width="1.8" />
+          </span>
+          <span
+            class="rail-icon-swap__layer rail-icon-swap__layer--sidebar-close"
+            :class="{ 'is-visible': !isSidebarCollapsed }"
+            data-sm-motion-preserve
+          >
+            <PanelLeftClose :size="17" :stroke-width="1.8" />
+          </span>
+        </span>
       </button>
 
       <button
         type="button"
         class="rail-btn"
+        data-testid="rail-theme-toggle"
         :aria-label="themeTooltip"
+        :aria-pressed="workbench.theme === 'dark'"
         @mouseenter="showTooltip('theme', $event)"
         @mouseleave="hideTooltip('theme')"
         @focus="showTooltip('theme', $event)"
         @blur="hideTooltip('theme')"
         @click="handleToggleTheme"
       >
-        <Sun v-if="workbench.theme === 'dark'" :size="17" :stroke-width="1.8" />
-        <Moon v-else :size="17" :stroke-width="1.8" />
+        <span class="rail-icon-swap rail-icon-swap--theme" aria-hidden="true">
+          <span
+            class="rail-icon-swap__layer rail-icon-swap__layer--sun"
+            :class="{ 'is-visible': workbench.theme === 'dark' }"
+            data-sm-motion-preserve
+          >
+            <Sun :size="17" :stroke-width="1.8" />
+          </span>
+          <span
+            class="rail-icon-swap__layer rail-icon-swap__layer--moon"
+            :class="{ 'is-visible': workbench.theme === 'light' }"
+            data-sm-motion-preserve
+          >
+            <Moon :size="17" :stroke-width="1.8" />
+          </span>
+        </span>
       </button>
 
       <button
@@ -359,6 +413,66 @@ onBeforeUnmount(() => {
 
 .rail-btn.is-active .rail-indicator {
   background: var(--sm-wb-accent);
+}
+
+.rail-icon-swap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+}
+
+.rail-icon-swap__layer {
+  position: absolute;
+  inset: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.rail-icon-swap--theme .rail-icon-swap__layer {
+  transition:
+    transform 280ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 220ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.rail-icon-swap__layer--sun {
+  transform: rotate(-90deg) scale(0.55);
+}
+
+.rail-icon-swap__layer--moon {
+  transform: rotate(90deg) scale(0.55);
+}
+
+.rail-icon-swap--sidebar .rail-icon-swap__layer {
+  transition:
+    transform 220ms var(--sm-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 180ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.rail-icon-swap__layer--sidebar-open {
+  transform: translateX(-3px) scale(0.82);
+}
+
+.rail-icon-swap__layer--sidebar-close {
+  transform: translateX(3px) scale(0.82);
+}
+
+.rail-icon-swap__layer.is-visible {
+  opacity: 1;
+  transform: rotate(0deg) translateX(0) scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-icon-swap--theme .rail-icon-swap__layer,
+  .rail-icon-swap--sidebar .rail-icon-swap__layer {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
 }
 
 .rail-capture-dot {

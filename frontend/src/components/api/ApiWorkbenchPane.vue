@@ -703,6 +703,8 @@ async function handleSave(): Promise<void> {
 function onSplitMouseDown(event: MouseEvent): void {
   if (!splitContainerRef.value) return
   event.preventDefault()
+  clearSplitAnimTimer()
+  splitAnimating.value = false
   isDraggingSplit.value = true
   document.addEventListener('mousemove', onSplitMouseMove)
   document.addEventListener('mouseup', onSplitMouseUp)
@@ -763,6 +765,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (toastTimer) clearTimeout(toastTimer)
+  clearSplitAnimTimer()
   undoHistory.setQuickAssertionsHooks(null)
   workbench.setSaveToMockModalOpen(false)
   offTabsClosed?.()
@@ -772,10 +775,57 @@ onBeforeUnmount(() => {
   document.removeEventListener('mouseup', onSplitMouseUp)
 })
 
+const SPLIT_ANIMATION_FALLBACK_MS = 300
+const SPLIT_REDUCED_FALLBACK_MS = 140
+const splitAnimating = ref(false)
+let splitAnimTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSplitAnimTimer(): void {
+  if (splitAnimTimer !== null) {
+    clearTimeout(splitAnimTimer)
+    splitAnimTimer = null
+  }
+}
+
+function handleRequestPaneTransitionEnd(event: TransitionEvent): void {
+  if (event.target !== event.currentTarget || event.propertyName !== 'flex-basis') return
+  clearSplitAnimTimer()
+  splitAnimating.value = false
+}
+
 const isResponseExpanded = computed<boolean>(() => Boolean(debugState.value?.responseExpanded))
 
+watch(
+  () => [activeTab.value?.id ?? null, isResponseExpanded.value] as const,
+  ([nextTabId, nextExpanded], [prevTabId, prevExpanded]) => {
+    if (nextTabId !== prevTabId) {
+      clearSplitAnimTimer()
+      splitAnimating.value = false
+      return
+    }
+    if (nextExpanded === prevExpanded) return
+    clearSplitAnimTimer()
+    splitAnimating.value = true
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const fallbackMs = prefersReduced
+      ? SPLIT_REDUCED_FALLBACK_MS
+      : SPLIT_ANIMATION_FALLBACK_MS
+    splitAnimTimer = setTimeout(() => {
+      splitAnimTimer = null
+      splitAnimating.value = false
+    }, fallbackMs)
+  },
+)
+
 const requestPaneStyle = computed<Record<string, string>>(() => {
-  if (!isResponseExpanded.value) return {} as Record<string, string>
+  if (!isResponseExpanded.value) {
+    return {
+      flexBasis: 'calc(100% - 34px)',
+    }
+  }
   return {
     flexBasis: `${Math.round(workbench.splitRatio * 1000) / 10}%`,
   }
@@ -972,17 +1022,20 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
       <div
         ref="splitContainerRef"
         class="workbench-split"
-        :class="
+        :class="[
           workbench.splitDirection === 'horizontal'
             ? 'workbench-split--horizontal'
-            : 'workbench-split--vertical'
-        "
+            : 'workbench-split--vertical',
+          { 'is-split-animating': splitAnimating },
+        ]"
       >
         <!-- Pure Request Editor Pane (Params / Headers / Body / Assertions) -->
         <section
           class="request-pane"
           :class="{ 'request-pane--full': !isResponseExpanded }"
           :style="requestPaneStyle"
+          :data-sm-motion-preserve="splitAnimating ? '' : undefined"
+          @transitionend="handleRequestPaneTransitionEnd"
         >
           <div class="sm-subtabs">
             <button
@@ -1185,6 +1238,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
         <section
           class="inspector-pane"
           :class="{ 'inspector-pane--collapsed': !isResponseExpanded }"
+          :data-sm-motion-preserve="splitAnimating ? '' : undefined"
         >
           <ResponseInspectorPane
             :tab-id="activeTab.id"
@@ -1195,6 +1249,7 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
             :split-direction="workbench.splitDirection"
             @toggle-collapse="debug.toggleResponseExpanded(activeTab.id)"
             @save-to-mock="handleOpenSaveToMock"
+            @retry-request="handleSend"
           />
         </section>
       </div>
@@ -1412,7 +1467,15 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
 }
 
 .request-pane--full {
-  flex: 1 1 auto;
+  flex: 0 1 calc(100% - 34px);
+}
+
+.workbench-split.is-split-animating .request-pane {
+  transition: flex-basis 240ms var(--sm-ease-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+}
+
+.workbench-split.is-split-animating .request-pane--full {
+  transition-duration: 200ms;
 }
 
 .inspector-pane {
@@ -1424,10 +1487,23 @@ const requestPaneStyle = computed<Record<string, string>>(() => {
   overflow: hidden;
 }
 
+.workbench-split.is-split-animating .inspector-pane {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+}
+
 .inspector-pane--collapsed {
   flex: 0 0 auto;
   min-width: 0;
   min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workbench-split.is-split-animating .request-pane,
+  .workbench-split.is-split-animating .request-pane--full {
+    transition: none !important;
+  }
 }
 
 .request-tab-body {

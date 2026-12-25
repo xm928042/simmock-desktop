@@ -11,6 +11,7 @@ import {
   Languages,
   Play,
   Plus,
+  Radar,
   Redo2,
   RefreshCw,
   Search,
@@ -26,6 +27,7 @@ import {
 } from 'lucide-vue-next'
 import type { Component } from 'vue'
 import { setLocale as setI18nLocale } from '../../i18n/index.ts'
+import { useCaptureStore } from '../../stores/capture.ts'
 import { useRequestsStore } from '../../stores/requests.ts'
 import { useTabsStore } from '../../stores/tabs.ts'
 import { useUndoHistoryStore } from '../../stores/undoHistory.ts'
@@ -37,6 +39,7 @@ import {
   protocolDisplayBadge,
   type ProtocolBadgeMeta,
 } from '../../utils/apiDraft.ts'
+import { formatCaptureUndoLabel } from '../../utils/captureHelpers.ts'
 
 type CommandGroup = 'requests' | 'apis' | 'envs' | 'actions'
 
@@ -56,6 +59,7 @@ interface CommandEntry {
 const { t } = useI18n()
 const workbench = useWorkbenchStore()
 const workspace = useWorkspaceStore()
+const capture = useCaptureStore()
 const requests = useRequestsStore()
 const tabs = useTabsStore()
 const undoHistory = useUndoHistoryStore()
@@ -135,25 +139,63 @@ const allCommands = computed<CommandEntry[]>(() => {
   }
 
   // 3. Actions
+  const translate = (k: string, params?: Record<string, string | number>) =>
+    params ? t(k, params) : t(k)
+  const isCaptureModule = workbench.activeModule === 'traffic_capture'
   const undoOpts = {
     activeTabId: tabs.activeTab?.id ?? null,
     focusInSidebar: false,
-    translate: (k: string, params?: Record<string, string | number>) =>
-      params ? t(k, params) : t(k),
+    translate,
   }
-  const nextUndo = undoHistory.getNextAction('undo', undoOpts)
-  const nextRedo = undoHistory.getNextAction('redo', undoOpts)
+  const nextUndo = isCaptureModule ? null : undoHistory.getNextAction('undo', undoOpts)
+  const nextRedo = isCaptureModule ? null : undoHistory.getNextAction('redo', undoOpts)
+  const nextCaptureUndo = isCaptureModule ? capture.nextUndo : null
+  const nextCaptureRedo = isCaptureModule ? capture.nextRedo : null
+  const undoSubtitle = isCaptureModule
+    ? nextCaptureUndo
+      ? formatCaptureUndoLabel(nextCaptureUndo, translate)
+      : t('undo.nothingToUndo')
+    : nextUndo
+      ? t(nextUndo.labelKey, nextUndo.labelParams ?? {})
+      : t('undo.nothingToUndo')
+  const redoSubtitle = isCaptureModule
+    ? nextCaptureRedo
+      ? formatCaptureUndoLabel(nextCaptureRedo, translate)
+      : t('undo.nothingToRedo')
+    : nextRedo
+      ? t(nextRedo.labelKey, nextRedo.labelParams ?? {})
+      : t('undo.nothingToRedo')
   entries.push(
     {
       id: 'action:undo',
       group: 'actions',
       title: t('undo.undo'),
-      subtitle: nextUndo
-        ? t(nextUndo.labelKey, nextUndo.labelParams ?? {})
-        : t('undo.nothingToUndo'),
+      subtitle: undoSubtitle,
       icon: Undo2,
       keywords: `undo revert cancel 撤销 撤回 ${t('undo.undo')}`.toLowerCase(),
       run: async () => {
+        if (isCaptureModule) {
+          if (!nextCaptureUndo) return
+          const res = await capture.undoEntries()
+          if (res?.performed && res.action_kind) {
+            undoHistory.showUndoToast(
+              'info',
+              t('undo.undoneToast', {
+                action: formatCaptureUndoLabel(
+                  {
+                    action_kind: res.action_kind,
+                    affected_count: res.affected_count,
+                    host: res.host,
+                  },
+                  translate,
+                ),
+              }),
+            )
+          } else if (capture.lastError) {
+            undoHistory.showUndoToast('danger', t('undo.capturePersistFailed'), 4000)
+          }
+          return
+        }
         if (nextUndo) {
           await undoHistory.executeUndo(undoOpts)
         }
@@ -163,12 +205,32 @@ const allCommands = computed<CommandEntry[]>(() => {
       id: 'action:redo',
       group: 'actions',
       title: t('undo.redo'),
-      subtitle: nextRedo
-        ? t(nextRedo.labelKey, nextRedo.labelParams ?? {})
-        : t('undo.nothingToRedo'),
+      subtitle: redoSubtitle,
       icon: Redo2,
       keywords: `redo restore 重做 恢复 ${t('undo.redo')}`.toLowerCase(),
       run: async () => {
+        if (isCaptureModule) {
+          if (!nextCaptureRedo) return
+          const res = await capture.redoEntries()
+          if (res?.performed && res.action_kind) {
+            undoHistory.showUndoToast(
+              'info',
+              t('undo.redoneToast', {
+                action: formatCaptureUndoLabel(
+                  {
+                    action_kind: res.action_kind,
+                    affected_count: res.affected_count,
+                    host: res.host,
+                  },
+                  translate,
+                ),
+              }),
+            )
+          } else if (capture.lastError) {
+            undoHistory.showUndoToast('danger', t('undo.captureRedoPersistFailed'), 4000)
+          }
+          return
+        }
         if (nextRedo) {
           await undoHistory.executeRedo(undoOpts)
         }
@@ -306,6 +368,16 @@ const allCommands = computed<CommandEntry[]>(() => {
   }
 
   entries.push(
+    {
+      id: 'action:module-traffic-capture',
+      group: 'actions',
+      title: t('workbench.commandGoCapture'),
+      icon: Radar,
+      keywords: `capture proxy mitm https har breakpoint rewrite 抓包 ${t('workbench.commandGoCapture')}`.toLowerCase(),
+      run: () => {
+        workbench.setActiveModule('traffic_capture')
+      },
+    },
     {
       id: 'action:quick-tab',
       group: 'actions',

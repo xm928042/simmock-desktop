@@ -234,3 +234,14 @@ export function extractExistingWorkspacePath(
   }
   return fallbackPath.trim()
 }
+
+export function formatDisplayPath(rawPath: string): string {
+  if (!rawPath) return ''
+  if (/^\\\\\?\\UNC\\/i.test(rawPath)) {
+    return `\\\\${rawPath.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-zA-Z]:[\\/]/.test(rawPath)) {
+    return rawPath.slice(4)
+  }
+  return rawPath
+}

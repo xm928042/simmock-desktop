@@ -5,9 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use chrono::{Datelike, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use rand::RngCore;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -47,10 +48,15 @@ struct CaMaterial {
     meta: StoredCaMeta,
 }
 
+struct LeafCacheEntry {
+    config: Arc<ServerConfig>,
+    expires_at: DateTime<Utc>,
+}
+
 struct LeafLruCache {
     capacity: usize,
     order: VecDeque<String>,
-    entries: HashMap<String, Arc<ServerConfig>>,
+    entries: HashMap<String, LeafCacheEntry>,
 }
 
 impl LeafLruCache {
@@ -63,14 +69,28 @@ impl LeafLruCache {
     }
 
     fn get(&mut self, host: &str) -> Option<Arc<ServerConfig>> {
-        let cfg = self.entries.get(host).cloned()?;
+        let entry = self.entries.get(host)?;
+        if Utc::now() + ChronoDuration::hours(1) >= entry.expires_at {
+            self.entries.remove(host);
+            if let Some(pos) = self.order.iter().position(|h| h == host) {
+                self.order.remove(pos);
+            }
+            return None;
+        }
+        let cfg = Arc::clone(&entry.config);
         self.touch(host);
         Some(cfg)
     }
 
-    fn insert(&mut self, host: String, cfg: Arc<ServerConfig>) {
+    fn insert(&mut self, host: String, cfg: Arc<ServerConfig>, expires_at: DateTime<Utc>) {
         if self.entries.contains_key(&host) {
-            self.entries.insert(host.clone(), cfg);
+            self.entries.insert(
+                host.clone(),
+                LeafCacheEntry {
+                    config: cfg,
+                    expires_at,
+                },
+            );
             self.touch(&host);
             return;
         }
@@ -82,7 +102,13 @@ impl LeafLruCache {
             }
         }
         self.order.push_back(host.clone());
-        self.entries.insert(host, cfg);
+        self.entries.insert(
+            host,
+            LeafCacheEntry {
+                config: cfg,
+                expires_at,
+            },
+        );
     }
 
     fn clear(&mut self) {
@@ -108,6 +134,7 @@ pub struct MitmCaManager {
     ca_dir: PathBuf,
     material: Mutex<Option<CaMaterial>>,
     leaf_cache: Mutex<LeafLruCache>,
+    ca_generation: AtomicU64,
 }
 
 impl MitmCaManager {
@@ -118,6 +145,7 @@ impl MitmCaManager {
             ca_dir: data_dir.join("capture").join("ca"),
             material: Mutex::new(None),
             leaf_cache: Mutex::new(LeafLruCache::new(DEFAULT_LEAF_LRU_CAPACITY)),
+            ca_generation: AtomicU64::new(0),
         }
     }
 
@@ -129,6 +157,7 @@ impl MitmCaManager {
             ca_dir,
             material: Mutex::new(None),
             leaf_cache: Mutex::new(LeafLruCache::new(capacity)),
+            ca_generation: AtomicU64::new(0),
         }
     }
 
@@ -180,27 +209,25 @@ impl MitmCaManager {
 
     /// Regenerates a brand new root CA, clears the leaf certificate LRU cache, and persists it.
     pub fn regenerate(&self) -> Result<CaInfo, DesktopHostError> {
-        let mut guard = self.material.lock().map_err(|_| {
-            DesktopHostError::internal("CA 锁状态异常", "MITM CA mutex poisoned")
-        })?;
-        let generated = self.generate_and_persist(false)?;
-        let info = {
-            let fingerprint_hex = generated.meta.fingerprint_sha256.replace(':', "");
-            let trust = probe_os_trust_readonly(&self.cert_path(), &fingerprint_hex);
-            build_ca_info(
-                &self.cert_path(),
-                &generated.meta,
-                trust,
-                generated.spki_sha256_base64.clone(),
-            )
+        let (meta, spki) = {
+            let mut guard = self.material.lock().map_err(|_| {
+                DesktopHostError::internal("CA 锁状态异常", "MITM CA mutex poisoned")
+            })?;
+            let generated = self.generate_and_persist(false)?;
+            let meta = generated.meta.clone();
+            let spki = generated.spki_sha256_base64.clone();
+            self.ca_generation.fetch_add(1, Ordering::SeqCst);
+            *guard = Some(generated);
+            (meta, spki)
         };
-        *guard = Some(generated);
-        drop(guard);
 
         if let Ok(mut cache) = self.leaf_cache.lock() {
             cache.clear();
         }
-        Ok(info)
+        let cert_path = self.cert_path();
+        let fingerprint_hex = meta.fingerprint_sha256.replace(':', "");
+        let trust = probe_os_trust_readonly(&cert_path, &fingerprint_hex);
+        Ok(build_ca_info(&cert_path, &meta, trust, spki))
     }
 
     /// Returns public CA metadata (never includes private key material).
@@ -298,18 +325,20 @@ impl MitmCaManager {
         }
 
         self.ensure_loaded()?;
-        let (leaf_cert_der, leaf_key_der, root_cert_der) = {
+        let (leaf_cert_der, leaf_key_der, root_cert_der, expires_at, issued_gen) = {
             let guard = self.material.lock().map_err(|_| {
                 DesktopHostError::internal("CA 锁状态异常", "MITM CA mutex poisoned")
             })?;
             let mat = guard.as_ref().ok_or_else(|| {
                 DesktopHostError::internal("CA 未初始化", "MITM CA not initialized")
             })?;
-            let (leaf_cert, leaf_key) = sign_leaf_certificate(&normalized, &mat.cert, &mat.key_pair)?;
-            (leaf_cert, leaf_key, mat.cert_der.clone())
+            let gen = self.ca_generation.load(Ordering::Acquire);
+            let (leaf_cert, leaf_key, not_after) =
+                sign_leaf_certificate(&normalized, &mat.cert, &mat.key_pair)?;
+            (leaf_cert, leaf_key, mat.cert_der.clone(), not_after, gen)
         };
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let provider = shared_crypto_provider();
         let mut server_cfg = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|err| {
@@ -331,8 +360,12 @@ impl MitmCaManager {
         server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         let arc_cfg = Arc::new(server_cfg);
-        if let Ok(mut cache) = self.leaf_cache.lock() {
-            cache.insert(normalized, Arc::clone(&arc_cfg));
+        if self.ca_generation.load(Ordering::Acquire) == issued_gen {
+            if let Ok(mut cache) = self.leaf_cache.lock() {
+                if self.ca_generation.load(Ordering::Acquire) == issued_gen {
+                    cache.insert(normalized, Arc::clone(&arc_cfg), expires_at);
+                }
+            }
         }
         Ok(arc_cfg)
     }
@@ -349,6 +382,13 @@ impl MitmCaManager {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|m| m.meta.fingerprint_sha256.replace(':', "")))
+            .filter(|fp| !fp.is_empty())
+            .or_else(|| {
+                fs::read_to_string(&cert_path)
+                    .ok()
+                    .and_then(|pem| cert_pem_sha256_fingerprint(&pem).ok())
+                    .map(|fp| fp.replace(':', ""))
+            })
             .unwrap_or_default();
         probe_os_trust_readonly(&cert_path, &fingerprint_hex)
     }
@@ -527,11 +567,16 @@ impl MitmCaManager {
     }
 }
 
+fn shared_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
+}
+
 fn sign_leaf_certificate(
     host: &str,
     ca_cert: &Certificate,
     ca_key: &KeyPair,
-) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), DesktopHostError> {
+) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, DateTime<Utc>), DesktopHostError> {
     let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(|err| {
         DesktopHostError::new(
             "capture.leaf_cert_failed",
@@ -564,7 +609,10 @@ fn sign_leaf_certificate(
     let now = Utc::now();
     let start = now - ChronoDuration::days(1);
     let end = now + ChronoDuration::days(LEAF_VALIDITY_DAYS);
-    params.distinguished_name.push(DnType::CommonName, host);
+    // RFC 5280 caps CommonName at 64 octets; SAN carries the authoritative hostname.
+    if host.len() <= 64 {
+        params.distinguished_name.push(DnType::CommonName, host);
+    }
     params.is_ca = IsCa::NoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -587,7 +635,7 @@ fn sign_leaf_certificate(
             format!("Failed to encode leaf private key: {err}"),
         )
     })?;
-    Ok((cert_der, key_der))
+    Ok((cert_der, key_der, end))
 }
 
 fn cert_pem_sha256_fingerprint(cert_pem: &str) -> Result<String, DesktopHostError> {
@@ -729,26 +777,42 @@ fn write_private_key_file(path: &Path, content: &[u8]) -> Result<(), DesktopHost
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let nonce: u64 = rand::thread_rng().next_u64();
+        let tmp_path = parent.join(format!(
+            ".{CA_KEY_FILENAME}.tmp.{}.{}",
+            std::process::id(),
+            nonce
+        ));
         let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(path)
+            .open(&tmp_path)
             .map_err(|err| {
                 DesktopHostError::io(
-                    "无法创建私有 CA 私钥文件",
-                    "Failed to create private CA key file",
+                    "无法创建私有 CA 私钥临时文件",
+                    "Failed to create private CA key temp file",
                     err,
                 )
             })?;
-        file.write_all(content).map_err(|err| {
-            DesktopHostError::io(
+        if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DesktopHostError::io(
                 "写入私有 CA 私钥失败",
                 "Failed to write private CA key file",
                 err,
-            )
-        })?;
+            ));
+        }
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(DesktopHostError::io(
+                "原子替换私有 CA 私钥失败",
+                "Failed to atomically replace private CA key file",
+                err,
+            ));
+        }
         enforce_private_key_permissions(path)?;
         Ok(())
     }
@@ -800,7 +864,7 @@ fn probe_os_trust_readonly(cert_path: &Path, fingerprint_hex: &str) -> CaTrustSt
     #[cfg(target_os = "macos")]
     {
         let _ = fingerprint_hex;
-        let output = std::process::Command::new("security")
+        let output = crate::process_util::background_std_command("security")
             .args(["verify-cert", "-L", "-c"])
             .arg(cert_path)
             .args(["-p", "basic"])
@@ -817,22 +881,36 @@ fn probe_os_trust_readonly(cert_path: &Path, fingerprint_hex: &str) -> CaTrustSt
         if fingerprint_hex.is_empty() {
             return CaTrustState::Unknown;
         }
-        let output = std::process::Command::new("certutil")
+        let user_out = crate::process_util::background_std_command("certutil")
             .args(["-user", "-verifystore", "Root", fingerprint_hex])
+            .output();
+        if matches!(user_out, Ok(ref out) if out.status.success()) {
+            return CaTrustState::Trusted;
+        }
+        let machine_out = crate::process_util::background_std_command("certutil")
+            .args(["-verifystore", "Root", fingerprint_hex])
+            .output();
+        match machine_out {
+            Ok(out) if out.status.success() => CaTrustState::Trusted,
+            Ok(_) => CaTrustState::Untrusted,
+            Err(_) => match user_out {
+                Ok(_) => CaTrustState::Untrusted,
+                Err(_) => CaTrustState::Unknown,
+            },
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = fingerprint_hex;
+        let output = crate::process_util::background_std_command("openssl")
+            .args(["verify"])
+            .arg(cert_path)
             .output();
         match output {
             Ok(out) if out.status.success() => CaTrustState::Trusted,
             Ok(_) => CaTrustState::Untrusted,
             Err(_) => CaTrustState::Unknown,
         }
-    }
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    {
-        let _ = cert_path;
-        if fingerprint_hex.is_empty() {
-            return CaTrustState::Unknown;
-        }
-        CaTrustState::Unknown
     }
 }
 
@@ -893,6 +971,12 @@ mod tests {
         let regen = m2.regenerate().expect("regen");
         assert_ne!(info1.fingerprint_sha256, regen.fingerprint_sha256);
         assert_eq!(m2.leaf_cache_len(), 0);
+        assert_eq!(m2.ca_generation.load(Ordering::Acquire), 1);
+
+        // Long >64-char hostname omits CommonName (RFC 5280) and succeeds via SAN.
+        let long_host = format!("{}.example.com", "a".repeat(58));
+        assert!(long_host.len() > 64);
+        assert!(m2.issue_leaf_config(&long_host).is_ok());
     }
 
     #[tokio::test]

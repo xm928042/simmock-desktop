@@ -23,8 +23,9 @@ use tauri_plugin_opener::OpenerExt;
 use crate::capture::manager::CaptureManager;
 use crate::capture::types::{
     BreakpointScope, CaInfo, CaTrustState, CaptureBreakpointRule, CaptureEntryDetail,
-    CaptureEntrySummary, CaptureListFilter, CaptureSettings, CaptureStatus, InterceptResolution,
-    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, SysProxySnapshot,
+    CaptureEntrySummary, CaptureListFilter, CaptureSettings, CaptureStatus, CaptureUndoResult,
+    InterceptResolution, PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest,
+    SysProxySnapshot, UpstreamProxyProbeResult,
 };
 use crate::error::DesktopHostError;
 use crate::host_runtime::{
@@ -1387,6 +1388,11 @@ pub fn set_app_locale(
     Ok(())
 }
 
+#[tauri::command]
+pub fn app_quit(app: AppHandle) {
+    crate::request_graceful_exit(app);
+}
+
 // =============================================================================
 // HTTP/HTTPS Traffic Capture Proxy Commands
 // =============================================================================
@@ -1447,6 +1453,14 @@ pub async fn capture_detect_upstream_proxy(
 }
 
 #[tauri::command]
+pub async fn capture_probe_upstream_proxy(
+    capture: State<'_, CaptureManager>,
+    proxy_url: Option<String>,
+) -> Result<UpstreamProxyProbeResult, DesktopHostError> {
+    Ok(capture.probe_upstream_proxy(proxy_url).await)
+}
+
+#[tauri::command]
 pub fn capture_check_stale_proxy_snapshot(
     capture: State<'_, CaptureManager>,
 ) -> Option<SysProxySnapshot> {
@@ -1468,28 +1482,62 @@ pub async fn capture_dismiss_stale_proxy(
 }
 
 #[tauri::command]
-pub fn capture_get_ca_info(capture: State<'_, CaptureManager>) -> Result<CaInfo, DesktopHostError> {
-    capture.get_ca_info()
-}
-
-#[tauri::command]
-pub fn capture_check_ca_trust(capture: State<'_, CaptureManager>) -> CaTrustState {
-    capture.check_ca_trust()
-}
-
-#[tauri::command]
-pub fn capture_regenerate_ca(
+pub async fn capture_get_ca_info(
     capture: State<'_, CaptureManager>,
 ) -> Result<CaInfo, DesktopHostError> {
-    capture.regenerate_ca()
+    let cap = capture.inner().clone();
+    tokio::task::spawn_blocking(move || cap.get_ca_info())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("读取 CA 信息线程异常：{err}"),
+                format!("CA info task panicked: {err}"),
+            )
+        })?
 }
 
 #[tauri::command]
-pub fn capture_export_ca(
+pub async fn capture_check_ca_trust(capture: State<'_, CaptureManager>) -> Result<CaTrustState, DesktopHostError> {
+    let cap = capture.inner().clone();
+    tokio::task::spawn_blocking(move || cap.check_ca_trust())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("检查 CA 信任状态线程异常：{err}"),
+                format!("CA trust check task panicked: {err}"),
+            )
+        })
+}
+
+#[tauri::command]
+pub async fn capture_regenerate_ca(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaInfo, DesktopHostError> {
+    let cap = capture.inner().clone();
+    tokio::task::spawn_blocking(move || cap.regenerate_ca())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("重新生成 CA 线程异常：{err}"),
+                format!("CA regenerate task panicked: {err}"),
+            )
+        })?
+}
+
+#[tauri::command]
+pub async fn capture_export_ca(
     capture: State<'_, CaptureManager>,
     dest_path: String,
 ) -> Result<CaInfo, DesktopHostError> {
-    capture.export_ca(Path::new(&dest_path))
+    let cap = capture.inner().clone();
+    tokio::task::spawn_blocking(move || cap.export_ca(Path::new(&dest_path)))
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("导出 CA 证书线程异常：{err}"),
+                format!("CA export task panicked: {err}"),
+            )
+        })?
 }
 
 #[tauri::command]
@@ -1607,10 +1655,32 @@ pub async fn capture_delete_entries_by_host(
 }
 
 #[tauri::command]
+pub async fn capture_delete_entries_by_app(
+    capture: State<'_, CaptureManager>,
+    app_id: String,
+) -> Result<u64, DesktopHostError> {
+    capture.delete_entries_by_app(&app_id).await
+}
+
+#[tauri::command]
 pub async fn capture_clear_entries(
     capture: State<'_, CaptureManager>,
 ) -> Result<u64, DesktopHostError> {
     capture.clear_entries().await
+}
+
+#[tauri::command]
+pub async fn capture_undo_entries(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureUndoResult, DesktopHostError> {
+    capture.undo_entries().await
+}
+
+#[tauri::command]
+pub async fn capture_redo_entries(
+    capture: State<'_, CaptureManager>,
+) -> Result<CaptureUndoResult, DesktopHostError> {
+    capture.redo_entries().await
 }
 
 #[tauri::command]
@@ -1686,10 +1756,18 @@ pub async fn capture_delete_rewrite_rule(
 }
 
 #[tauri::command]
-pub fn capture_get_lan_info(
+pub async fn capture_get_lan_info(
     capture: State<'_, CaptureManager>,
 ) -> Result<crate::capture::types::CaptureLanInfo, DesktopHostError> {
-    Ok(capture.get_lan_info())
+    let cap = capture.inner().clone();
+    tokio::task::spawn_blocking(move || cap.get_lan_info())
+        .await
+        .map_err(|err| {
+            DesktopHostError::internal(
+                format!("获取局域网信息线程异常：{err}"),
+                format!("LAN info task panicked: {err}"),
+            )
+        })
 }
 
 #[cfg(test)]

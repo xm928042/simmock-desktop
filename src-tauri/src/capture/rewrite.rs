@@ -6,13 +6,13 @@
 //! - `MapRemote`: rewrites scheme/host/port/path prefix to a remote target origin
 //! - `Rewrite`: applies request/response header, query, status, and body substitutions
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
 use regex::Regex;
 use url::Url;
 
-use crate::capture::breakpoints::sanitize_headers_after_body_edit;
+use crate::capture::breakpoints::{sanitize_headers_after_body_edit, sanitize_headers_for_status};
 use crate::capture::types::{
     CaptureRewriteRule, RewriteAction, RewriteRuleKind,
 };
@@ -31,10 +31,17 @@ pub struct UrlRewriteOutcome {
     pub query: String,
 }
 
+#[derive(Debug)]
+struct CompiledRewriteRule {
+    spec: CaptureRewriteRule,
+    url_matcher: Regex,
+    body_regexes: HashMap<usize, Regex>,
+}
+
 /// Thread-safe holder and evaluator for automatic rewrite rules.
 #[derive(Debug, Default)]
 pub struct RewriteEngine {
-    rules: RwLock<Vec<CaptureRewriteRule>>,
+    rules: RwLock<Vec<CompiledRewriteRule>>,
 }
 
 impl RewriteEngine {
@@ -45,14 +52,48 @@ impl RewriteEngine {
         }
     }
 
-    /// Replaces the active rule set after validating every rule, sorted by `sort_order`.
+    /// Replaces the active rule set after validating and precompiling every rule, sorted by `sort_order`.
     pub fn replace_rules(&self, mut rules: Vec<CaptureRewriteRule>) -> Result<(), DesktopHostError> {
         for rule in &rules {
             Self::validate_rule(rule)?;
         }
         rules.sort_by_key(|r| (r.sort_order, r.name.clone(), r.id.clone()));
+        let mut compiled = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let url_matcher = compile_pattern(&rule.url_pattern, rule.is_regex)?;
+            let mut body_regexes = HashMap::new();
+            for (idx, action) in rule.actions.iter().enumerate() {
+                match action {
+                    RewriteAction::ReplaceRequestBody {
+                        search,
+                        is_regex: true,
+                        ..
+                    }
+                    | RewriteAction::ReplaceResponseBody {
+                        search,
+                        is_regex: true,
+                        ..
+                    } => {
+                        let re = Regex::new(search).map_err(|err| {
+                            DesktopHostError::new(
+                                "capture.invalid_rewrite_rule",
+                                format!("Body 替换正则无效：{err}"),
+                                format!("Invalid body replace regex: {err}"),
+                            )
+                        })?;
+                        body_regexes.insert(idx, re);
+                    }
+                    _ => {}
+                }
+            }
+            compiled.push(CompiledRewriteRule {
+                spec: rule,
+                url_matcher,
+                body_regexes,
+            });
+        }
         if let Ok(mut guard) = self.rules.write() {
-            *guard = rules;
+            *guard = compiled;
         }
         Ok(())
     }
@@ -60,7 +101,10 @@ impl RewriteEngine {
     /// Returns a snapshot of currently loaded rules.
     #[must_use]
     pub fn list_rules(&self) -> Vec<CaptureRewriteRule> {
-        self.rules.read().map(|g| g.clone()).unwrap_or_default()
+        self.rules
+            .read()
+            .map(|g| g.iter().map(|c| c.spec.clone()).collect())
+            .unwrap_or_default()
     }
 
     /// Validates rule pattern syntax, target URL safety, and action bounds.
@@ -84,7 +128,7 @@ impl RewriteEngine {
         match rule.kind {
             RewriteRuleKind::MapLocalMock => {
                 if let Some(p) = rule.mock_port {
-                    if p != 0 && p < 1024 {
+                    if p < 1024 {
                         return Err(DesktopHostError::new(
                             "capture.invalid_rewrite_rule",
                             "本地 Mock 端口必须在 1024–65535 之间",
@@ -100,6 +144,49 @@ impl RewriteEngine {
                         "capture.invalid_rewrite_rule",
                         "Map Local 文件路径不能为空",
                         "Map Local file path must not be empty",
+                    ));
+                }
+                if fp.contains('\0') {
+                    return Err(DesktopHostError::new(
+                        "capture.map_local_forbidden",
+                        "Map Local 文件路径包含非法空字节",
+                        "Map Local file path must not contain null bytes",
+                    ));
+                }
+                let path = std::path::Path::new(fp);
+                if !path.is_absolute() {
+                    return Err(DesktopHostError::new(
+                        "capture.map_local_forbidden",
+                        "Map Local 必须使用绝对文件路径",
+                        "Map Local file path must be absolute",
+                    ));
+                }
+                if path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(DesktopHostError::new(
+                        "capture.map_local_forbidden",
+                        "Map Local 文件路径禁止包含 .. 目录跳转",
+                        "Map Local file path must not contain parent directory traversal (..)",
+                    ));
+                }
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let in_ssh_dir = path.components().any(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .map(|s| s.eq_ignore_ascii_case(".ssh"))
+                        .unwrap_or(false)
+                });
+                if file_name == "root-ca.key" || in_ssh_dir {
+                    return Err(DesktopHostError::new(
+                        "capture.map_local_forbidden",
+                        "出于安全考虑，禁止将私钥或 .ssh 目录文件用于 Map Local",
+                        "Refusing to expose private key or .ssh files via Map Local",
                     ));
                 }
             }
@@ -191,7 +278,56 @@ impl RewriteEngine {
     #[must_use]
     pub fn match_request(&self, method: &str, full_url: &str) -> Option<CaptureRewriteRule> {
         let guard = self.rules.read().ok()?;
-        guard.iter().find(|r| r.enabled && matches_rule(r, method, full_url)).cloned()
+        guard
+            .iter()
+            .find(|c| {
+                c.spec.enabled
+                    && method_matches_rule(&c.spec, method)
+                    && c.url_matcher.is_match(full_url)
+            })
+            .map(|c| c.spec.clone())
+    }
+
+    /// Applies request-phase rewrite actions using precompiled regexes when available.
+    pub fn apply_request_actions_for_rule(
+        &self,
+        rule: &CaptureRewriteRule,
+        headers: &mut BTreeMap<String, String>,
+        query_string: &mut String,
+        body: &mut Vec<u8>,
+    ) {
+        let guard = self.rules.read().ok();
+        let compiled_map = guard
+            .as_ref()
+            .and_then(|g| g.iter().find(|c| c.spec.id == rule.id))
+            .map(|c| &c.body_regexes);
+        apply_request_actions_inner(&rule.actions, compiled_map, headers, query_string, body);
+    }
+
+    /// Applies response-phase rewrite actions using precompiled regexes and decoding status.
+    pub fn apply_response_actions_for_rule(
+        &self,
+        rule: &CaptureRewriteRule,
+        status_code: &mut u16,
+        headers: &mut BTreeMap<String, String>,
+        body: &mut Vec<u8>,
+        body_decoded: bool,
+        is_head_request: bool,
+    ) -> (bool, bool) {
+        let guard = self.rules.read().ok();
+        let compiled_map = guard
+            .as_ref()
+            .and_then(|g| g.iter().find(|c| c.spec.id == rule.id))
+            .map(|c| &c.body_regexes);
+        apply_response_actions_inner(
+            &rule.actions,
+            compiled_map,
+            status_code,
+            headers,
+            body,
+            body_decoded,
+            is_head_request,
+        )
     }
 
     /// Returns `true` when `rule` contains any response-phase rewrite action.
@@ -302,56 +438,30 @@ impl RewriteEngine {
         query_string: &mut String,
         body: &mut Vec<u8>,
     ) {
-        let mut body_changed = false;
-        for action in actions {
-            match action {
-                RewriteAction::SetRequestHeader { key, value } => {
-                    remove_header_ci(headers, key);
-                    headers.insert(key.trim().to_string(), value.clone());
-                }
-                RewriteAction::RemoveRequestHeader { key } => {
-                    remove_header_ci(headers, key);
-                }
-                RewriteAction::SetQueryParam { key, value } => {
-                    let mut pairs = parse_query_pairs(query_string);
-                    let mut updated = false;
-                    for (k, v) in &mut pairs {
-                        if k == key {
-                            *v = value.clone();
-                            updated = true;
-                        }
-                    }
-                    if !updated {
-                        pairs.push((key.clone(), value.clone()));
-                    }
-                    *query_string = encode_query_pairs(&pairs);
-                }
-                RewriteAction::RemoveQueryParam { key } => {
-                    let pairs: Vec<(String, String)> = parse_query_pairs(query_string)
-                        .into_iter()
-                        .filter(|(k, _)| k != key)
-                        .collect();
-                    *query_string = encode_query_pairs(&pairs);
-                }
-                RewriteAction::ReplaceRequestBody {
-                    search,
-                    replacement,
-                    is_regex,
-                } => {
-                    if let Ok(text) = std::str::from_utf8(body) {
-                        let next = apply_text_replace(text, search, replacement, *is_regex);
-                        if next != text {
-                            *body = next.into_bytes();
-                            body_changed = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if body_changed {
-            *headers = sanitize_headers_after_body_edit(headers, body.len(), true);
-        }
+        apply_request_actions_inner(actions, None, headers, query_string, body);
+    }
+
+    /// Applies response-phase rewrite actions with explicit decode state and `HEAD` handling.
+    ///
+    /// Returns `(headers_or_status_touched, body_changed)`. Never runs body substitutions or
+    /// strips `Content-Encoding` when `body_decoded` is `false`.
+    pub fn apply_response_actions_checked(
+        actions: &[RewriteAction],
+        status_code: &mut u16,
+        headers: &mut BTreeMap<String, String>,
+        body: &mut Vec<u8>,
+        body_decoded: bool,
+        is_head_request: bool,
+    ) -> (bool, bool) {
+        apply_response_actions_inner(
+            actions,
+            None,
+            status_code,
+            headers,
+            body,
+            body_decoded,
+            is_head_request,
+        )
     }
 
     /// Applies response-phase rewrite actions (status code, headers, body).
@@ -361,48 +471,148 @@ impl RewriteEngine {
         headers: &mut BTreeMap<String, String>,
         decoded_body: &mut Vec<u8>,
     ) -> bool {
-        let mut touched_any = false;
-        for action in actions {
-            match action {
-                RewriteAction::SetResponseStatus { status_code: sc } => {
-                    *status_code = *sc;
-                    touched_any = true;
-                }
-                RewriteAction::SetResponseHeader { key, value } => {
-                    remove_header_ci(headers, key);
-                    headers.insert(key.trim().to_string(), value.clone());
-                    touched_any = true;
-                }
-                RewriteAction::RemoveResponseHeader { key } => {
-                    remove_header_ci(headers, key);
-                    touched_any = true;
-                }
-                RewriteAction::ReplaceResponseBody {
-                    search,
-                    replacement,
-                    is_regex,
-                } => {
-                    if let Ok(text) = std::str::from_utf8(decoded_body) {
-                        let next = apply_text_replace(text, search, replacement, *is_regex);
-                        if next != text {
-                            *decoded_body = next.into_bytes();
-                            touched_any = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if touched_any {
-            *headers = sanitize_headers_after_body_edit(headers, decoded_body.len(), true);
-        }
-        touched_any
+        let (touched, body_changed) = apply_response_actions_inner(
+            actions,
+            None,
+            status_code,
+            headers,
+            decoded_body,
+            true,
+            false,
+        );
+        touched || body_changed
     }
 }
 
+fn apply_request_actions_inner(
+    actions: &[RewriteAction],
+    compiled_regexes: Option<&HashMap<usize, Regex>>,
+    headers: &mut BTreeMap<String, String>,
+    query_string: &mut String,
+    body: &mut Vec<u8>,
+) {
+    let mut body_changed = false;
+    for (idx, action) in actions.iter().enumerate() {
+        match action {
+            RewriteAction::SetRequestHeader { key, value } => {
+                remove_header_ci(headers, key);
+                headers.insert(key.trim().to_string(), value.clone());
+            }
+            RewriteAction::RemoveRequestHeader { key } => {
+                remove_header_ci(headers, key);
+            }
+            RewriteAction::SetQueryParam { key, value } => {
+                let mut pairs = parse_query_pairs(query_string);
+                let mut updated = false;
+                for (k, v) in &mut pairs {
+                    if k == key {
+                        *v = value.clone();
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    pairs.push((key.clone(), value.clone()));
+                }
+                *query_string = encode_query_pairs(&pairs);
+            }
+            RewriteAction::RemoveQueryParam { key } => {
+                let pairs: Vec<(String, String)> = parse_query_pairs(query_string)
+                    .into_iter()
+                    .filter(|(k, _)| k != key)
+                    .collect();
+                *query_string = encode_query_pairs(&pairs);
+            }
+            RewriteAction::ReplaceRequestBody {
+                search,
+                replacement,
+                is_regex,
+            } => {
+                if let Ok(text) = std::str::from_utf8(body) {
+                    let next = apply_text_replace(
+                        text,
+                        search,
+                        replacement,
+                        *is_regex,
+                        compiled_regexes.and_then(|m| m.get(&idx)),
+                    );
+                    if next != text {
+                        *body = next.into_bytes();
+                        body_changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if body_changed {
+        *headers = sanitize_headers_after_body_edit(headers, body.len(), true);
+    }
+}
+
+fn apply_response_actions_inner(
+    actions: &[RewriteAction],
+    compiled_regexes: Option<&HashMap<usize, Regex>>,
+    status_code: &mut u16,
+    headers: &mut BTreeMap<String, String>,
+    body: &mut Vec<u8>,
+    body_decoded: bool,
+    is_head_request: bool,
+) -> (bool, bool) {
+    let mut touched_meta = false;
+    let mut body_changed = false;
+    for (idx, action) in actions.iter().enumerate() {
+        match action {
+            RewriteAction::SetResponseStatus { status_code: sc } => {
+                *status_code = *sc;
+                touched_meta = true;
+            }
+            RewriteAction::SetResponseHeader { key, value } => {
+                remove_header_ci(headers, key);
+                headers.insert(key.trim().to_string(), value.clone());
+                touched_meta = true;
+            }
+            RewriteAction::RemoveResponseHeader { key } => {
+                remove_header_ci(headers, key);
+                touched_meta = true;
+            }
+            RewriteAction::ReplaceResponseBody {
+                search,
+                replacement,
+                is_regex,
+            } if body_decoded => {
+                if let Ok(text) = std::str::from_utf8(body) {
+                    let next = apply_text_replace(
+                        text,
+                        search,
+                        replacement,
+                        *is_regex,
+                        compiled_regexes.and_then(|m| m.get(&idx)),
+                    );
+                    if next != text {
+                        *body = next.into_bytes();
+                        body_changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if touched_meta || body_changed {
+        *headers = sanitize_headers_for_status(
+            headers,
+            Some(*status_code),
+            is_head_request,
+            body.len(),
+            body_decoded,
+        );
+    }
+    (touched_meta, body_changed)
+}
+
 fn compile_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopHostError> {
+    let trimmed = pattern.trim();
     if is_regex {
-        Regex::new(pattern).map_err(|err| {
+        Regex::new(trimmed).map_err(|err| {
             DesktopHostError::new(
                 "capture.invalid_rewrite_rule",
                 format!("改包规则正则无效：{err}"),
@@ -410,7 +620,7 @@ fn compile_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopHostEr
             )
         })
     } else {
-        let escaped = regex::escape(pattern).replace(r"\*", ".*");
+        let escaped = regex::escape(trimmed).replace(r"\*", ".*");
         Regex::new(&format!("(?i)^{escaped}$")).map_err(|err| {
             DesktopHostError::new(
                 "capture.invalid_rewrite_rule",
@@ -421,19 +631,12 @@ fn compile_pattern(pattern: &str, is_regex: bool) -> Result<Regex, DesktopHostEr
     }
 }
 
-fn matches_rule(rule: &CaptureRewriteRule, method: &str, full_url: &str) -> bool {
-    if !rule.methods.is_empty()
-        && !rule
+fn method_matches_rule(rule: &CaptureRewriteRule, method: &str) -> bool {
+    rule.methods.is_empty()
+        || rule
             .methods
             .iter()
             .any(|m| m.trim().eq_ignore_ascii_case(method))
-    {
-        return false;
-    }
-    let Ok(re) = compile_pattern(&rule.url_pattern, rule.is_regex) else {
-        return false;
-    };
-    re.is_match(full_url)
 }
 
 fn remove_header_ci(headers: &mut BTreeMap<String, String>, key: &str) {
@@ -458,8 +661,17 @@ fn encode_query_pairs(pairs: &[(String, String)]) -> String {
     ser.finish()
 }
 
-fn apply_text_replace(text: &str, search: &str, replacement: &str, is_regex: bool) -> String {
+fn apply_text_replace(
+    text: &str,
+    search: &str,
+    replacement: &str,
+    is_regex: bool,
+    compiled: Option<&Regex>,
+) -> String {
     if is_regex {
+        if let Some(re) = compiled {
+            return re.replace_all(text, replacement).into_owned();
+        }
         if let Ok(re) = Regex::new(search) {
             return re.replace_all(text, replacement).into_owned();
         }
@@ -616,5 +828,88 @@ mod tests {
         assert_eq!(resp_headers.get("X-Rewritten").map(String::as_str), Some("yes"));
         assert!(!resp_headers.contains_key("Content-Encoding"));
         assert_eq!(String::from_utf8(resp_body).unwrap(), "{\"ok\":true}");
+    }
+
+    #[test]
+    fn map_local_file_validation_rejects_unsafe_paths() {
+        let base_rule = |fp: &str| CaptureRewriteRule {
+            id: "ml-1".to_string(),
+            name: "LocalFile".to_string(),
+            enabled: true,
+            kind: RewriteRuleKind::MapLocalFile,
+            url_pattern: "*/file*".to_string(),
+            is_regex: false,
+            methods: vec![],
+            target_url: None,
+            local_file_path: Some(fp.to_string()),
+            mock_port: None,
+            mock_path_override: None,
+            actions: vec![],
+            sort_order: 1,
+        };
+
+        for bad in [
+            "relative/path.json",
+            "/tmp/../etc/passwd",
+            "/Users/alice/.ssh/id_rsa",
+            "/tmp/ca/root-ca.key",
+            "/tmp/bad\0name.json",
+        ] {
+            let err = RewriteEngine::validate_rule(&base_rule(bad)).unwrap_err();
+            assert_eq!(err.code, "capture.map_local_forbidden", "expected forbidden for {bad}");
+        }
+
+        assert!(RewriteEngine::validate_rule(&base_rule("/tmp/safe-mock.json")).is_ok());
+    }
+
+    #[test]
+    fn rejects_zero_mock_port_and_preserves_encoding_when_undecoded() {
+        let zero_port = CaptureRewriteRule {
+            id: "ml-0".to_string(),
+            name: "ZeroPort".to_string(),
+            enabled: true,
+            kind: RewriteRuleKind::MapLocalMock,
+            url_pattern: "*/api*".to_string(),
+            is_regex: false,
+            methods: vec![],
+            target_url: None,
+            local_file_path: None,
+            mock_port: Some(0),
+            mock_path_override: None,
+            actions: vec![],
+            sort_order: 1,
+        };
+        assert_eq!(
+            RewriteEngine::validate_rule(&zero_port).unwrap_err().code,
+            "capture.invalid_rewrite_rule"
+        );
+
+        let mut status = 200u16;
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("Content-Encoding".to_string(), "zstd".to_string());
+        let mut body = vec![0x28, 0xb5, 0x2f, 0xfd];
+        let actions = vec![
+            RewriteAction::SetResponseHeader {
+                key: "X-Tag".to_string(),
+                value: "1".to_string(),
+            },
+            RewriteAction::ReplaceResponseBody {
+                search: "a".to_string(),
+                replacement: "b".to_string(),
+                is_regex: false,
+            },
+        ];
+        let (meta_touched, body_changed) = RewriteEngine::apply_response_actions_checked(
+            &actions,
+            &mut status,
+            &mut hdrs,
+            &mut body,
+            false,
+            false,
+        );
+        assert!(meta_touched);
+        assert!(!body_changed);
+        assert_eq!(hdrs.get("Content-Encoding").map(String::as_str), Some("zstd"));
+        assert_eq!(hdrs.get("X-Tag").map(String::as_str), Some("1"));
     }
 }

@@ -4669,7 +4669,6 @@ dependencies = [
 [[package]]
 name = "simmock-faker"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "rand 0.8.8",
  "schemars 0.8.22",
@@ -4680,7 +4679,6 @@ dependencies = [
 [[package]]
 name = "simmock-matcher"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "regex",
  "schemars 0.8.22",
@@ -4693,7 +4691,6 @@ dependencies = [
 [[package]]
 name = "simmock-protocol"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4712,7 +4709,6 @@ dependencies = [
 [[package]]
 name = "simmock-runner"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4755,7 +4751,6 @@ dependencies = [
 [[package]]
 name = "simmock-template"
 version = "0.1.0"
-source = "git+https://github.com/xm928042/simmock-core.git?rev=a710a9cc8650f8ac8568df2fc43dd014e2161223#a710a9cc8650f8ac8568df2fc43dd014e2161223"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7231,4 +7226,3 @@ dependencies = [
 [[patch.unused]]
 name = "simmock-cli"
 version = "0.1.0"
-

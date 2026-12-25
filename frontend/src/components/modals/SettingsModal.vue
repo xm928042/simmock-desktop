@@ -54,10 +54,13 @@ const errorMessage = ref('')
 
 // Capture settings local editable draft
 const captureDraft = ref<CaptureSettings>({ ...capture.settings })
+const captureDraftDirty = ref(false)
 const whitelistInput = ref('')
 const blacklistInput = ref('')
 const bypassInput = ref('')
 const detectedUpstream = ref<string | null>(null)
+const upstreamProbeWarning = ref('')
+const upstreamProbeBusy = ref(false)
 
 // OS Keychain Credentials State (NEVER caches or echoes secret values)
 const secretScope = ref('server-sync')
@@ -184,8 +187,18 @@ function syncCaptureDraft(): void {
     decrypt_blacklist: [...capture.settings.decrypt_blacklist],
     bypass_domains: [...capture.settings.bypass_domains],
     hidden_hosts: [...(capture.settings.hidden_hosts ?? [])],
+    hidden_apps: [...(capture.settings.hidden_apps ?? [])],
+    pinned_bookmarks: [...(capture.settings.pinned_bookmarks ?? [])],
   }
+  captureDraftDirty.value = false
   detectedUpstream.value = capture.status.active_upstream_proxy
+  upstreamProbeWarning.value =
+    capture.status.active_upstream_proxy && capture.status.upstream_proxy_error
+      ? t('capture.settings.upstreamUnreachableWarn', {
+          proxy: capture.status.active_upstream_proxy,
+          error: capture.status.upstream_proxy_error,
+        })
+      : ''
 }
 
 async function loadPlatformAndSecrets(): Promise<void> {
@@ -263,6 +276,12 @@ async function handleOpenLogsDir(): Promise<void> {
   }
 }
 
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = Math.round(Number(val))
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
 async function handleSaveCaptureSettings(): Promise<void> {
   statusMessage.value = ''
   errorMessage.value = ''
@@ -271,22 +290,95 @@ async function handleSaveCaptureSettings(): Promise<void> {
     errorMessage.value = t('capture.toast.invalidPort')
     return
   }
-  const ok = await capture.updateSettings({
+  const sanitized: CaptureSettings = {
     ...captureDraft.value,
     port,
-  })
+    breakpoint_timeout_secs: clampInt(captureDraft.value.breakpoint_timeout_secs, 15, 600, 120),
+    breakpoint_max_body_bytes: clampInt(captureDraft.value.breakpoint_max_body_bytes, 64 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024),
+    memory_window_limit: clampInt(captureDraft.value.memory_window_limit, 100, 20000, 2000),
+    sqlite_max_entries: clampInt(captureDraft.value.sqlite_max_entries, 500, 200000, 10000),
+    body_preview_max_bytes: clampInt(captureDraft.value.body_preview_max_bytes, 64 * 1024, 16 * 1024 * 1024, 2 * 1024 * 1024),
+    throttle_latency_ms: clampInt(captureDraft.value.throttle_latency_ms, 0, 10000, 0),
+    throttle_download_kbps: clampInt(captureDraft.value.throttle_download_kbps, 0, 100000, 0),
+    throttle_upload_kbps: clampInt(captureDraft.value.throttle_upload_kbps, 0, 100000, 0),
+  }
+  const ok = await capture.updateSettings(sanitized)
   if (!ok && capture.lastError) {
     errorMessage.value = formatHostError(capture.lastError, workbench.locale)
     return
   }
   syncCaptureDraft()
   statusMessage.value = t('capture.toast.settingsSaved')
+  if (sanitized.upstream_proxy_mode === 'manual' && sanitized.manual_upstream_proxy?.trim()) {
+    const manualUrl = sanitized.manual_upstream_proxy.trim()
+    try {
+      const probe = await capture.probeUpstreamProxy(manualUrl)
+      if (!probe.reachable) {
+        upstreamProbeWarning.value = t('capture.settings.upstreamUnreachableWarn', {
+          proxy: probe.proxy_url ?? manualUrl,
+          error: probe.error ?? 'Connection refused',
+        })
+      }
+    } catch {
+      // Non-blocking warning probe after save.
+    }
+  }
+}
+
+async function handleTestUpstream(): Promise<void> {
+  const target =
+    captureDraft.value.upstream_proxy_mode === 'manual'
+      ? (captureDraft.value.manual_upstream_proxy?.trim() ?? '')
+      : (detectedUpstream.value?.trim() ?? '')
+  if (!target || upstreamProbeBusy.value) return
+  statusMessage.value = ''
+  errorMessage.value = ''
+  upstreamProbeWarning.value = ''
+  upstreamProbeBusy.value = true
+  try {
+    const probe = await capture.probeUpstreamProxy(target)
+    const label = probe.proxy_url ?? target
+    if (probe.reachable) {
+      statusMessage.value = t('capture.settings.upstreamReachableOk', { proxy: label })
+    } else {
+      upstreamProbeWarning.value = t('capture.settings.upstreamUnreachableWarn', {
+        proxy: label,
+        error: probe.error ?? 'Connection refused',
+      })
+    }
+  } catch (err: unknown) {
+    errorMessage.value = formatHostError(err, workbench.locale)
+  } finally {
+    upstreamProbeBusy.value = false
+  }
 }
 
 async function handleDetectUpstream(): Promise<void> {
+  statusMessage.value = ''
+  errorMessage.value = ''
+  upstreamProbeWarning.value = ''
+  capture.clearError()
   const found = await capture.detectUpstreamProxy()
+  if (capture.lastError) {
+    errorMessage.value = formatHostError(capture.lastError, workbench.locale)
+    return
+  }
   detectedUpstream.value = found
-  if (found) {
+  if (!found) {
+    statusMessage.value = t('capture.sysProxy.noUpstreamDetected')
+    return
+  }
+  try {
+    const probe = await capture.probeUpstreamProxy(found)
+    if (probe.reachable) {
+      statusMessage.value = t('capture.sysProxy.detectedUpstream', { proxy: found })
+    } else {
+      upstreamProbeWarning.value = t('capture.settings.upstreamUnreachableWarn', {
+        proxy: found,
+        error: probe.error ?? 'Connection refused',
+      })
+    }
+  } catch {
     statusMessage.value = t('capture.sysProxy.detectedUpstream', { proxy: found })
   }
 }
@@ -357,6 +449,15 @@ async function handleDeleteSecret(key: string): Promise<void> {
 }
 
 watch(
+  () => captureDraft.value.upstream_proxy_mode,
+  (mode) => {
+    if (mode === 'direct') {
+      upstreamProbeWarning.value = ''
+    }
+  },
+)
+
+watch(
   () => workbench.settingsModalOpen,
   (open) => {
     if (open) {
@@ -376,8 +477,17 @@ watch(
   },
 )
 
+watch(
+  () => capture.settings,
+  () => {
+    if (workbench.settingsModalOpen && !captureDraftDirty.value) {
+      syncCaptureDraft()
+    }
+  },
+)
+
 function handleKeyDown(event: KeyboardEvent): void {
-  if (workbench.settingsModalOpen && event.key === 'Escape') {
+  if (workbench.settingsModalOpen && !capture.hasOpenModal && event.key === 'Escape') {
     closeModal()
   }
 }
@@ -603,10 +713,22 @@ onBeforeUnmount(() => {
                     <button type="button" class="sm-btn sm-btn--sm" @click="handleDetectUpstream">
                       {{ t('capture.settings.detectUpstreamBtn') }}
                     </button>
+                    <button
+                      v-if="(captureDraft.upstream_proxy_mode === 'manual' && captureDraft.manual_upstream_proxy?.trim()) || detectedUpstream"
+                      type="button"
+                      class="sm-btn sm-btn--sm"
+                      :disabled="upstreamProbeBusy"
+                      @click="handleTestUpstream"
+                    >
+                      {{ t('capture.settings.testUpstreamBtn') }}
+                    </button>
                     <span v-if="detectedUpstream" class="section-hint sm-mono">
                       {{ t('capture.sysProxy.detectedUpstream', { proxy: detectedUpstream }) }}
                     </span>
                   </div>
+                  <p v-if="upstreamProbeWarning" class="upstream-probe-warn" role="alert">
+                    {{ upstreamProbeWarning }}
+                  </p>
                 </section>
 
                 <section class="settings-section">
@@ -712,6 +834,7 @@ onBeforeUnmount(() => {
                       @change="captureDraft.throttle_profile = $event as typeof captureDraft.throttle_profile"
                     />
                   </div>
+                  <p class="section-hint">{{ t('capture.settings.throttleCustomOnlyHint') }}</p>
                   <div class="setting-row">
                     <span class="setting-label">{{ t('capture.settings.throttleLatencyLabel') }}</span>
                     <input v-model.number="captureDraft.throttle_latency_ms" type="number" min="0" max="10000" class="sm-input sm-mono port-box" />
@@ -724,6 +847,10 @@ onBeforeUnmount(() => {
                     <span class="setting-label">{{ t('capture.settings.throttleUpLabel') }}</span>
                     <input v-model.number="captureDraft.throttle_upload_kbps" type="number" min="0" max="100000" class="sm-input sm-mono port-box" />
                   </div>
+                  <label class="check-row">
+                    <input v-model="captureDraft.identify_client_app" type="checkbox" />
+                    <span>{{ t('capture.settings.identifyClientAppLabel') }}</span>
+                  </label>
                   <div class="domain-block">
                     <div class="domain-head">
                       <span class="field-label">{{ t('capture.settings.hiddenHostsTitle') }}</span>
@@ -748,6 +875,34 @@ onBeforeUnmount(() => {
                         @click="captureDraft.hidden_hosts = captureDraft.hidden_hosts.filter((x) => x !== h)"
                       >
                         <span>{{ h }}</span>
+                        <span>×</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="domain-block">
+                    <div class="domain-head">
+                      <span class="field-label">{{ t('capture.settings.hiddenAppsTitle') }}</span>
+                      <button
+                        v-if="(captureDraft.hidden_apps ?? []).length > 0"
+                        type="button"
+                        class="sm-btn sm-btn--ghost sm-btn--sm"
+                        @click="captureDraft.hidden_apps = []"
+                      >
+                        {{ t('capture.settings.clearHiddenAppsBtn') }}
+                      </button>
+                    </div>
+                    <p v-if="(captureDraft.hidden_apps ?? []).length === 0" class="section-hint">
+                      {{ t('capture.settings.hiddenAppsEmpty') }}
+                    </p>
+                    <div v-else class="chip-wrap">
+                      <button
+                        v-for="a in captureDraft.hidden_apps"
+                        :key="a"
+                        type="button"
+                        class="scope-chip sm-mono"
+                        @click="captureDraft.hidden_apps = (captureDraft.hidden_apps ?? []).filter((x) => x !== a)"
+                      >
+                        <span>{{ a === '__unknown__' ? t('capture.app.unknown') : a }}</span>
                         <span>×</span>
                       </button>
                     </div>
@@ -1090,6 +1245,17 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 11.5px;
   color: var(--sm-wb-text-secondary);
+}
+
+.upstream-probe-warn {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--sm-wb-radius-xs);
+  border: 1px solid var(--sm-warning-border);
+  background: var(--sm-warning-soft);
+  color: var(--sm-warning);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 
 .setting-row {

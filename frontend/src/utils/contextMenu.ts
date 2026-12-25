@@ -36,6 +36,80 @@ export interface FloatingMenuPositionOptions {
   rightPadding?: number
 }
 
+export interface ContextMenuPointer {
+  x: number
+  y: number
+}
+
+export interface ContextMenuPositionOptions {
+  menuWidth: number
+  menuHeight: number
+  viewportWidth: number
+  viewportHeight: number
+  padding?: number
+}
+
+export interface ContextMenuPosition {
+  left: number
+  top: number
+  maxWidth: number
+  maxHeight: number
+}
+
+export interface MenuNaturalSizeTarget {
+  offsetWidth: number
+  offsetHeight: number
+  clientHeight: number
+  scrollHeight: number
+}
+
+export function measureMenuNaturalSize(
+  el: MenuNaturalSizeTarget,
+): { width: number; height: number } {
+  const width = Math.max(0, el.offsetWidth)
+  const borderY = Math.max(0, el.offsetHeight - el.clientHeight)
+  const height = Math.max(0, el.offsetHeight, el.scrollHeight + borderY)
+  return { width, height }
+}
+
+export function computeContextMenuPosition(
+  pointer: ContextMenuPointer,
+  options: ContextMenuPositionOptions,
+): ContextMenuPosition {
+  const padding = Math.max(0, options.padding ?? 8)
+  const availWidth = Math.max(0, options.viewportWidth - padding * 2)
+  const availHeight = Math.max(0, options.viewportHeight - padding * 2)
+  const effectiveWidth = Math.min(Math.max(0, options.menuWidth), availWidth)
+  const effectiveHeight = Math.min(Math.max(0, options.menuHeight), availHeight)
+  const maxRight = options.viewportWidth - padding
+  const maxBottom = options.viewportHeight - padding
+
+  let left: number
+  if (pointer.x >= padding && pointer.x + effectiveWidth <= maxRight) {
+    left = pointer.x
+  } else if (pointer.x - effectiveWidth >= padding && pointer.x <= maxRight) {
+    left = pointer.x - effectiveWidth
+  } else {
+    left = Math.max(padding, Math.min(pointer.x, Math.max(padding, maxRight - effectiveWidth)))
+  }
+
+  let top: number
+  if (pointer.y >= padding && pointer.y + effectiveHeight <= maxBottom) {
+    top = pointer.y
+  } else if (pointer.y - effectiveHeight >= padding && pointer.y <= maxBottom) {
+    top = pointer.y - effectiveHeight
+  } else {
+    top = Math.max(padding, Math.min(pointer.y, Math.max(padding, maxBottom - effectiveHeight)))
+  }
+
+  return {
+    left,
+    top,
+    maxWidth: Math.max(0, maxRight - left),
+    maxHeight: Math.max(0, maxBottom - top),
+  }
+}
+
 export function computeFloatingMenuPosition(
   anchor: FloatingMenuAnchor,
   options: FloatingMenuPositionOptions,
@@ -46,10 +120,14 @@ export function computeFloatingMenuPosition(
   const maxLeft = Math.max(padding, options.viewportWidth - options.menuWidth - rightPadding)
   const left = Math.max(padding, Math.min(anchor.left, maxLeft))
   const openDownTop = anchor.bottom + gap
+  const openUpTop = anchor.top - options.menuHeight - gap
+  const maxTop = Math.max(padding, options.viewportHeight - padding - options.menuHeight)
   const top =
-    openDownTop + options.menuHeight > options.viewportHeight
-      ? Math.max(padding, anchor.top - options.menuHeight - gap)
-      : Math.max(padding, openDownTop)
+    openDownTop + options.menuHeight <= options.viewportHeight - padding
+      ? Math.max(padding, openDownTop)
+      : openUpTop >= padding
+        ? openUpTop
+        : Math.max(padding, Math.min(openDownTop, maxTop))
   return { top, left }
 }
 

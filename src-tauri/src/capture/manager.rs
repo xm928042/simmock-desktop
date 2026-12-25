@@ -2,17 +2,19 @@
 //! OS system proxy snapshots, declarative breakpoints, replay engine, SQLite WAL batch writer,
 //! and throttled Tauri IPC/tray/menu updates.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::capture::app_resolver::ClientAppResolver;
 use crate::capture::breakpoints::BreakpointEngine;
 use crate::capture::capture_store::CaptureStore;
 use crate::capture::mitm_ca::MitmCaManager;
@@ -26,12 +28,13 @@ use crate::capture::types::{
     effective_bypass_domains, normalize_host, BreakpointScope, CaInfo, CaTrustState,
     CaptureBreakpointRule, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
     CaptureLanInfo, CaptureListFilter, CaptureRewriteRule, CaptureSettings, CaptureStatus,
-    InterceptResolution, PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest,
-    SysProxySnapshot,
+    CaptureUndoActionKind, CaptureUndoMeta, CaptureUndoResult, InterceptResolution,
+    PendingIntercept, ReplayAdvancedReport, ReplayAdvancedRequest, SysProxySnapshot,
+    UpstreamProxyMode, UpstreamProxyProbeResult,
 };
 use crate::error::DesktopHostError;
 use crate::keyring::KeyringVault;
-use crate::menu::CaptureMenuState;
+use crate::menu::{CaptureMenuState, UiLocale};
 use crate::tray::{TrayCaptureSummary, TrayState};
 
 /// Event emitted with throttled batches (`50ms` / `100` items) of lightweight summaries.
@@ -41,10 +44,194 @@ pub const EVENT_CAPTURE_STATUS_CHANGED: &str = "capture://status-changed";
 /// Event emitted whenever a suspended breakpoint item is added or resolved/expired.
 pub const EVENT_CAPTURE_INTERCEPT_PENDING: &str = "capture://intercept-pending";
 
-const DB_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const DB_FLUSH_BATCH_SIZE: usize = 50;
 const IPC_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 const IPC_FLUSH_BATCH_SIZE: usize = 100;
+const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+const CAPTURE_UNDO_MAX_STEPS: usize = 20;
+const CAPTURE_UNDO_MAX_BYTES: usize = 64 * 1024 * 1024;
+const CAPTURE_UNDO_SINGLE_STEP_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+struct IngestFlushRequest {
+    drop_pending_ipc: bool,
+    ack: oneshot::Sender<()>,
+    resume: Option<oneshot::Receiver<()>>,
+}
+
+struct CaptureUndoStep {
+    step_id: u64,
+    action_kind: CaptureUndoActionKind,
+    host: Option<String>,
+    records: Vec<CaptureEntryRecord>,
+    approx_bytes: usize,
+    max_seq: i64,
+    reset_from_seq: i64,
+}
+
+impl CaptureUndoStep {
+    fn meta(&self) -> CaptureUndoMeta {
+        CaptureUndoMeta {
+            step_id: self.step_id,
+            action_kind: self.action_kind,
+            affected_count: self.records.len(),
+            host: self.host.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct CaptureUndoStatusCache {
+    can_undo: bool,
+    can_redo: bool,
+    next_undo: Option<CaptureUndoMeta>,
+    next_redo: Option<CaptureUndoMeta>,
+}
+
+#[derive(Default)]
+struct CaptureUndoStack {
+    next_step_id: u64,
+    past: VecDeque<CaptureUndoStep>,
+    future: Vec<CaptureUndoStep>,
+    total_past_bytes: usize,
+}
+
+fn estimate_capture_record_bytes(rec: &CaptureEntryRecord) -> usize {
+    rec.request_body_blob
+        .len()
+        .saturating_add(rec.response_body_blob.len())
+        .saturating_add(1024)
+}
+
+impl CaptureUndoStack {
+    fn push(
+        &mut self,
+        action_kind: CaptureUndoActionKind,
+        host: Option<String>,
+        records: Vec<CaptureEntryRecord>,
+    ) {
+        self.push_with_reset(action_kind, host, records, 0);
+    }
+
+    fn push_with_reset(
+        &mut self,
+        action_kind: CaptureUndoActionKind,
+        host: Option<String>,
+        records: Vec<CaptureEntryRecord>,
+        reset_from_seq: i64,
+    ) {
+        self.push_with_reset_and_limits(
+            action_kind,
+            host,
+            records,
+            reset_from_seq,
+            CAPTURE_UNDO_MAX_STEPS,
+            CAPTURE_UNDO_MAX_BYTES,
+            CAPTURE_UNDO_SINGLE_STEP_MAX_BYTES,
+        );
+    }
+
+    #[cfg(test)]
+    fn push_with_limits(
+        &mut self,
+        action_kind: CaptureUndoActionKind,
+        host: Option<String>,
+        records: Vec<CaptureEntryRecord>,
+        max_steps: usize,
+        max_total_bytes: usize,
+        single_step_max_bytes: usize,
+    ) {
+        self.push_with_reset_and_limits(
+            action_kind,
+            host,
+            records,
+            0,
+            max_steps,
+            max_total_bytes,
+            single_step_max_bytes,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_with_reset_and_limits(
+        &mut self,
+        action_kind: CaptureUndoActionKind,
+        host: Option<String>,
+        records: Vec<CaptureEntryRecord>,
+        reset_from_seq: i64,
+        max_steps: usize,
+        max_total_bytes: usize,
+        single_step_max_bytes: usize,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let max_seq = records
+            .iter()
+            .map(|r| r.detail.summary.seq_no)
+            .max()
+            .unwrap_or(0);
+        let mut kept: Vec<CaptureEntryRecord> = Vec::with_capacity(records.len());
+        let mut step_bytes = 0usize;
+        for rec in records {
+            let rec_bytes = estimate_capture_record_bytes(&rec);
+            if !kept.is_empty() && step_bytes.saturating_add(rec_bytes) > single_step_max_bytes {
+                break;
+            }
+            step_bytes = step_bytes.saturating_add(rec_bytes);
+            kept.push(rec);
+        }
+        self.next_step_id = self.next_step_id.saturating_add(1);
+        self.past.push_back(CaptureUndoStep {
+            step_id: self.next_step_id,
+            action_kind,
+            host,
+            records: kept,
+            approx_bytes: step_bytes,
+            max_seq,
+            reset_from_seq,
+        });
+        self.total_past_bytes = self.total_past_bytes.saturating_add(step_bytes);
+        self.future.clear();
+
+        let cap_steps = max_steps.max(1);
+        while self.past.len() > 1
+            && (self.past.len() > cap_steps || self.total_past_bytes > max_total_bytes)
+        {
+            if let Some(evicted) = self.past.pop_front() {
+                self.total_past_bytes = self.total_past_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+    }
+
+    fn status_cache(&self) -> CaptureUndoStatusCache {
+        CaptureUndoStatusCache {
+            can_undo: !self.past.is_empty(),
+            can_redo: !self.future.is_empty(),
+            next_undo: self.past.back().map(CaptureUndoStep::meta),
+            next_redo: self.future.last().map(CaptureUndoStep::meta),
+        }
+    }
+
+    fn max_past_seq(&self) -> i64 {
+        self.past
+            .iter()
+            .map(|s| s.max_seq.max(s.reset_from_seq))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn mark_latest_reset_from(&mut self, reset_from_seq: i64) {
+        if let Some(last) = self.past.back_mut() {
+            last.reset_from_seq = last.reset_from_seq.max(reset_from_seq);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.past.clear();
+        self.future.clear();
+        self.total_past_bytes = 0;
+    }
+}
 
 /// Payload emitted on `capture://intercept-pending`.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -59,6 +246,7 @@ struct CaptureManagerInner {
     app: Option<AppHandle>,
     shared: Arc<ProxySharedContext>,
     server: AsyncMutex<Option<ProxyServerHandle>>,
+    sys_proxy_lock: AsyncMutex<()>,
     sys_proxy_enabled: AtomicBool,
     sys_proxy_taken_over_by_session: AtomicBool,
     active_snapshot: RwLock<Option<SysProxySnapshot>>,
@@ -67,7 +255,11 @@ struct CaptureManagerInner {
     ca_trust_cache: RwLock<CaTrustState>,
     shutdown_started: AtomicBool,
     ingest_shutdown_tx: watch::Sender<bool>,
+    ingest_flush_tx: mpsc::UnboundedSender<IngestFlushRequest>,
     ingest_task: AsyncMutex<Option<JoinHandle<()>>>,
+    undo_stack: AsyncMutex<CaptureUndoStack>,
+    undo_status_cache: RwLock<CaptureUndoStatusCache>,
+    last_shell_sync: Mutex<Option<(UiLocale, CaptureMenuState, TrayCaptureSummary)>>,
 }
 
 /// Thread-safe desktop traffic capture coordinator stored in Tauri managed state.
@@ -89,6 +281,7 @@ impl CaptureManager {
         let rules = store.list_breakpoints().await.unwrap_or_default();
         let rewrite_rules = store.list_rewrite_rules().await.unwrap_or_default();
         let max_seq = store.max_seq_no().await.unwrap_or(0);
+        let initial_count = store.count_entries().await.unwrap_or(0);
         let stale = store.get_active_proxy_snapshot().await.unwrap_or(None);
 
         let breakpoints = Arc::new(BreakpointEngine::new());
@@ -101,6 +294,7 @@ impl CaptureManager {
 
         let (record_tx, record_rx) = mpsc::channel::<CaptureEntryRecord>(CAPTURE_CHANNEL_CAPACITY);
         let (ingest_shutdown_tx, ingest_shutdown_rx) = watch::channel(false);
+        let (ingest_flush_tx, ingest_flush_rx) = mpsc::unbounded_channel::<IngestFlushRequest>();
 
         let app_for_intercept = app.clone();
         let on_intercept_event: crate::capture::proxy_server::InterceptEventCallback =
@@ -116,20 +310,28 @@ impl CaptureManager {
                 }
             });
 
-        let initial_trust = ca.probe_os_trust();
+        let should_probe_trust = ca.cert_path().is_file();
+        let initial_trust = if should_probe_trust {
+            CaTrustState::Unknown
+        } else {
+            CaTrustState::NotExported
+        };
 
         let shared = Arc::new(ProxySharedContext {
             settings: RwLock::new(settings),
             detected_upstream_proxy: RwLock::new(
                 stale.as_ref().and_then(|s| s.upstream_proxy_url.clone()),
             ),
+            upstream_proxy_error: RwLock::new(None),
+            on_status_changed: RwLock::new(None),
             recording_paused: AtomicBool::new(false),
-            total_captured: AtomicU64::new(0),
+            total_captured: AtomicU64::new(initial_count),
             dropped_samples: AtomicU64::new(0),
             next_seq_no: AtomicI64::new(max_seq),
             ca,
             breakpoints,
             rewrite_engine,
+            app_resolver: Arc::new(ClientAppResolver::new()),
             vault,
             record_tx,
             on_intercept_event,
@@ -144,6 +346,7 @@ impl CaptureManager {
             app: app.clone(),
             shared: Arc::clone(&shared),
             server: AsyncMutex::new(None),
+            sys_proxy_lock: AsyncMutex::new(()),
             sys_proxy_enabled: AtomicBool::new(false),
             sys_proxy_taken_over_by_session: AtomicBool::new(false),
             active_snapshot: RwLock::new(None),
@@ -152,14 +355,47 @@ impl CaptureManager {
             ca_trust_cache: RwLock::new(initial_trust),
             shutdown_started: AtomicBool::new(false),
             ingest_shutdown_tx,
+            ingest_flush_tx,
             ingest_task: AsyncMutex::new(None),
+            undo_stack: AsyncMutex::new(CaptureUndoStack::default()),
+            undo_status_cache: RwLock::new(CaptureUndoStatusCache::default()),
+            last_shell_sync: Mutex::new(None),
         });
 
-        let task = spawn_ingest_worker(store, Arc::clone(&shared), app, record_rx, ingest_shutdown_rx);
+        let task = spawn_ingest_worker(
+            store,
+            Arc::clone(&shared),
+            app,
+            record_rx,
+            ingest_flush_rx,
+            ingest_shutdown_rx,
+        );
         *inner.ingest_task.lock().await = Some(task);
 
         let manager = Self { inner };
+        let weak_inner = Arc::downgrade(&manager.inner);
+        if let Ok(mut cb) = manager.inner.shared.on_status_changed.write() {
+            *cb = Some(Arc::new(move || {
+                if let Some(strong) = weak_inner.upgrade() {
+                    if !strong.shutdown_started.load(Ordering::SeqCst) {
+                        CaptureManager { inner: strong }.broadcast_status_and_sync_shell();
+                    }
+                }
+            }));
+        }
         manager.broadcast_status_and_sync_shell();
+        if should_probe_trust {
+            let mgr_for_probe = manager.clone();
+            tokio::spawn(async move {
+                let ca_for_probe = Arc::clone(&mgr_for_probe.inner.shared.ca);
+                if let Ok(state) = tokio::task::spawn_blocking(move || ca_for_probe.probe_os_trust()).await {
+                    if !mgr_for_probe.inner.shutdown_started.load(Ordering::SeqCst) {
+                        mgr_for_probe.sync_ca_trust(state);
+                        mgr_for_probe.broadcast_status_and_sync_shell();
+                    }
+                }
+            });
+        }
         Ok(manager)
     }
 
@@ -173,6 +409,12 @@ impl CaptureManager {
         let settings = self.inner.shared.snapshot_settings();
         let bound_port = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
         let running = bound_port > 0;
+        let undo_cache = self
+            .inner
+            .undo_status_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         CaptureStatus {
             running,
             port: if running { bound_port } else { settings.port },
@@ -180,6 +422,7 @@ impl CaptureManager {
             recording_paused: self.inner.shared.recording_paused.load(Ordering::Relaxed),
             system_proxy_enabled: self.inner.sys_proxy_enabled.load(Ordering::Relaxed),
             active_upstream_proxy: self.inner.shared.active_upstream_proxy(),
+            upstream_proxy_error: self.inner.shared.current_upstream_proxy_error(),
             breakpoints_enabled: self.inner.shared.breakpoints.is_enabled(),
             intercept_request_enabled: self.inner.shared.breakpoints.is_request_enabled(),
             intercept_response_enabled: self.inner.shared.breakpoints.is_response_enabled(),
@@ -206,6 +449,10 @@ impl CaptureManager {
                 .read()
                 .ok()
                 .and_then(|g| g.clone()),
+            can_undo: undo_cache.can_undo,
+            can_redo: undo_cache.can_redo,
+            next_undo: undo_cache.next_undo,
+            next_redo: undo_cache.next_redo,
         }
     }
 
@@ -252,10 +499,30 @@ impl CaptureManager {
 
         self.sync_ca_trust(self.inner.shared.ca.probe_os_trust());
 
+        let active_port = {
+            let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+            if bound > 0 { bound } else { settings.port }
+        };
+        let has_stale = self
+            .inner
+            .stale_snapshot
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some();
+        if !settings.auto_system_proxy
+            && !self.inner.sys_proxy_enabled.load(Ordering::Relaxed)
+            && settings.upstream_proxy_mode == UpstreamProxyMode::AutoFollowOriginal
+            && !has_stale
+        {
+            self.refresh_detected_upstream_from_os(active_port).await;
+        }
+
         if settings.auto_system_proxy && !self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
             let _ = self.set_system_proxy(true).await;
         }
 
+        self.spawn_active_upstream_probe();
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
     }
@@ -297,6 +564,7 @@ impl CaptureManager {
         if self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
             let _ = self.set_system_proxy(false).await;
         }
+        self.inner.shared.report_upstream_proxy_error(None);
 
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
@@ -316,6 +584,7 @@ impl CaptureManager {
         &self,
         new_settings: CaptureSettings,
     ) -> Result<CaptureStatus, DesktopHostError> {
+        let _sys_guard = self.inner.sys_proxy_lock.lock().await;
         new_settings.validate()?;
         let old_settings = self.get_settings();
         let bind_changed =
@@ -386,8 +655,9 @@ impl CaptureManager {
                             let bind = local_proxy_host(&new_settings.bind_host).to_string();
                             let port = new_server.port();
                             let bypass = effective_bypass_domains(&new_settings);
+                            let os_state_apply = os_state.clone();
                             let apply_res = tokio::task::spawn_blocking(move || {
-                                backend.apply_proxy(&os_state, &bind, port, &bypass)
+                                backend.apply_proxy(&os_state_apply, &bind, port, &bypass)
                             })
                             .await
                             .unwrap_or_else(|e| {
@@ -408,6 +678,14 @@ impl CaptureManager {
                                 .await
                                 {
                                     *server_guard = Some(rolled);
+                                } else {
+                                    self.inner.shared.bound_port.store(0, Ordering::SeqCst);
+                                    let backend_rb = Arc::clone(&self.inner.os_backend);
+                                    let state_rb = os_state.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        backend_rb.restore_snapshot(&state_rb)
+                                    })
+                                    .await;
                                 }
                                 rebind_err = Some(DesktopHostError::new(
                                     "capture.port_rebind_rollback",
@@ -460,36 +738,32 @@ impl CaptureManager {
         let bypass_changed = old_settings.capture_loopback != new_settings.capture_loopback
             || old_settings.bypass_domains != new_settings.bypass_domains;
         if !bind_changed && bypass_changed && self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
-            let active_snap = self
+            self.sync_active_os_proxy_bypass(&new_settings).await?;
+        }
+
+        let upstream_changed = old_settings.upstream_proxy_mode != new_settings.upstream_proxy_mode
+            || old_settings.manual_upstream_proxy != new_settings.manual_upstream_proxy;
+        if upstream_changed {
+            self.inner.shared.report_upstream_proxy_error(None);
+            let has_stale = self
                 .inner
-                .active_snapshot
+                .stale_snapshot
                 .read()
                 .ok()
-                .and_then(|g| g.clone());
-            if let Some(snap) = active_snap {
-                if let Ok(os_state) =
-                    serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
-                {
-                    let backend = Arc::clone(&self.inner.os_backend);
-                    let bind = local_proxy_host(&new_settings.bind_host).to_string();
+                .and_then(|g| g.clone())
+                .is_some();
+            if new_settings.upstream_proxy_mode == UpstreamProxyMode::AutoFollowOriginal
+                && !self.inner.sys_proxy_enabled.load(Ordering::Relaxed)
+                && !has_stale
+            {
+                let active_port = {
                     let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
-                    let port = if bound > 0 { bound } else { new_settings.port };
-                    let bypass = effective_bypass_domains(&new_settings);
-                    let backend_check = Arc::clone(&backend);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend.apply_proxy(&os_state, &bind, port, &bypass)
-                    })
-                    .await;
-                    let override_iface = tokio::task::spawn_blocking(move || {
-                        backend_check.detect_proxy_override_interface(port)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Ok(mut w) = self.inner.sys_proxy_override_interface.write() {
-                        *w = override_iface;
-                    }
-                }
+                    if bound > 0 { bound } else { new_settings.port }
+                };
+                self.refresh_detected_upstream_from_os(active_port).await;
+            }
+            if self.inner.shared.bound_port.load(Ordering::Relaxed) > 0 {
+                self.spawn_active_upstream_probe();
             }
         }
 
@@ -499,6 +773,7 @@ impl CaptureManager {
 
     /// Toggles OS system proxy takeover with pre-takeover snapshotting and upstream proxy detection.
     pub async fn set_system_proxy(&self, enabled: bool) -> Result<CaptureStatus, DesktopHostError> {
+        let _sys_guard = self.inner.sys_proxy_lock.lock().await;
         if enabled {
             let settings = self.get_settings();
             if self.inner.shared.bound_port.load(Ordering::Relaxed) == 0 {
@@ -521,17 +796,56 @@ impl CaptureManager {
                 let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
                 if bound > 0 { bound } else { settings.port }
             };
-            let backend = Arc::clone(&self.inner.os_backend);
-            let os_state = tokio::task::spawn_blocking(move || backend.snapshot_current())
-                .await
-                .map_err(|e| {
-                    DesktopHostError::internal(
-                        format!("读取系统代理快照线程异常：{e}"),
-                        format!("System proxy snapshot task panicked: {e}"),
-                    )
-                })??;
 
-            let detected_upstream = extract_detected_upstream_proxy(&os_state, active_port);
+            // Idempotent guard: never overwrite the original OS proxy snapshot when already active on the same port.
+            if self.inner.sys_proxy_enabled.load(Ordering::SeqCst) {
+                let existing_port = self
+                    .inner
+                    .active_snapshot
+                    .read()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.captured_port));
+                if existing_port == Some(active_port) {
+                    return Ok(self.get_status());
+                }
+            }
+
+            // If a leftover snapshot from a prior crash/session exists, reuse its true original state
+            // instead of snapshotting our own already-taken-over 127.0.0.1:<port> proxy.
+            let existing_stale = self
+                .inner
+                .stale_snapshot
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            let existing_active = match existing_stale {
+                Some(s) => Some(s),
+                None => self.inner.store.get_active_proxy_snapshot().await?,
+            };
+            let reused_state: Option<(SystemProxyState, Option<String>)> = existing_active
+                .as_ref()
+                .and_then(|snap| {
+                    serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
+                        .ok()
+                        .map(|st| (st, snap.upstream_proxy_url.clone()))
+                });
+
+            let (os_state, detected_upstream) = if let Some((orig, orig_upstream)) = reused_state {
+                (orig, orig_upstream)
+            } else {
+                let backend = Arc::clone(&self.inner.os_backend);
+                let snapped = tokio::task::spawn_blocking(move || backend.snapshot_current())
+                    .await
+                    .map_err(|e| {
+                        DesktopHostError::internal(
+                            format!("读取系统代理快照线程异常：{e}"),
+                            format!("System proxy snapshot task panicked: {e}"),
+                        )
+                    })??;
+                let detected = extract_detected_upstream_proxy(&snapped, active_port);
+                (snapped, detected)
+            };
+
             if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
                 *w = detected_upstream.clone();
             }
@@ -542,7 +856,8 @@ impl CaptureManager {
                 id: Uuid::new_v4().to_string(),
                 platform: os_state.platform.clone(),
                 service_or_scope: service_names.join(", "),
-                original_state_json: serde_json::to_string(&os_state).unwrap_or_else(|_| "{}".to_string()),
+                original_state_json: serde_json::to_string(&os_state)
+                    .unwrap_or_else(|_| "{}".to_string()),
                 captured_port: active_port,
                 upstream_proxy_url: detected_upstream,
                 active: true,
@@ -566,6 +881,13 @@ impl CaptureManager {
             })?;
 
             if let Err(err) = apply_res {
+                // Best-effort rollback of any partially modified OS interfaces/registry keys.
+                let backend_rollback = Arc::clone(&self.inner.os_backend);
+                let os_state_rollback = os_state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    backend_rollback.restore_snapshot(&os_state_rollback)
+                })
+                .await;
                 let _ = self
                     .inner
                     .store
@@ -594,6 +916,7 @@ impl CaptureManager {
             self.inner
                 .sys_proxy_taken_over_by_session
                 .store(true, Ordering::SeqCst);
+            self.spawn_active_upstream_probe();
         } else {
             let snap_opt = self
                 .inner
@@ -621,10 +944,84 @@ impl CaptureManager {
             self.inner
                 .sys_proxy_taken_over_by_session
                 .store(false, Ordering::SeqCst);
+            self.clear_detected_upstream_proxy();
         }
 
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
+    }
+
+    fn clear_detected_upstream_proxy(&self) {
+        if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
+            *w = None;
+        }
+        self.inner.shared.report_upstream_proxy_error(None);
+    }
+
+    async fn refresh_detected_upstream_from_os(&self, own_port: u16) -> Option<String> {
+        let backend = Arc::clone(&self.inner.os_backend);
+        let os_state = tokio::task::spawn_blocking(move || backend.snapshot_current())
+            .await
+            .ok()?
+            .ok()?;
+        let detected = extract_detected_upstream_proxy(&os_state, own_port);
+        if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
+            *w = detected.clone();
+        }
+        detected
+    }
+
+    fn spawn_active_upstream_probe(&self) {
+        let Some(url) = self.inner.shared.active_upstream_proxy() else {
+            self.inner.shared.report_upstream_proxy_error(None);
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let probe_err = probe_proxy_url_tcp(&url, Duration::from_millis(800))
+                .await
+                .err();
+            if inner.shutdown_started.load(Ordering::SeqCst) {
+                return;
+            }
+            if inner.shared.active_upstream_proxy().as_deref() == Some(url.as_str()) {
+                inner.shared.report_upstream_proxy_error(probe_err);
+            }
+        });
+    }
+
+    pub async fn probe_upstream_proxy(
+        &self,
+        proxy_url: Option<String>,
+    ) -> UpstreamProxyProbeResult {
+        let explicit = proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let active = self.inner.shared.active_upstream_proxy();
+        let target = explicit.clone().or_else(|| active.clone());
+        let Some(url) = target else {
+            self.inner.shared.report_upstream_proxy_error(None);
+            return UpstreamProxyProbeResult {
+                proxy_url: None,
+                reachable: true,
+                error: None,
+            };
+        };
+
+        let error = probe_proxy_url_tcp(&url, Duration::from_millis(1200))
+            .await
+            .err();
+        let matches_active = explicit.is_none() || active.as_deref() == Some(url.as_str());
+        if matches_active {
+            self.inner.shared.report_upstream_proxy_error(error.clone());
+        }
+        UpstreamProxyProbeResult {
+            proxy_url: Some(url),
+            reachable: error.is_none(),
+            error,
+        }
     }
 
     pub async fn detect_upstream_proxy(&self) -> Result<Option<String>, DesktopHostError> {
@@ -639,9 +1036,11 @@ impl CaptureManager {
                 )
             })??;
         let detected = extract_detected_upstream_proxy(&os_state, port);
+        self.inner.shared.report_upstream_proxy_error(None);
         if let Ok(mut w) = self.inner.shared.detected_upstream_proxy.write() {
             *w = detected.clone();
         }
+        self.spawn_active_upstream_probe();
         self.broadcast_status_and_sync_shell();
         Ok(detected)
     }
@@ -656,6 +1055,7 @@ impl CaptureManager {
     }
 
     pub async fn restore_stale_proxy(&self) -> Result<CaptureStatus, DesktopHostError> {
+        let _sys_guard = self.inner.sys_proxy_lock.lock().await;
         let snap_opt = self
             .inner
             .stale_snapshot
@@ -676,15 +1076,18 @@ impl CaptureManager {
             *w = None;
         }
         self.inner.sys_proxy_enabled.store(false, Ordering::SeqCst);
+        self.clear_detected_upstream_proxy();
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
     }
 
     pub async fn dismiss_stale_proxy(&self) -> Result<CaptureStatus, DesktopHostError> {
+        let _sys_guard = self.inner.sys_proxy_lock.lock().await;
         self.inner.store.mark_proxy_snapshot_inactive(None).await?;
         if let Ok(mut w) = self.inner.stale_snapshot.write() {
             *w = None;
         }
+        self.clear_detected_upstream_proxy();
         self.broadcast_status_and_sync_shell();
         Ok(self.get_status())
     }
@@ -716,6 +1119,49 @@ impl CaptureManager {
         Ok(info)
     }
 
+    async fn sync_active_os_proxy_bypass(
+        &self,
+        settings: &CaptureSettings,
+    ) -> Result<(), DesktopHostError> {
+        let active_snap = self
+            .inner
+            .active_snapshot
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(snap) = active_snap else {
+            return Ok(());
+        };
+        let Ok(os_state) = serde_json::from_str::<SystemProxyState>(&snap.original_state_json)
+        else {
+            return Ok(());
+        };
+        let backend = Arc::clone(&self.inner.os_backend);
+        let bind = local_proxy_host(&settings.bind_host).to_string();
+        let bound = self.inner.shared.bound_port.load(Ordering::Relaxed) as u16;
+        let port = if bound > 0 { bound } else { settings.port };
+        let bypass = effective_bypass_domains(settings);
+        let backend_check = Arc::clone(&backend);
+        tokio::task::spawn_blocking(move || backend.apply_proxy(&os_state, &bind, port, &bypass))
+            .await
+            .map_err(|e| {
+                DesktopHostError::internal(
+                    format!("更新系统代理绕过名单线程异常：{e}"),
+                    format!("System proxy bypass update task panicked: {e}"),
+                )
+            })??;
+        let override_iface = tokio::task::spawn_blocking(move || {
+            backend_check.detect_proxy_override_interface(port)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Ok(mut w) = self.inner.sys_proxy_override_interface.write() {
+            *w = override_iface;
+        }
+        Ok(())
+    }
+
     pub async fn add_domain_rule(
         &self,
         list_kind: &str,
@@ -743,6 +1189,11 @@ impl CaptureManager {
         if !target.iter().any(|existing| normalize_host(existing) == normalized) {
             target.push(pattern.trim().to_string());
         }
+        settings.validate()?;
+        if list_kind == "bypass" && self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
+            let _sys_guard = self.inner.sys_proxy_lock.lock().await;
+            self.sync_active_os_proxy_bypass(&settings).await?;
+        }
         self.inner.store.save_settings(&settings).await?;
         if let Ok(mut w) = self.inner.shared.settings.write() {
             *w = settings.clone();
@@ -769,6 +1220,11 @@ impl CaptureManager {
             }
         };
         target.retain(|existing| normalize_host(existing) != normalized);
+        settings.validate()?;
+        if list_kind == "bypass" && self.inner.sys_proxy_enabled.load(Ordering::Relaxed) {
+            let _sys_guard = self.inner.sys_proxy_lock.lock().await;
+            self.sync_active_os_proxy_bypass(&settings).await?;
+        }
         self.inner.store.save_settings(&settings).await?;
         if let Ok(mut w) = self.inner.shared.settings.write() {
             *w = settings.clone();
@@ -928,19 +1384,314 @@ impl CaptureManager {
         self.inner.store.get_entry_detail(id).await
     }
 
+    async fn flush_ingest(&self, drop_pending_ipc: bool) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .inner
+            .ingest_flush_tx
+            .send(IngestFlushRequest {
+                drop_pending_ipc,
+                ack: ack_tx,
+                resume: None,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = tokio::time::timeout(INGEST_FLUSH_TIMEOUT, ack_rx).await;
+    }
+
+    async fn flush_ingest_and_pause(&self, drop_pending_ipc: bool) -> Option<oneshot::Sender<()>> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        if self
+            .inner
+            .ingest_flush_tx
+            .send(IngestFlushRequest {
+                drop_pending_ipc,
+                ack: ack_tx,
+                resume: Some(resume_rx),
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let _ = tokio::time::timeout(INGEST_FLUSH_TIMEOUT, ack_rx).await;
+        Some(resume_tx)
+    }
+
+    fn sync_undo_status_cache(&self, cache: CaptureUndoStatusCache) {
+        if let Ok(mut w) = self.inner.undo_status_cache.write() {
+            *w = cache;
+        }
+    }
+
     pub async fn delete_entries(&self, ids: Vec<String>) -> Result<u64, DesktopHostError> {
-        self.inner.store.delete_entries(&ids).await
+        let mut undo = self.inner.undo_stack.lock().await;
+        self.flush_ingest(false).await;
+        let captured = self.inner.store.delete_entries_returning(&ids).await?;
+        let removed = captured.len() as u64;
+        if !captured.is_empty() {
+            undo.push(CaptureUndoActionKind::DeleteEntries, None, captured);
+            self.sync_undo_status_cache(undo.status_cache());
+        }
+        if let Ok(total) = self.inner.store.count_entries().await {
+            self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        }
+        drop(undo);
+        self.broadcast_status_and_sync_shell();
+        Ok(removed)
     }
 
     pub async fn delete_entries_by_host(&self, host: &str) -> Result<u64, DesktopHostError> {
-        self.inner.store.delete_entries_by_host(host).await
+        let trimmed = host.trim();
+        let mut undo = self.inner.undo_stack.lock().await;
+        self.flush_ingest(false).await;
+        let (removed, captured) = self
+            .inner
+            .store
+            .delete_entries_by_host_returning(trimmed, CAPTURE_UNDO_SINGLE_STEP_MAX_BYTES)
+            .await?;
+        if !captured.is_empty() {
+            undo.push(
+                CaptureUndoActionKind::DeleteByHost,
+                Some(trimmed.to_string()),
+                captured,
+            );
+            self.sync_undo_status_cache(undo.status_cache());
+        }
+        if let Ok(total) = self.inner.store.count_entries().await {
+            self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        }
+        drop(undo);
+        self.broadcast_status_and_sync_shell();
+        Ok(removed)
+    }
+
+    pub async fn delete_entries_by_app(&self, app_id: &str) -> Result<u64, DesktopHostError> {
+        let trimmed = app_id.trim();
+        let mut undo = self.inner.undo_stack.lock().await;
+        self.flush_ingest(false).await;
+        let (removed, captured) = self
+            .inner
+            .store
+            .delete_entries_by_app_returning(trimmed, CAPTURE_UNDO_SINGLE_STEP_MAX_BYTES)
+            .await?;
+        if !captured.is_empty() {
+            undo.push(
+                CaptureUndoActionKind::DeleteByApp,
+                Some(trimmed.to_string()),
+                captured,
+            );
+            self.sync_undo_status_cache(undo.status_cache());
+        }
+        if let Ok(total) = self.inner.store.count_entries().await {
+            self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        }
+        drop(undo);
+        self.broadcast_status_and_sync_shell();
+        Ok(removed)
     }
 
     pub async fn clear_entries(&self) -> Result<u64, DesktopHostError> {
-        let removed = self.inner.store.clear_entries().await?;
-        self.inner.shared.total_captured.store(0, Ordering::Relaxed);
+        let mut undo = self.inner.undo_stack.lock().await;
+        let _ingest_pause = self.flush_ingest_and_pause(true).await;
+        let old_seq = self.inner.shared.next_seq_no.swap(0, Ordering::SeqCst);
+        let (removed, captured) = match self
+            .inner
+            .store
+            .clear_entries_returning(CAPTURE_UNDO_SINGLE_STEP_MAX_BYTES)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                self.inner
+                    .shared
+                    .next_seq_no
+                    .fetch_max(old_seq, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
+        let max_captured_seq = captured
+            .iter()
+            .map(|r| r.detail.summary.seq_no)
+            .max()
+            .unwrap_or(0);
+        let reset_from_seq = old_seq.max(max_captured_seq).max(undo.max_past_seq());
+        if !captured.is_empty() {
+            undo.push_with_reset(
+                CaptureUndoActionKind::ClearAll,
+                None,
+                captured,
+                reset_from_seq,
+            );
+            self.sync_undo_status_cache(undo.status_cache());
+        } else if old_seq > 0 {
+            undo.mark_latest_reset_from(reset_from_seq);
+        }
+        drop(_ingest_pause);
+        let total = self.inner.store.count_entries().await.unwrap_or(0);
+        self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        drop(undo);
         self.broadcast_status_and_sync_shell();
         Ok(removed)
+    }
+
+    /// Restores the most recently deleted/cleared capture entries without FIFO-trimming newer rows.
+    pub async fn undo_entries(&self) -> Result<CaptureUndoResult, DesktopHostError> {
+        let mut undo = self.inner.undo_stack.lock().await;
+        let Some(step) = undo.past.pop_back() else {
+            let cache = undo.status_cache();
+            let total = self.inner.shared.total_captured.load(Ordering::Relaxed);
+            return Ok(CaptureUndoResult {
+                performed: false,
+                step_id: None,
+                action_kind: None,
+                affected_count: 0,
+                host: None,
+                entries: Vec::new(),
+                total_captured: total,
+                can_undo: cache.can_undo,
+                can_redo: cache.can_redo,
+                next_undo: cache.next_undo,
+                next_redo: cache.next_redo,
+            });
+        };
+        undo.total_past_bytes = undo.total_past_bytes.saturating_sub(step.approx_bytes);
+
+        let restore_res = if step.reset_from_seq > 0 {
+            let delta = step.reset_from_seq;
+            let db_max = self.inner.store.max_seq_no().await.unwrap_or(0);
+            self.inner
+                .shared
+                .next_seq_no
+                .fetch_max(db_max, Ordering::SeqCst);
+            let prev_seq = self.inner.shared.next_seq_no.fetch_add(delta, Ordering::SeqCst);
+            let _ingest_pause = self.flush_ingest_and_pause(false).await;
+            let res = self
+                .inner
+                .store
+                .restore_entries_batch_shifting(&step.records, prev_seq, delta)
+                .await;
+            drop(_ingest_pause);
+            res
+        } else {
+            self.flush_ingest(false).await;
+            let res = self.inner.store.restore_entries_batch(&step.records).await;
+            if res.is_ok() {
+                self.inner
+                    .shared
+                    .next_seq_no
+                    .fetch_max(step.max_seq, Ordering::SeqCst);
+            }
+            res
+        };
+
+        if let Err(err) = restore_res {
+            undo.total_past_bytes = undo.total_past_bytes.saturating_add(step.approx_bytes);
+            undo.past.push_back(step);
+            return Err(err);
+        }
+
+        let meta = step.meta();
+        undo.future.push(step);
+        let cache = undo.status_cache();
+        self.sync_undo_status_cache(cache.clone());
+        let total = self.inner.store.count_entries().await.unwrap_or(0);
+        self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        let limit = self.get_settings().memory_window_limit;
+        let entries = self
+            .inner
+            .store
+            .list_entries(&CaptureListFilter {
+                limit: Some(limit),
+                ..Default::default()
+            })
+            .await?;
+        drop(undo);
+        self.broadcast_status_and_sync_shell();
+
+        Ok(CaptureUndoResult {
+            performed: true,
+            step_id: Some(meta.step_id),
+            action_kind: Some(meta.action_kind),
+            affected_count: meta.affected_count,
+            host: meta.host,
+            entries,
+            total_captured: total,
+            can_undo: cache.can_undo,
+            can_redo: cache.can_redo,
+            next_undo: cache.next_undo,
+            next_redo: cache.next_redo,
+        })
+    }
+
+    /// Re-applies the most recently undone capture deletion using only its original entry IDs.
+    pub async fn redo_entries(&self) -> Result<CaptureUndoResult, DesktopHostError> {
+        let mut undo = self.inner.undo_stack.lock().await;
+        self.flush_ingest(false).await;
+        let Some(mut step) = undo.future.pop() else {
+            let cache = undo.status_cache();
+            let total = self.inner.shared.total_captured.load(Ordering::Relaxed);
+            return Ok(CaptureUndoResult {
+                performed: false,
+                step_id: None,
+                action_kind: None,
+                affected_count: 0,
+                host: None,
+                entries: Vec::new(),
+                total_captured: total,
+                can_undo: cache.can_undo,
+                can_redo: cache.can_redo,
+                next_undo: cache.next_undo,
+                next_redo: cache.next_redo,
+            });
+        };
+
+        let ids: Vec<String> = step.records.iter().map(|r| r.detail.summary.id.clone()).collect();
+        if let Err(err) = self.inner.store.delete_entries(&ids).await {
+            undo.future.push(step);
+            return Err(err);
+        }
+
+        let total = self.inner.store.count_entries().await.unwrap_or(0);
+        if total == 0 && step.action_kind == CaptureUndoActionKind::ClearAll {
+            let old_seq = self.inner.shared.next_seq_no.swap(0, Ordering::SeqCst);
+            step.reset_from_seq = old_seq.max(step.max_seq).max(undo.max_past_seq());
+        } else {
+            step.reset_from_seq = 0;
+        }
+        let meta = step.meta();
+        undo.total_past_bytes = undo.total_past_bytes.saturating_add(step.approx_bytes);
+        undo.past.push_back(step);
+        let cache = undo.status_cache();
+        self.sync_undo_status_cache(cache.clone());
+        self.inner.shared.total_captured.store(total, Ordering::Relaxed);
+        let limit = self.get_settings().memory_window_limit;
+        let entries = self
+            .inner
+            .store
+            .list_entries(&CaptureListFilter {
+                limit: Some(limit),
+                ..Default::default()
+            })
+            .await?;
+        drop(undo);
+        self.broadcast_status_and_sync_shell();
+
+        Ok(CaptureUndoResult {
+            performed: true,
+            step_id: Some(meta.step_id),
+            action_kind: Some(meta.action_kind),
+            affected_count: meta.affected_count,
+            host: meta.host,
+            entries,
+            total_captured: total,
+            can_undo: cache.can_undo,
+            can_redo: cache.can_redo,
+            next_undo: cache.next_undo,
+            next_redo: cache.next_redo,
+        })
     }
 
     pub async fn replay_entry(
@@ -953,6 +1704,7 @@ impl CaptureManager {
         let capture_proxy_url = (bound_port > 0)
             .then(|| format!("http://{}:{bound_port}", local_proxy_host(&settings.bind_host)));
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
+        let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
         let shared = Arc::clone(&self.inner.shared);
 
         let (detail, record) = replay_single_entry(
@@ -960,20 +1712,25 @@ impl CaptureManager {
             &settings,
             capture_proxy_url.as_deref(),
             upstream_proxy_url.as_deref(),
+            ca_pem.as_deref(),
+            Some(&self.inner.shared.vault),
             entry_id,
             skip_breakpoints,
-            move || shared.next_seq_no.fetch_add(1, Ordering::Relaxed) + 1,
+            move || shared.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1,
         )
         .await?;
 
-        let _ = self
-            .inner
+        self.inner
             .store
             .insert_entries_batch(std::slice::from_ref(&record), settings.sqlite_max_entries)
-            .await;
+            .await?;
+        if let Ok(count) = self.inner.store.count_entries().await {
+            self.inner.shared.total_captured.store(count, Ordering::Relaxed);
+        }
         if let Some(app) = &self.inner.app {
             let _ = app.emit(EVENT_CAPTURE_ENTRY_BATCH, &vec![detail.summary.clone()]);
         }
+        self.broadcast_status_and_sync_shell();
         Ok(detail)
     }
 
@@ -986,6 +1743,8 @@ impl CaptureManager {
         let capture_proxy_url = (bound_port > 0)
             .then(|| format!("http://{}:{bound_port}", local_proxy_host(&settings.bind_host)));
         let upstream_proxy_url = self.inner.shared.active_upstream_proxy();
+        let ca_pem = self.inner.shared.ca.root_cert_pem().ok();
+        let vault = Some(self.inner.shared.vault.clone());
 
         let shared_seq = Arc::clone(&self.inner.shared);
         let shared_emit = Arc::clone(&self.inner.shared);
@@ -994,10 +1753,17 @@ impl CaptureManager {
             settings,
             capture_proxy_url,
             upstream_proxy_url,
+            ca_pem,
+            vault,
             req,
-            Arc::new(move || shared_seq.next_seq_no.fetch_add(1, Ordering::Relaxed) + 1),
-            Arc::new(move |rec| {
-                let _ = shared_emit.record_tx.try_send(rec);
+            Arc::new(move || shared_seq.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1),
+            Arc::new(move |rec| match shared_emit.record_tx.try_send(rec) {
+                Ok(()) => {
+                    shared_emit.total_captured.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    shared_emit.dropped_samples.fetch_add(1, Ordering::Relaxed);
+                }
             }),
         )
         .await?;
@@ -1020,13 +1786,24 @@ impl CaptureManager {
         &self,
         har_json: &str,
     ) -> Result<Vec<CaptureEntrySummary>, DesktopHostError> {
+        self.flush_ingest(false).await;
         let max_rows = self.get_settings().sqlite_max_entries;
         let summaries = self.inner.store.import_har(har_json, max_rows).await?;
+        if let Some(max_imported_seq) = summaries.iter().map(|s| s.seq_no).max() {
+            self.inner
+                .shared
+                .next_seq_no
+                .fetch_max(max_imported_seq, Ordering::SeqCst);
+        }
+        if let Ok(count) = self.inner.store.count_entries().await {
+            self.inner.shared.total_captured.store(count, Ordering::Relaxed);
+        }
         if let Some(app) = &self.inner.app {
             if !summaries.is_empty() {
                 let _ = app.emit(EVENT_CAPTURE_ENTRY_BATCH, &summaries);
             }
         }
+        self.broadcast_status_and_sync_shell();
         Ok(summaries)
     }
 
@@ -1058,7 +1835,7 @@ impl CaptureManager {
             )
         })?;
 
-        let mut cmd = std::process::Command::new(&binary_path);
+        let mut cmd = crate::process_util::background_std_command(&binary_path);
         cmd.args([
             format!("--proxy-server={proxy_url}"),
             format!("--ignore-certificate-errors-spki-list={spki}"),
@@ -1115,7 +1892,7 @@ impl CaptureManager {
             let script_path = capture_root.join("simmock-proxy-shell.command");
             let script_content = build_proxy_terminal_script(&proxy_url, no_proxy);
             write_executable_script(&script_path, &script_content)?;
-            std::process::Command::new("open")
+            crate::process_util::background_std_command("open")
                 .args(["-a", "Terminal"])
                 .arg(&script_path)
                 .stdin(std::process::Stdio::null())
@@ -1136,8 +1913,8 @@ impl CaptureManager {
             let cmd_line = format!(
                 "set HTTP_PROXY={proxy_url}&& set HTTPS_PROXY={proxy_url}&& set ALL_PROXY={proxy_url}&& set NO_PROXY={no_proxy}&& echo SimMock Capture Proxy Terminal -^> {proxy_url}"
             );
-            std::process::Command::new("cmd")
-                .args(["/C", "start", "cmd", "/K", &cmd_line])
+            crate::process_util::background_std_command("cmd")
+                .args(["/C", "start", "SimMock Proxy Terminal", "cmd", "/K", &cmd_line])
                 .spawn()
                 .map_err(|err| {
                     DesktopHostError::new(
@@ -1167,7 +1944,7 @@ impl CaptureManager {
                 ("gnome-terminal", vec!["--", script_str.as_str()]),
                 ("konsole", vec!["-e", script_str.as_str()]),
             ] {
-                if std::process::Command::new(term).args(&args).spawn().is_ok() {
+                if crate::process_util::background_std_command(term).args(&args).spawn().is_ok() {
                     return Ok(term.to_string());
                 }
             }
@@ -1230,8 +2007,15 @@ impl CaptureManager {
                 .store(false, Ordering::SeqCst);
         }
 
+        {
+            let mut undo = self.inner.undo_stack.lock().await;
+            undo.clear();
+            self.sync_undo_status_cache(undo.status_cache());
+        }
+
         if self.get_settings().clear_on_exit {
             let _ = self.inner.store.clear_entries().await;
+            self.inner.shared.next_seq_no.store(0, Ordering::SeqCst);
         }
     }
 
@@ -1291,9 +2075,73 @@ impl CaptureManager {
 
         if let Some(tray) = app.try_state::<TrayState>() {
             let locale = tray.current_locale();
-            tray.sync_capture_status(Some(app), tray_summary);
-            let _ = crate::menu::apply_app_menu_with_capture(app, locale, menu_state);
+            let next_key = (locale, menu_state, tray_summary);
+            let changed = match self.inner.last_shell_sync.lock() {
+                Ok(mut guard) => {
+                    if guard.as_ref() == Some(&next_key) {
+                        false
+                    } else {
+                        *guard = Some(next_key);
+                        true
+                    }
+                }
+                Err(_) => true,
+            };
+            if changed {
+                tray.sync_capture_status(Some(app), tray_summary);
+                let _ = crate::menu::apply_app_menu_with_capture(app, locale, menu_state);
+            }
         }
+    }
+}
+
+async fn flush_ingest_pending(
+    store: &CaptureStore,
+    shared: &Arc<ProxySharedContext>,
+    app: Option<&AppHandle>,
+    pending: &mut Vec<CaptureEntryRecord>,
+    emit_ipc: bool,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let max_rows = shared.snapshot_settings().sqlite_max_entries;
+    match store.insert_entries_batch(pending, max_rows).await {
+        Ok(()) => {
+            if emit_ipc {
+                if let Some(handle) = app {
+                    for chunk in pending.chunks(IPC_FLUSH_BATCH_SIZE) {
+                        let summaries: Vec<CaptureEntrySummary> =
+                            chunk.iter().map(|r| r.detail.summary.clone()).collect();
+                        let _ = handle.emit(EVENT_CAPTURE_ENTRY_BATCH, &summaries);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("[simmock-capture] failed to persist batch: {}", err.message_en);
+            shared
+                .dropped_samples
+                .fetch_add(pending.len() as u64, Ordering::Relaxed);
+        }
+    }
+    pending.clear();
+}
+
+async fn probe_proxy_url_tcp(proxy_url: &str, timeout: Duration) -> Result<(), String> {
+    let parsed = url::Url::parse(proxy_url)
+        .map_err(|e| format!("Invalid upstream proxy URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Upstream proxy URL is missing host".to_string())?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(8080);
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host.as_str(), port))).await
+    {
+        Ok(Ok(_stream)) => Ok(()),
+        Ok(Err(err)) => Err(format!("TCP connect failed for {host}:{port}: {err}")),
+        Err(_) => Err(format!("TCP connect timed out for {host}:{port}")),
     }
 }
 
@@ -1302,15 +2150,13 @@ fn spawn_ingest_worker(
     shared: Arc<ProxySharedContext>,
     app: Option<AppHandle>,
     mut rx: mpsc::Receiver<CaptureEntryRecord>,
+    mut flush_rx: mpsc::UnboundedReceiver<IngestFlushRequest>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut db_buf: Vec<CaptureEntryRecord> = Vec::with_capacity(DB_FLUSH_BATCH_SIZE);
-        let mut ipc_buf: Vec<CaptureEntrySummary> = Vec::with_capacity(IPC_FLUSH_BATCH_SIZE);
-        let mut db_tick = tokio::time::interval(DB_FLUSH_INTERVAL);
-        let mut ipc_tick = tokio::time::interval(IPC_FLUSH_INTERVAL);
-        db_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ipc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending: Vec<CaptureEntryRecord> = Vec::with_capacity(DB_FLUSH_BATCH_SIZE);
+        let mut flush_tick = tokio::time::interval(IPC_FLUSH_INTERVAL);
+        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -1318,55 +2164,80 @@ fn spawn_ingest_worker(
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         while let Ok(rec) = rx.try_recv() {
-                            db_buf.push(rec);
+                            pending.push(rec);
                         }
-                        if !db_buf.is_empty() {
-                            let max_rows = shared.snapshot_settings().sqlite_max_entries;
-                            if let Err(err) = store.insert_entries_batch(&db_buf, max_rows).await {
-                                eprintln!("[simmock-capture] failed to persist batch: {}", err.message_en);
-                            }
-                            db_buf.clear();
-                        }
+                        flush_ingest_pending(&store, &shared, app.as_ref(), &mut pending, false).await;
                         break;
+                    }
+                }
+                maybe_flush = flush_rx.recv() => {
+                    if let Some(req) = maybe_flush {
+                        while let Ok(rec) = rx.try_recv() {
+                            pending.push(rec);
+                        }
+                        flush_ingest_pending(
+                            &store,
+                            &shared,
+                            app.as_ref(),
+                            &mut pending,
+                            !req.drop_pending_ipc,
+                        )
+                        .await;
+                        let _ = req.ack.send(());
+                        if let Some(mut resume_rx) = req.resume {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    changed = shutdown_rx.changed() => {
+                                        if changed.is_err() || *shutdown_rx.borrow() {
+                                            while let Ok(rec) = rx.try_recv() {
+                                                pending.push(rec);
+                                            }
+                                            flush_ingest_pending(
+                                                &store,
+                                                &shared,
+                                                app.as_ref(),
+                                                &mut pending,
+                                                false,
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
+                                    _ = &mut resume_rx => break,
+                                }
+                            }
+                        }
                     }
                 }
                 maybe_rec = rx.recv() => {
                     match maybe_rec {
                         Some(rec) => {
-                            ipc_buf.push(rec.detail.summary.clone());
-                            db_buf.push(rec);
-                            if db_buf.len() >= DB_FLUSH_BATCH_SIZE {
-                                let max_rows = shared.snapshot_settings().sqlite_max_entries;
-                                if let Err(err) = store.insert_entries_batch(&db_buf, max_rows).await {
-                                    eprintln!("[simmock-capture] failed to persist batch: {}", err.message_en);
-                                }
-                                db_buf.clear();
-                            }
-                            if ipc_buf.len() >= IPC_FLUSH_BATCH_SIZE {
-                                if let Some(handle) = &app {
-                                    let _ = handle.emit(EVENT_CAPTURE_ENTRY_BATCH, &ipc_buf);
-                                }
-                                ipc_buf.clear();
+                            pending.push(rec);
+                            if pending.len() >= DB_FLUSH_BATCH_SIZE {
+                                flush_ingest_pending(
+                                    &store,
+                                    &shared,
+                                    app.as_ref(),
+                                    &mut pending,
+                                    true,
+                                )
+                                .await;
                             }
                         }
                         None => break,
                     }
                 }
-                _ = db_tick.tick() => {
-                    if !db_buf.is_empty() {
-                        let max_rows = shared.snapshot_settings().sqlite_max_entries;
-                        if let Err(err) = store.insert_entries_batch(&db_buf, max_rows).await {
-                            eprintln!("[simmock-capture] failed to persist batch: {}", err.message_en);
-                        }
-                        db_buf.clear();
-                    }
-                }
-                _ = ipc_tick.tick() => {
-                    if !ipc_buf.is_empty() {
-                        if let Some(handle) = &app {
-                            let _ = handle.emit(EVENT_CAPTURE_ENTRY_BATCH, &ipc_buf);
-                        }
-                        ipc_buf.clear();
+                _ = flush_tick.tick() => {
+                    if !pending.is_empty() {
+                        flush_ingest_pending(
+                            &store,
+                            &shared,
+                            app.as_ref(),
+                            &mut pending,
+                            true,
+                        )
+                        .await;
                     }
                 }
             }
@@ -1483,19 +2354,26 @@ fn detect_capture_browser() -> Option<(String, String)> {
 }
 
 #[cfg(unix)]
+fn shell_single_quote(val: &str) -> String {
+    format!("'{}'", val.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
 fn build_proxy_terminal_script(proxy_url: &str, no_proxy: &str) -> String {
+    let q_proxy = shell_single_quote(proxy_url);
+    let q_no_proxy = shell_single_quote(no_proxy);
     format!(
-        "#!/bin/zsh\n\
-export HTTP_PROXY=\"{proxy_url}\"\n\
-export HTTPS_PROXY=\"{proxy_url}\"\n\
-export ALL_PROXY=\"{proxy_url}\"\n\
-export http_proxy=\"{proxy_url}\"\n\
-export https_proxy=\"{proxy_url}\"\n\
-export NO_PROXY=\"{no_proxy}\"\n\
-export no_proxy=\"{no_proxy}\"\n\
-echo \"SimMock Capture Proxy Terminal -> {proxy_url}\"\n\
-echo \"NO_PROXY={no_proxy}\"\n\
-exec \"${{SHELL:-/bin/zsh}}\" -l\n"
+        "#!/bin/sh\n\
+export HTTP_PROXY={q_proxy}\n\
+export HTTPS_PROXY={q_proxy}\n\
+export ALL_PROXY={q_proxy}\n\
+export http_proxy={q_proxy}\n\
+export https_proxy={q_proxy}\n\
+export NO_PROXY={q_no_proxy}\n\
+export no_proxy={q_no_proxy}\n\
+printf 'SimMock Capture Proxy Terminal -> %s\\n' {q_proxy}\n\
+printf 'NO_PROXY=%s\\n' {q_no_proxy}\n\
+exec \"${{SHELL:-/bin/sh}}\" -l\n"
     )
 }
 
@@ -1703,6 +2581,10 @@ mod tests {
                 bypass_domains: vec!["*.local".to_string()],
             }],
             auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         };
         let backend = Arc::new(FakeOsBackend::new(initial_os));
         let mgr = CaptureManager::new(
@@ -2086,8 +2968,14 @@ mod tests {
                 .await
                 .unwrap()
         });
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let p_loop = mgr.list_pending_intercepts();
+        let mut p_loop = Vec::new();
+        for _ in 0..40 {
+            p_loop = mgr.list_pending_intercepts();
+            if !p_loop.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
         assert_eq!(p_loop.len(), 1);
         mgr.resolve_intercept(
             &p_loop[0].intercept_id,
@@ -2248,6 +3136,10 @@ mod tests {
                 bypass_domains: vec!["*.local".to_string()],
             }],
             auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         };
         let backend = Arc::new(FakeOsBackend::new(initial_os));
         let mgr = CaptureManager::new(
@@ -2416,10 +3308,11 @@ mod tests {
         #[cfg(unix)]
         {
             let script = build_proxy_terminal_script("http://127.0.0.1:8888", "localhost,127.0.0.1,::1");
-            assert!(script.contains("export HTTP_PROXY=\"http://127.0.0.1:8888\""));
-            assert!(script.contains("export HTTPS_PROXY=\"http://127.0.0.1:8888\""));
-            assert!(script.contains("export NO_PROXY=\"localhost,127.0.0.1,::1\""));
-            assert!(script.contains("exec \"${SHELL:-/bin/zsh}\" -l"));
+            assert!(script.starts_with("#!/bin/sh\n"));
+            assert!(script.contains("export HTTP_PROXY='http://127.0.0.1:8888'"));
+            assert!(script.contains("export HTTPS_PROXY='http://127.0.0.1:8888'"));
+            assert!(script.contains("export NO_PROXY='localhost,127.0.0.1,::1'"));
+            assert!(script.contains("exec \"${SHELL:-/bin/sh}\" -l"));
         }
     }
 
@@ -2776,6 +3669,702 @@ mod tests {
         let lan = mgr.get_lan_info();
         assert_eq!(lan.port, proxy_port);
         assert!(lan.cert_download_url.ends_with("/ca.crt"));
+
+        mgr.shutdown().await;
+    }
+
+    fn make_manager_test_record(id: &str, seq_no: i64, host: &str, payload: &[u8]) -> CaptureEntryRecord {
+        use crate::capture::types::{CaptureTiming, TlsCaptureState};
+        CaptureEntryRecord {
+            detail: CaptureEntryDetail {
+                summary: CaptureEntrySummary {
+                    id: id.to_string(),
+                    seq_no,
+                    scheme: "https".to_string(),
+                    host: host.to_string(),
+                    port: 443,
+                    method: "POST".to_string(),
+                    path: format!("/p/{seq_no}"),
+                    query_string: String::new(),
+                    status_code: Some(200),
+                    content_type: "application/octet-stream".to_string(),
+                    resource_type: "bin".to_string(),
+                    tls_state: TlsCaptureState::MitmDecrypted,
+                    is_replay: false,
+                    intercepted_phase: None,
+                    error_code: None,
+                    request_size: payload.len() as u64,
+                    response_size: payload.len() as u64,
+                    duration_ms: 10.0,
+                    started_at_ms: 1_760_000_000_000 + seq_no,
+                    req_truncated: false,
+                    resp_truncated: false,
+                    is_binary: true,
+                    matched_rule: None,
+                    ws_frame_count: 0,
+                    client_app_id: None,
+                    client_app_name: None,
+                    client_pid: None,
+                    client_app_kind: crate::capture::types::ClientAppKind::Unknown,
+                },
+                reason: "OK".to_string(),
+                protocol: "HTTP/1.1".to_string(),
+                client_addr: "127.0.0.1:12345".to_string(),
+                remote_ip: "93.184.216.34".to_string(),
+                upstream_proxy_used: None,
+                timing: CaptureTiming::default(),
+                request_headers: Default::default(),
+                response_headers: Default::default(),
+                request_body_preview: String::new(),
+                response_body_preview: String::new(),
+                request_body_is_base64: true,
+                response_body_is_base64: true,
+                error_message: None,
+                ws_frames: Vec::new(),
+            },
+            request_body_blob: payload.to_vec(),
+            response_body_blob: payload.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_redo_clear_delete_host_and_preserve_new_traffic() {
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+        let initial = vec![
+            make_manager_test_record("u1", 1, "a.example.com", &[0, 1, 2, 255]),
+            make_manager_test_record("u2", 2, "b.example.com", b"hello"),
+            make_manager_test_record("u3", 3, "a.example.com", b"world"),
+        ];
+        mgr.inner.store.insert_entries_batch(&initial, 100).await.unwrap();
+
+        // Clear all -> undo -> new traffic arrives -> redo keeps new traffic.
+        assert_eq!(mgr.clear_entries().await.unwrap(), 3);
+        let st = mgr.get_status();
+        assert_eq!(st.total_captured, 0);
+        assert!(st.can_undo);
+        assert!(!st.can_redo);
+        assert_eq!(st.next_undo.as_ref().unwrap().action_kind, CaptureUndoActionKind::ClearAll);
+        assert_eq!(st.next_undo.as_ref().unwrap().affected_count, 3);
+        let clear_step_id = st.next_undo.as_ref().unwrap().step_id;
+        assert!(clear_step_id > 0);
+
+        // Clearing an empty list must NOT clobber existing undo/redo stacks.
+        assert_eq!(mgr.clear_entries().await.unwrap(), 0);
+        assert!(mgr.get_status().can_undo);
+        assert_eq!(mgr.get_status().next_undo.as_ref().unwrap().affected_count, 3);
+        assert_eq!(mgr.get_status().next_undo.as_ref().unwrap().step_id, clear_step_id);
+
+        let undone = mgr.undo_entries().await.unwrap();
+        assert!(undone.performed);
+        assert_eq!(undone.step_id, Some(clear_step_id));
+        assert_eq!(undone.action_kind, Some(CaptureUndoActionKind::ClearAll));
+        assert_eq!(undone.affected_count, 3);
+        assert_eq!(undone.total_captured, 3);
+        assert!(!undone.can_undo);
+        assert!(undone.can_redo);
+        let restored_u1 = mgr.inner.store.get_entry_record("u1").await.unwrap().unwrap();
+        assert_eq!(restored_u1.response_body_blob, vec![0, 1, 2, 255]);
+
+        // New entry captured after undo must survive redo.
+        let newer = make_manager_test_record("u4", 4, "c.example.com", b"new");
+        mgr.inner.store.insert_entries_batch(&[newer], 100).await.unwrap();
+        let redone = mgr.redo_entries().await.unwrap();
+        assert!(redone.performed);
+        assert_eq!(redone.step_id, Some(clear_step_id));
+        assert_eq!(redone.total_captured, 1);
+        assert_eq!(redone.entries.len(), 1);
+        assert_eq!(redone.entries[0].id, "u4");
+        assert!(redone.can_undo);
+        assert!(!redone.can_redo);
+
+        // Multi-step deleteEntries + deleteEntriesByHost undo/redo.
+        let extra = vec![
+            make_manager_test_record("d1", 5, "dup.test", b"x"),
+            make_manager_test_record("d2", 6, "dup.test", b"y"),
+        ];
+        mgr.inner.store.insert_entries_batch(&extra, 100).await.unwrap();
+        assert_eq!(mgr.delete_entries(vec!["u4".to_string()]).await.unwrap(), 1);
+        assert_eq!(mgr.delete_entries_by_host("dup.test").await.unwrap(), 2);
+        assert_eq!(mgr.get_status().total_captured, 0);
+
+        let u_host = mgr.undo_entries().await.unwrap();
+        assert_eq!(u_host.action_kind, Some(CaptureUndoActionKind::DeleteByHost));
+        assert_eq!(u_host.host.as_deref(), Some("dup.test"));
+        assert_eq!(u_host.entries.len(), 2);
+
+        let u_single = mgr.undo_entries().await.unwrap();
+        assert_eq!(u_single.action_kind, Some(CaptureUndoActionKind::DeleteEntries));
+        assert_eq!(u_single.entries.len(), 3);
+
+        // deleteEntriesByApp + undo/redo roundtrip.
+        let mut app_rec = make_manager_test_record("app-1", 7, "app.test", b"z");
+        app_rec.detail.summary.client_app_id = Some("com.example.App".to_string());
+        app_rec.detail.summary.client_app_name = Some("Example App".to_string());
+        app_rec.detail.summary.client_app_kind = crate::capture::types::ClientAppKind::LocalApp;
+        mgr.inner.store.insert_entries_batch(&[app_rec], 100).await.unwrap();
+        assert_eq!(mgr.delete_entries_by_app("com.example.app").await.unwrap(), 1);
+        let u_app = mgr.undo_entries().await.unwrap();
+        assert!(u_app.performed);
+        assert_eq!(u_app.action_kind, Some(CaptureUndoActionKind::DeleteByApp));
+        assert_eq!(u_app.host.as_deref(), Some("com.example.app"));
+        assert_eq!(mgr.redo_entries().await.unwrap().action_kind, Some(CaptureUndoActionKind::DeleteByApp));
+
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn undo_stack_enforces_step_and_byte_limits_keeping_newest() {
+        let mut stack = CaptureUndoStack::default();
+        // Enforce step cap = 3 while keeping newest entries.
+        for i in 1..=5 {
+            stack.push_with_limits(
+                CaptureUndoActionKind::DeleteEntries,
+                None,
+                vec![make_manager_test_record(&format!("s{i}"), i, "example.com", b"a")],
+                3,
+                10 * 1024 * 1024,
+                10 * 1024 * 1024,
+            );
+        }
+        assert_eq!(stack.past.len(), 3);
+        assert_eq!(stack.past.front().unwrap().records[0].detail.summary.id, "s3");
+        assert_eq!(stack.past.back().unwrap().records[0].detail.summary.id, "s5");
+
+        // Byte cap evicts older steps but always retains the single newest step.
+        let mut byte_stack = CaptureUndoStack::default();
+        byte_stack.push_with_limits(
+            CaptureUndoActionKind::ClearAll,
+            None,
+            vec![make_manager_test_record("b1", 1, "example.com", &vec![1u8; 4096])],
+            20,
+            6000,
+            100_000,
+        );
+        byte_stack.push_with_limits(
+            CaptureUndoActionKind::ClearAll,
+            None,
+            vec![make_manager_test_record("b2", 2, "example.com", &vec![2u8; 8192])],
+            20,
+            6000,
+            100_000,
+        );
+        assert_eq!(byte_stack.past.len(), 1);
+        assert_eq!(byte_stack.past.back().unwrap().records[0].detail.summary.id, "b2");
+
+        // Single-step cap truncates oldest records while preserving at least 1 newest record.
+        let mut single_stack = CaptureUndoStack::default();
+        single_stack.push_with_limits(
+            CaptureUndoActionKind::ClearAll,
+            None,
+            vec![
+                make_manager_test_record("c3", 3, "example.com", &vec![3u8; 2048]),
+                make_manager_test_record("c2", 2, "example.com", &vec![2u8; 2048]),
+                make_manager_test_record("c1", 1, "example.com", &vec![1u8; 2048]),
+            ],
+            20,
+            100_000,
+            3500,
+        );
+        assert_eq!(single_stack.past.back().unwrap().records.len(), 1);
+        assert_eq!(single_stack.past.back().unwrap().records[0].detail.summary.id, "c3");
+    }
+
+    #[tokio::test]
+    async fn set_system_proxy_is_idempotent_and_reuses_stale_original_snapshot() {
+        let (_dir, mgr, os, _ca) = build_test_manager().await;
+        // Simulate an already-active real user proxy on 127.0.0.1:7890.
+        let original_state = SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![NetworkServiceProxyState {
+                name: "Wi-Fi".to_string(),
+                http_enabled: true,
+                http_host: "127.0.0.1".to_string(),
+                http_port: 7890,
+                https_enabled: true,
+                https_host: "127.0.0.1".to_string(),
+                https_port: 7890,
+                bypass_domains: vec!["localhost".to_string()],
+            }],
+            auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+        };
+        let mut settings = mgr.get_settings();
+        settings.port = 18888;
+        mgr.update_settings(settings).await.unwrap();
+        mgr.start().await.unwrap();
+
+        // Seed a stale snapshot representing the true pre-crash proxy (7890) while the OS
+        // currently looks taken-over (18888).
+        let stale_snap = SysProxySnapshot {
+            id: "stale-1".to_string(),
+            platform: "macos".to_string(),
+            service_or_scope: "Wi-Fi".to_string(),
+            original_state_json: serde_json::to_string(&original_state).unwrap(),
+            captured_port: 18888,
+            upstream_proxy_url: Some("http://127.0.0.1:7890".to_string()),
+            active: true,
+            created_at_utc: Utc::now().to_rfc3339(),
+        };
+        mgr.inner.store.save_proxy_snapshot(&stale_snap).await.unwrap();
+        *mgr.inner.stale_snapshot.write().unwrap() = Some(stale_snap);
+        *os.state.lock().unwrap() = SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![NetworkServiceProxyState {
+                name: "Wi-Fi".to_string(),
+                http_enabled: true,
+                http_host: "127.0.0.1".to_string(),
+                http_port: 18888,
+                https_enabled: true,
+                https_host: "127.0.0.1".to_string(),
+                https_port: 18888,
+                bypass_domains: vec!["localhost".to_string()],
+            }],
+            auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+        };
+
+        // Calling set_system_proxy(true) twice must reuse stale original (7890) and be idempotent.
+        mgr.set_system_proxy(true).await.unwrap();
+        let active_after_first = mgr.inner.store.get_active_proxy_snapshot().await.unwrap().unwrap();
+        let saved_first: SystemProxyState =
+            serde_json::from_str(&active_after_first.original_state_json).unwrap();
+        assert_eq!(saved_first.services[0].http_port, 7890);
+
+        mgr.set_system_proxy(true).await.unwrap();
+        let active_after_second = mgr.inner.store.get_active_proxy_snapshot().await.unwrap().unwrap();
+        assert_eq!(active_after_second.id, active_after_first.id);
+
+        // Disabling restores the real original proxy (7890), NOT SimMock's 18888.
+        mgr.set_system_proxy(false).await.unwrap();
+        let restored = os.state.lock().unwrap().clone();
+        assert_eq!(restored.services[0].http_port, 7890);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_streams_oversized_bodies_preserves_multi_set_cookie_and_bounds_replay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (_dir, mgr, _os, ca) = build_test_manager().await;
+        let big_payload = vec![b'X'; 128 * 1024]; // > 64 KB cap used below
+        let big_payload_srv = big_payload.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp_bytes = big_payload_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = s.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_len {
+                        let Ok(n) = s.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if head.starts_with("POST /upload ") {
+                        let body_len = buf.len() - header_end;
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nConnection: close\r\n\r\n{body_len}",
+                            body_len.to_string().len()
+                        );
+                        let _ = s.write_all(reply.as_bytes()).await;
+                    } else if head.starts_with("GET /big ") {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: s1=one\r\nSet-Cookie: s2=two\r\nConnection: close\r\n\r\n",
+                            resp_bytes.len()
+                        );
+                        let _ = s.write_all(header.as_bytes()).await;
+                        let _ = s.write_all(&resp_bytes).await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mut settings = mgr.get_settings();
+        settings.capture_loopback = true;
+        settings.breakpoint_max_body_bytes = 64 * 1024;
+        settings.body_preview_max_bytes = 64 * 1024;
+        mgr.update_settings(settings).await.unwrap();
+        let st = mgr.start().await.unwrap();
+        let proxy_port = st.port;
+
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{proxy_port}")).unwrap())
+            .build()
+            .unwrap();
+
+        // 1. Oversized upload + multi Set-Cookie preservation.
+        let upload_resp = client
+            .post(format!("http://127.0.0.1:{upstream_port}/upload"))
+            .body(big_payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), 200);
+        let cookies: Vec<&str> = upload_resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(cookies.len(), 2, "expected both Set-Cookie headers preserved, got {cookies:?}");
+        assert_eq!(upload_resp.text().await.unwrap(), big_payload.len().to_string());
+
+        // 2. Enable global response intercept so GET /big hits the response breakpoint/rewrite path
+        // and must overflow back to lossless streaming without truncation or hanging pending.
+        mgr.set_intercept_modes(false, true, Some(BreakpointScope::All))
+            .await
+            .unwrap();
+        let big_resp = client
+            .get(format!("http://127.0.0.1:{upstream_port}/big"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), 200);
+        let big_cookies: Vec<&str> = big_resp
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(big_cookies.len(), 2);
+        let received = big_resp.bytes().await.unwrap();
+        assert_eq!(received.len(), big_payload.len());
+        assert!(mgr.list_pending_intercepts().is_empty());
+
+        // 3. MapLocalFile rejects CA private key at BOTH validation time and runtime (via symlink -> 403).
+        let ca_key_path = ca.capture_root().join("ca").join("root-ca.key");
+        let val_err = mgr
+            .inner
+            .shared
+            .rewrite_engine
+            .replace_rules(vec![CaptureRewriteRule {
+                id: "rw-sec".to_string(),
+                name: "SecTest".to_string(),
+                enabled: true,
+                kind: crate::capture::types::RewriteRuleKind::MapLocalFile,
+                url_pattern: "*/secret-key*".to_string(),
+                is_regex: false,
+                methods: vec![],
+                target_url: None,
+                local_file_path: Some(ca_key_path.to_string_lossy().to_string()),
+                mock_port: None,
+                mock_path_override: None,
+                actions: vec![],
+                sort_order: 1,
+            }])
+            .unwrap_err();
+        assert_eq!(val_err.code, "capture.map_local_forbidden");
+
+        // Ensure capture root exists, then verify runtime canonicalize guard rejects symlink / directory targets.
+        let _ = ca.ensure_loaded();
+        let target_path = if ca_key_path.exists() {
+            #[cfg(unix)]
+            {
+                let link = _dir.path().join("harmless.txt");
+                let _ = std::os::unix::fs::symlink(&ca_key_path, &link);
+                link
+            }
+            #[cfg(not(unix))]
+            {
+                ca.capture_root().to_path_buf()
+            }
+        } else {
+            ca.capture_root().to_path_buf()
+        };
+        mgr.inner
+            .shared
+            .rewrite_engine
+            .replace_rules(vec![CaptureRewriteRule {
+                id: "rw-sec-rt".to_string(),
+                name: "SecTestRt".to_string(),
+                enabled: true,
+                kind: crate::capture::types::RewriteRuleKind::MapLocalFile,
+                url_pattern: "*/secret-key*".to_string(),
+                is_regex: false,
+                methods: vec![],
+                target_url: None,
+                local_file_path: Some(target_path.to_string_lossy().to_string()),
+                mock_port: None,
+                mock_path_override: None,
+                actions: vec![],
+                sort_order: 1,
+            }])
+            .unwrap();
+        let forbidden = client
+            .get(format!("http://127.0.0.1:{upstream_port}/secret-key"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), 403);
+
+        // 4. Bounded replay response read caps stored blob at body_preview_max_bytes while reporting full response_size.
+        let mut big_entry_opt = None;
+        for _ in 0..40 {
+            mgr.flush_ingest(false).await;
+            let entries = mgr.list_entries(CaptureListFilter::default()).await.unwrap();
+            if let Some(found) = entries.into_iter().find(|e| e.path == "/big") {
+                big_entry_opt = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let big_entry = big_entry_opt.expect("big entry recorded");
+        let replayed = mgr.replay_entry(&big_entry.id, true).await.unwrap();
+        assert_eq!(replayed.summary.response_size, big_payload.len() as u64);
+        assert!(replayed.summary.resp_truncated);
+        let stored_replay = mgr.inner.store.get_entry_record(&replayed.summary.id).await.unwrap().unwrap();
+        assert_eq!(stored_replay.response_body_blob.len(), 64 * 1024);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn import_har_advances_seq_bypass_syncs_os_and_terminal_script_is_posix() {
+        let (_dir, mgr, os, _ca) = build_test_manager().await;
+        let har_json = serde_json::json!({
+            "log": {
+                "entries": [
+                    {
+                        "startedDateTime": "2026-01-01T00:00:00Z",
+                        "time": 12.0,
+                        "request": { "method": "GET", "url": "http://har.example/a", "headers": [] },
+                        "response": { "status": 200, "statusText": "OK", "headers": [], "content": { "mimeType": "text/plain", "text": "a" } }
+                    },
+                    {
+                        "startedDateTime": "2026-01-01T00:00:01Z",
+                        "time": 15.0,
+                        "request": { "method": "GET", "url": "http://har.example/b", "headers": [] },
+                        "response": { "status": 200, "statusText": "OK", "headers": [], "content": { "mimeType": "text/plain", "text": "b" } }
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let imported = mgr.import_har(&har_json).await.unwrap();
+        assert_eq!(imported.len(), 2);
+        let max_seq = imported.iter().map(|s| s.seq_no).max().unwrap();
+        assert!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst) >= max_seq);
+        assert_eq!(mgr.get_status().total_captured, 2);
+
+        // Enabling system proxy then adding a bypass domain syncs OS proxy bypass list immediately.
+        let mut settings = mgr.get_settings();
+        settings.port = 18889;
+        mgr.update_settings(settings).await.unwrap();
+        mgr.start().await.unwrap();
+        mgr.set_system_proxy(true).await.unwrap();
+        mgr.add_domain_rule("bypass", "*.corp.internal").await.unwrap();
+        let applied_bypass = os.state.lock().unwrap().services[0].bypass_domains.clone();
+        assert!(applied_bypass.iter().any(|d| d == "*.corp.internal"));
+        mgr.remove_domain_rule("bypass", "*.corp.internal").await.unwrap();
+        let after_remove = os.state.lock().unwrap().services[0].bypass_domains.clone();
+        assert!(!after_remove.iter().any(|d| d == "*.corp.internal"));
+
+        #[cfg(unix)]
+        {
+            let script = build_proxy_terminal_script("http://127.0.0.1:8888", "a'b$(whoami)");
+            assert!(script.starts_with("#!/bin/sh\n"));
+            assert!(script.contains("'a'\\''b$(whoami)'"));
+            assert!(script.contains("exec \"${SHELL:-/bin/sh}\" -l"));
+        }
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clear_entries_resets_seq_no_to_one_and_handles_undo_redo_without_collisions() {
+        let (_dir, mgr, _os, _ca) = build_test_manager().await;
+
+        let allocate = |mgr: &CaptureManager| {
+            mgr.inner.shared.next_seq_no.fetch_add(1, Ordering::SeqCst) + 1
+        };
+
+        // 1) Initial 1..=3 -> clear resets next_seq_no to 0 -> new traffic starts at 1, 2.
+        let initial = vec![
+            make_manager_test_record("c1", allocate(&mgr), "a.test", b"1"),
+            make_manager_test_record("c2", allocate(&mgr), "a.test", b"2"),
+            make_manager_test_record("c3", allocate(&mgr), "a.test", b"3"),
+        ];
+        mgr.inner.store.insert_entries_batch(&initial, 100).await.unwrap();
+        assert_eq!(mgr.clear_entries().await.unwrap(), 3);
+        assert_eq!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst), 0);
+
+        let n1 = make_manager_test_record("n1", allocate(&mgr), "b.test", b"n1");
+        let n2 = make_manager_test_record("n2", allocate(&mgr), "b.test", b"n2");
+        assert_eq!(n1.detail.summary.seq_no, 1);
+        assert_eq!(n2.detail.summary.seq_no, 2);
+        mgr.inner.store.insert_entries_batch(&[n1, n2], 100).await.unwrap();
+
+        // 2) Undo clear shifts post-clear entries to 4, 5 while restoring 1..=3.
+        let undone = mgr.undo_entries().await.unwrap();
+        assert!(undone.performed);
+        assert_eq!(
+            undone.entries.iter().map(|e| (e.id.as_str(), e.seq_no)).collect::<Vec<_>>(),
+            vec![("n2", 5), ("n1", 4), ("c3", 3), ("c2", 2), ("c1", 1)]
+        );
+        assert_eq!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst), 5);
+        assert_eq!(allocate(&mgr), 6);
+        mgr.inner.shared.next_seq_no.store(5, Ordering::SeqCst);
+
+        // 3) Redo clear with post-clear entries present keeps 4, 5 and does NOT reset or double-shift.
+        let redone = mgr.redo_entries().await.unwrap();
+        assert!(redone.performed);
+        assert_eq!(
+            redone.entries.iter().map(|e| (e.id.as_str(), e.seq_no)).collect::<Vec<_>>(),
+            vec![("n2", 5), ("n1", 4)]
+        );
+        assert_eq!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst), 5);
+        let undone_again = mgr.undo_entries().await.unwrap();
+        assert_eq!(
+            undone_again.entries.iter().map(|e| (e.id.as_str(), e.seq_no)).collect::<Vec<_>>(),
+            vec![("n2", 5), ("n1", 4), ("c3", 3), ("c2", 2), ("c1", 1)]
+        );
+
+        // 4) Delete (4, 5) -> Clear (1..=3) -> new entry (1) -> Undo Clear -> Undo Delete.
+        assert_eq!(mgr.delete_entries(vec!["n1".to_string(), "n2".to_string()]).await.unwrap(), 2);
+        assert_eq!(mgr.clear_entries().await.unwrap(), 3);
+        assert_eq!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst), 0);
+        let n3 = make_manager_test_record("n3", allocate(&mgr), "c.test", b"n3");
+        assert_eq!(n3.detail.summary.seq_no, 1);
+        mgr.inner.store.insert_entries_batch(&[n3], 100).await.unwrap();
+
+        let u_clear = mgr.undo_entries().await.unwrap();
+        assert_eq!(
+            u_clear.entries.iter().map(|e| (e.id.as_str(), e.seq_no)).collect::<Vec<_>>(),
+            vec![("n3", 6), ("c3", 3), ("c2", 2), ("c1", 1)]
+        );
+        let u_delete = mgr.undo_entries().await.unwrap();
+        assert_eq!(
+            u_delete.entries.iter().map(|e| (e.id.as_str(), e.seq_no)).collect::<Vec<_>>(),
+            vec![("n3", 6), ("n2", 5), ("n1", 4), ("c3", 3), ("c2", 2), ("c1", 1)]
+        );
+
+        // 5) Clear -> Undo (no new traffic) -> Redo Clear (empty table) resets next_seq_no to 0.
+        assert_eq!(mgr.clear_entries().await.unwrap(), 6);
+        let _ = mgr.undo_entries().await.unwrap();
+        let redone_empty = mgr.redo_entries().await.unwrap();
+        assert!(redone_empty.performed);
+        assert_eq!(redone_empty.total_captured, 0);
+        assert_eq!(mgr.inner.shared.next_seq_no.load(Ordering::SeqCst), 0);
+        assert_eq!(allocate(&mgr), 1);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_or_restoring_proxy_clears_detected_upstream_and_probe_reports_reachability() {
+        let (_dir, mgr, os, _ca) = build_test_manager().await;
+        // Start with a fake pre-existing proxy on OS state.
+        *os.state.lock().unwrap() = SystemProxyState {
+            platform: "macos".to_string(),
+            services: vec![NetworkServiceProxyState {
+                name: "Wi-Fi".to_string(),
+                http_enabled: true,
+                http_host: "127.0.0.1".to_string(),
+                http_port: 19991,
+                https_enabled: true,
+                https_host: "127.0.0.1".to_string(),
+                https_port: 19991,
+                bypass_domains: vec![],
+            }],
+            auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
+        };
+        let mut settings = mgr.get_settings();
+        settings.port = 18891;
+        settings.auto_system_proxy = false;
+        mgr.update_settings(settings).await.unwrap();
+
+        // start() refreshes detected_upstream_proxy in AutoFollowOriginal when not taking over OS proxy.
+        let started = mgr.start().await.unwrap();
+        assert_eq!(
+            started.active_upstream_proxy.as_deref(),
+            Some("http://127.0.0.1:19991")
+        );
+
+        // Take over then disable system proxy -> clears detected_upstream_proxy & upstream_proxy_error.
+        mgr.set_system_proxy(true).await.unwrap();
+        mgr.inner
+            .shared
+            .report_upstream_proxy_error(Some("refused".to_string()));
+        let disabled = mgr.set_system_proxy(false).await.unwrap();
+        assert_eq!(disabled.active_upstream_proxy, None);
+        assert_eq!(disabled.upstream_proxy_error, None);
+
+        // restore_stale_proxy clears detected_upstream_proxy & error.
+        *mgr.inner.shared.detected_upstream_proxy.write().unwrap() =
+            Some("http://127.0.0.1:19992".to_string());
+        mgr.inner
+            .shared
+            .report_upstream_proxy_error(Some("stale-err".to_string()));
+        let restored = mgr.restore_stale_proxy().await.unwrap();
+        assert_eq!(restored.active_upstream_proxy, None);
+        assert_eq!(restored.upstream_proxy_error, None);
+
+        // dismiss_stale_proxy clears detected_upstream_proxy & error.
+        *mgr.inner.shared.detected_upstream_proxy.write().unwrap() =
+            Some("http://127.0.0.1:19993".to_string());
+        mgr.inner
+            .shared
+            .report_upstream_proxy_error(Some("stale-err-2".to_string()));
+        let dismissed = mgr.dismiss_stale_proxy().await.unwrap();
+        assert_eq!(dismissed.active_upstream_proxy, None);
+        assert_eq!(dismissed.upstream_proxy_error, None);
+
+        // Probe reachable ephemeral listener vs closed port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_port = listener.local_addr().unwrap().port();
+        let ok_probe = mgr
+            .probe_upstream_proxy(Some(format!("http://127.0.0.1:{open_port}")))
+            .await;
+        assert!(ok_probe.reachable);
+        assert_eq!(ok_probe.error, None);
+        drop(listener);
+
+        let fail_probe = mgr
+            .probe_upstream_proxy(Some(format!("http://127.0.0.1:{open_port}")))
+            .await;
+        assert!(!fail_probe.reachable);
+        assert!(fail_probe.error.unwrap_or_default().contains("TCP connect"));
 
         mgr.shutdown().await;
     }

@@ -1,34 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="SimMock">
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-label="MengDeck">
   <defs>
-    <linearGradient id="bg" x1="48" y1="0" x2="48" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#262930" />
-      <stop offset="45%" stop-color="#16181d" />
-      <stop offset="100%" stop-color="#0b0c0f" />
+    <linearGradient id="bg-black" x1="48" y1="0" x2="48" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111214" />
+      <stop offset="100%" stop-color="#000000" />
     </linearGradient>
+    <radialGradient id="top-sheen" cx="48" cy="2" r="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+    </radialGradient>
     <linearGradient id="rim" x1="48" y1="0" x2="48" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.26" />
-      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06" />
-      <stop offset="100%" stop-color="#000000" stop-opacity="0.35" />
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03" />
     </linearGradient>
+    <clipPath id="sq-clip">
+      <rect width="96" height="96" rx="22" />
+    </clipPath>
   </defs>
-  <rect width="96" height="96" rx="22" fill="url(#bg)" />
-  <rect x="1" y="1" width="94" height="94" rx="21" fill="none" stroke="url(#rim)" stroke-width="1.5" />
-  <rect x="14" y="20" width="68" height="56" rx="13" fill="#ffffff" />
-  <path
-    d="M 38 34 C 33 34 31 36.5 31 41 L 31 43.5 C 31 46 29.5 47.5 27 48 C 29.5 48.5 31 50 31 52.5 L 31 55 C 31 59.5 33 62 38 62"
-    fill="none"
-    stroke="#266aa8"
-    stroke-width="6"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <path
-    d="M 50 34 C 55 34 57 36.5 57 41 L 57 43.5 C 57 46 58.5 47.5 61 48 C 58.5 48.5 57 50 57 52.5 L 57 55 C 57 59.5 55 62 50 62"
-    fill="none"
-    stroke="#266aa8"
-    stroke-width="6"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <circle cx="70" cy="59" r="4.5" fill="#0ea5e9" />
+
+  <rect width="96" height="96" rx="22" fill="url(#bg-black)" />
+  <g clip-path="url(#sq-clip)">
+    <rect width="96" height="96" fill="url(#top-sheen)" />
+  </g>
+  <rect x="0.75" y="0.75" width="94.5" height="94.5" rx="21.25" fill="none" stroke="url(#rim)" stroke-width="1.5" />
+
+  <!-- Full-bleed V6-A twin battened-sail vessel + twin flowing waves mapped cleanly into 96x96 -->
+  <g fill="#ffffff" transform="translate(48 48) scale(0.116) translate(-515 -516)">
+    <path d="M 424 222 C 470 256, 510 300, 538 346 C 472 336, 404 334, 336 340 C 362 292, 392 250, 424 222 Z" />
+    <path d="M 322 372 C 398 362, 474 366, 542 384 C 546 418, 542 452, 530 484 C 452 470, 372 470, 294 484 C 300 444, 309 406, 322 372 Z" />
+    <path d="M 286 516 C 368 500, 448 500, 520 516 C 510 546, 498 574, 484 598 C 414 588, 344 592, 274 606 C 276 574, 280 544, 286 516 Z" />
+    <path d="M 626 340 C 664 370, 694 408, 714 452 C 664 442, 614 438, 566 442 C 582 402, 602 368, 626 340 Z" />
+    <path d="M 558 474 C 614 466, 670 472, 722 490 C 728 526, 722 560, 710 590 C 654 582, 596 586, 542 598 C 544 556, 549 514, 558 474 Z" />
+    <path d="M 222 612 C 366 658, 578 656, 796 586 C 760 658, 704 696, 624 704 L 352 704 C 282 702, 240 670, 222 612 Z" />
+    <path d="M 244 736 C 330 718, 412 718, 496 734 C 580 750, 668 748, 756 728 C 674 762, 580 768, 492 752 C 410 736, 326 738, 244 736 Z" />
+    <path d="M 324 780 C 402 766, 476 766, 548 778 C 608 788, 662 786, 712 772 C 660 800, 602 806, 542 794 C 468 780, 398 782, 324 780 Z" />
+  </g>
 </svg>

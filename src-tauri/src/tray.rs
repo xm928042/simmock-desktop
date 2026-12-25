@@ -240,10 +240,21 @@ impl TrayState {
             .unwrap_or_default()
     }
 
-    /// Updates the tray capture summary and rebuilds the tray menu when an `AppHandle` is provided.
+    /// Updates the tray capture summary and rebuilds the tray menu only when the summary changes.
     pub fn sync_capture_status(&self, app: Option<&AppHandle>, summary: TrayCaptureSummary) {
-        if let Ok(mut guard) = self.capture.lock() {
-            *guard = summary;
+        let changed = match self.capture.lock() {
+            Ok(mut guard) => {
+                if *guard == summary {
+                    false
+                } else {
+                    *guard = summary;
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        if !changed {
+            return;
         }
         if let Some(app_handle) = app {
             if let Some(tray_icon) = app_handle.tray_by_id(MAIN_TRAY_ID) {

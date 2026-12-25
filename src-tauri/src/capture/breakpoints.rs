@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -33,6 +33,30 @@ struct CompiledRule {
 struct PendingEntry {
     meta: PendingIntercept,
     tx: oneshot::Sender<InterceptResolution>,
+}
+
+struct PendingCleanupGuard {
+    pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
+    intercept_id: String,
+    armed: bool,
+    on_cancelled: Option<Box<dyn FnOnce(usize) + Send>>,
+}
+
+impl Drop for PendingCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.pending.lock() {
+            if guard.remove(&self.intercept_id).is_some() {
+                let remaining = guard.len();
+                drop(guard);
+                if let Some(cb) = self.on_cancelled.take() {
+                    cb(remaining);
+                }
+            }
+        }
+    }
 }
 
 /// Outcome returned when a suspended breakpoint resumes or bypasses.
@@ -69,7 +93,7 @@ pub struct BreakpointEngine {
     scope: RwLock<BreakpointScope>,
     skip_static_assets: AtomicBool,
     rules: Mutex<Vec<CompiledRule>>,
-    pending: Mutex<HashMap<String, PendingEntry>>,
+    pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
 }
 
 impl Default for BreakpointEngine {
@@ -87,7 +111,7 @@ impl BreakpointEngine {
             scope: RwLock::new(BreakpointScope::All),
             skip_static_assets: AtomicBool::new(false),
             rules: Mutex::new(Vec::new()),
-            pending: Mutex::new(HashMap::new()),
+            pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -293,20 +317,37 @@ impl BreakpointEngine {
     where
         F: FnOnce(&PendingIntercept),
     {
-        let phase_active = match meta.phase {
-            InterceptPhase::Request => self.is_request_enabled(),
-            InterceptPhase::Response => self.is_response_enabled(),
-        };
-        if !phase_active {
-            return SuspendOutcome::skip(false, false);
-        }
+        self.suspend_and_wait_with_cancel(meta, timeout, on_registered, |_| {})
+            .await
+    }
 
+    /// Same as [`suspend_and_wait`], plus invokes `on_cancelled(remaining)` if the awaited future
+    /// is dropped before resolution (e.g. client disconnects while suspended).
+    pub async fn suspend_and_wait_with_cancel<F, C>(
+        &self,
+        meta: PendingIntercept,
+        timeout: Duration,
+        on_registered: F,
+        on_cancelled: C,
+    ) -> SuspendOutcome
+    where
+        F: FnOnce(&PendingIntercept),
+        C: FnOnce(usize) + Send + 'static,
+    {
         let intercept_id = meta.intercept_id.clone();
         let (tx, rx) = oneshot::channel();
         {
             let Ok(mut guard) = self.pending.lock() else {
                 return SuspendOutcome::skip(false, false);
             };
+            // Check phase enablement under the pending mutex to avoid disable/insert TOCTOU races.
+            let phase_active = match meta.phase {
+                InterceptPhase::Request => self.is_request_enabled(),
+                InterceptPhase::Response => self.is_response_enabled(),
+            };
+            if !phase_active {
+                return SuspendOutcome::skip(false, false);
+            }
             if guard.len() >= MAX_PENDING_INTERCEPTS {
                 return SuspendOutcome::skip(false, true);
             }
@@ -318,27 +359,40 @@ impl BreakpointEngine {
                 },
             );
         }
+
+        let mut cleanup = PendingCleanupGuard {
+            pending: Arc::clone(&self.pending),
+            intercept_id: intercept_id.clone(),
+            armed: true,
+            on_cancelled: Some(Box::new(on_cancelled)),
+        };
         on_registered(&meta);
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(resolution)) => SuspendOutcome {
-                resolution,
-                timed_out: false,
-                overflow_skipped: false,
-            },
+        let outcome = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(resolution)) => {
+                cleanup.armed = false;
+                SuspendOutcome {
+                    resolution,
+                    timed_out: false,
+                    overflow_skipped: false,
+                }
+            }
             Ok(Err(_)) => {
                 if let Ok(mut guard) = self.pending.lock() {
                     guard.remove(&intercept_id);
                 }
+                cleanup.armed = false;
                 SuspendOutcome::skip(false, false)
             }
             Err(_) => {
                 if let Ok(mut guard) = self.pending.lock() {
                     guard.remove(&intercept_id);
                 }
+                cleanup.armed = false;
                 SuspendOutcome::skip(true, false)
             }
-        }
+        };
+        outcome
     }
 
     /// Delivers a user resolution to a suspended intercept entry.
@@ -351,6 +405,22 @@ impl BreakpointEngine {
             let mut guard = self.pending.lock().map_err(|_| {
                 DesktopHostError::internal("断点挂起队列锁异常", "Pending intercepts mutex poisoned")
             })?;
+            let phase = guard
+                .get(intercept_id)
+                .map(|e| e.meta.phase)
+                .ok_or_else(|| {
+                    DesktopHostError::new(
+                        "capture.intercept_not_found",
+                        "该断点挂起项已超时、已放行或不存在",
+                        "Intercepted item has already timed out, been released, or does not exist",
+                    )
+                })?;
+            if phase == InterceptPhase::Response && resolution.action == InterceptAction::MockReply {
+                return Err(DesktopHostError::invalid_input(
+                    "响应断点阶段不支持伪造响应动作，请使用放行或中止",
+                    "MockReply is only allowed during request breakpoints; use Execute, Skip, or Abort",
+                ));
+            }
             let removed = guard.remove(intercept_id).ok_or_else(|| {
                 DesktopHostError::new(
                     "capture.intercept_not_found",
@@ -360,25 +430,6 @@ impl BreakpointEngine {
             })?;
             (removed, guard.len())
         };
-
-        if entry.meta.phase == InterceptPhase::Response
-            && resolution.action == InterceptAction::MockReply
-        {
-            let _ = entry.tx.send(InterceptResolution {
-                action: InterceptAction::Skip,
-                method: None,
-                url: None,
-                status_code: None,
-                reason: None,
-                headers: None,
-                body_text: None,
-                body_is_base64: false,
-            });
-            return Err(DesktopHostError::invalid_input(
-                "响应断点阶段不支持伪造响应动作，请使用放行或中止",
-                "MockReply is only allowed during request breakpoints; use Execute, Skip, or Abort",
-            ));
-        }
 
         let _ = entry.tx.send(resolution);
         Ok(remaining)
@@ -407,13 +458,13 @@ impl BreakpointEngine {
     }
 }
 
-/// Normalizes HTTP headers after editing a request or response body:
-/// removes conflicting `Transfer-Encoding` and stale `Content-Length`, optionally strips
-/// `Content-Encoding` (when response body has been decompressed for editing), and sets the
-/// exact new `content-length`.
+/// Normalizes HTTP headers after editing a request or response body, omitting `content-length`
+/// on `HEAD` requests and bodyless `1xx` / `204` / `304` responses.
 #[must_use]
-pub fn sanitize_headers_after_body_edit(
+pub fn sanitize_headers_for_status(
     headers: &BTreeMap<String, String>,
+    status_code: Option<u16>,
+    is_head_request: bool,
     new_body_len: usize,
     strip_content_encoding: bool,
 ) -> BTreeMap<String, String> {
@@ -428,8 +479,25 @@ pub fn sanitize_headers_after_body_edit(
         }
         out.insert(k.clone(), v.clone());
     }
-    out.insert("content-length".to_string(), new_body_len.to_string());
+    let body_disallowed =
+        is_head_request || matches!(status_code, Some(100..=199 | 204 | 304));
+    if !body_disallowed {
+        out.insert("content-length".to_string(), new_body_len.to_string());
+    }
     out
+}
+
+/// Normalizes HTTP headers after editing a request or response body:
+/// removes conflicting `Transfer-Encoding` and stale `Content-Length`, optionally strips
+/// `Content-Encoding` (when response body has been decompressed for editing), and sets the
+/// exact new `content-length`.
+#[must_use]
+pub fn sanitize_headers_after_body_edit(
+    headers: &BTreeMap<String, String>,
+    new_body_len: usize,
+    strip_content_encoding: bool,
+) -> BTreeMap<String, String> {
+    sanitize_headers_for_status(headers, None, false, new_body_len, strip_content_encoding)
 }
 
 fn skip_resolution() -> InterceptResolution {
@@ -851,6 +919,94 @@ mod tests {
         assert_eq!(
             sanitized.get("Content-Type").map(String::as_str),
             Some("application/json")
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_suspended_futures_release_pending_slots_and_fire_cancel_cb() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let engine = BreakpointEngine::new();
+        engine.set_intercept_modes(true, false);
+        let cancel_count = Arc::new(AtomicUsize::new(0));
+
+        // Cancel more than MAX_PENDING_INTERCEPTS times to verify zero slot leaks.
+        for i in 0..(MAX_PENDING_INTERCEPTS + 8) {
+            let cb_counter = Arc::clone(&cancel_count);
+            let fut = engine.suspend_and_wait_with_cancel(
+                sample_pending(&format!("drop-{i}"), InterceptPhase::Request),
+                Duration::from_secs(30),
+                |_| {},
+                move |remaining| {
+                    assert_eq!(remaining, 0);
+                    cb_counter.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(5), fut).await;
+            assert_eq!(engine.pending_count(), 0);
+        }
+
+        assert_eq!(cancel_count.load(Ordering::SeqCst), MAX_PENDING_INTERCEPTS + 8);
+    }
+
+    #[tokio::test]
+    async fn resolve_mock_reply_on_response_keeps_pending_and_sanitizes_bodyless_status() {
+        let engine = Arc::new(BreakpointEngine::new());
+        engine.set_intercept_modes(false, true);
+        let e = Arc::clone(&engine);
+        let waiter = tokio::spawn(async move {
+            e.suspend_and_wait(
+                sample_pending("resp-1", InterceptPhase::Response),
+                Duration::from_secs(5),
+                |_| {},
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let err = engine
+            .resolve(
+                "resp-1",
+                InterceptResolution {
+                    action: InterceptAction::MockReply,
+                    method: None,
+                    url: None,
+                    status_code: Some(200),
+                    reason: None,
+                    headers: None,
+                    body_text: Some("bad".to_string()),
+                    body_is_base64: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "desktop.invalid_input");
+        assert_eq!(engine.pending_count(), 1);
+
+        engine
+            .resolve(
+                "resp-1",
+                InterceptResolution {
+                    action: InterceptAction::Skip,
+                    method: None,
+                    url: None,
+                    status_code: None,
+                    reason: None,
+                    headers: None,
+                    body_text: None,
+                    body_is_base64: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(waiter.await.unwrap().resolution.action, InterceptAction::Skip);
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("Content-Length".to_string(), "12".to_string());
+        assert!(!sanitize_headers_for_status(&hdrs, Some(204), false, 0, true).contains_key("content-length"));
+        assert!(!sanitize_headers_for_status(&hdrs, Some(304), false, 0, true).contains_key("content-length"));
+        assert!(!sanitize_headers_for_status(&hdrs, Some(200), true, 12, true).contains_key("content-length"));
+        assert_eq!(
+            sanitize_headers_for_status(&hdrs, Some(200), false, 7, true)
+                .get("content-length")
+                .map(String::as_str),
+            Some("7")
         );
     }
 }

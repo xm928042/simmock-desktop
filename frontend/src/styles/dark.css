@@ -27,11 +27,13 @@ html.dark {
   --sm-success-dot: #22c55e;
 
   --sm-warning: #d9a441;
-  --sm-warning-soft: rgba(217, 164, 65, 0.15);
+  --sm-warning-soft: rgba(217, 164, 65, 0.11);
+  --sm-warning-border: rgba(217, 164, 65, 0.32);
   --sm-warning-dot: #f59e0b;
 
   --sm-danger: #ff8585;
   --sm-danger-soft: rgba(255, 133, 133, 0.14);
+  --sm-danger-border: rgba(255, 133, 133, 0.36);
   --sm-danger-dot: #ef4444;
 
   --sm-code-bg: #16181d;
@@ -54,6 +56,35 @@ html.dark {
   --sm-method-patch-bg: rgba(184, 160, 240, 0.16);
   --sm-method-other-fg: #c9d1d9;
   --sm-method-other-bg: rgba(201, 209, 217, 0.12);
+
+  /* Capture Color Marks */
+  --sm-mark-red-dot: #f87171;
+  --sm-mark-red-bg: rgba(248, 113, 113, 0.15);
+  --sm-mark-red-bg-hover: rgba(248, 113, 113, 0.23);
+  --sm-mark-amber-dot: #facc15;
+  --sm-mark-amber-check: #17181b;
+  --sm-mark-amber-bg: rgba(250, 204, 21, 0.15);
+  --sm-mark-amber-bg-hover: rgba(250, 204, 21, 0.23);
+  --sm-mark-green-dot: #4ade80;
+  --sm-mark-green-bg: rgba(74, 222, 128, 0.14);
+  --sm-mark-green-bg-hover: rgba(74, 222, 128, 0.22);
+  --sm-mark-cyan-dot: #22d3ee;
+  --sm-mark-cyan-bg: rgba(34, 211, 238, 0.15);
+  --sm-mark-cyan-bg-hover: rgba(34, 211, 238, 0.23);
+  --sm-mark-blue-dot: #5c95ff;
+  --sm-mark-blue-bg: rgba(92, 149, 255, 0.15);
+  --sm-mark-blue-bg-hover: rgba(92, 149, 255, 0.23);
+  --sm-mark-purple-dot: #c084fc;
+  --sm-mark-purple-bg: rgba(192, 132, 252, 0.15);
+  --sm-mark-purple-bg-hover: rgba(192, 132, 252, 0.23);
+
+  /* Row & Tree Selection */
+  --sm-row-selected-bg: rgba(143, 179, 217, 0.24);
+  --sm-row-selected-border: rgba(143, 179, 217, 0.62);
+  --sm-row-selected-halo: #1d1e22;
+
+  /* Capture Timing Overhead */
+  --sm-timing-overhead: #2dd4bf;
 
   --sm-shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.42);
   --sm-shadow-modal: 0 12px 32px rgba(0, 0, 0, 0.56);

@@ -46,6 +46,8 @@ function setupPhase3Stores() {
 test('mockBridge filters hop-by-hop headers, validates paths, and deduplicates stub names', () => {
   const cleaned = filterHopByHopHeaders({
     'Content-Type': 'application/json',
+    'Content-Encoding': 'gzip',
+    'content-encoding': 'br',
     'Content-Length': '128',
     'Transfer-Encoding': 'chunked',
     Connection: 'keep-alive',

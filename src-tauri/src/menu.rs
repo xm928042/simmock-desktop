@@ -1,12 +1,12 @@
 use serde::Serialize;
+#[cfg(target_os = "macos")]
+use tauri::menu::{
+    AboutMetadataBuilder, CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem,
+    SubmenuBuilder,
+};
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
 use tauri::Emitter;
-
-#[cfg(target_os = "macos")]
-use tauri::menu::{
-    CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder,
-};
 
 /// Event name emitted to frontend listeners when a native desktop menu bar item is triggered.
 pub const EVENT_MENU_ACTION: &str = "desktop:menu-action";
@@ -64,7 +64,7 @@ impl UiLocale {
     }
 }
 
-/// Live capture proxy summary projected into the native macOS menu bar.
+/// Live capture proxy summary projected into the native desktop menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CaptureMenuState {
     pub running: bool,
@@ -75,7 +75,7 @@ pub struct CaptureMenuState {
     pub pending_count: usize,
 }
 
-/// Localized labels for the native macOS application menu bar.
+/// Localized labels for the native desktop application menu bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AppMenuLabels {
     pub about: &'static str,
@@ -114,10 +114,12 @@ pub struct AppMenuLabels {
     pub window_menu: &'static str,
     pub minimize: &'static str,
     pub maximize: &'static str,
+    pub maximize_window: &'static str,
     pub close_window: &'static str,
+    pub help_menu: &'static str,
 }
 
-/// Returns the native macOS menu labels for the requested locale.
+/// Returns the native desktop menu labels for the requested locale.
 #[must_use]
 pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
     match locale {
@@ -158,7 +160,9 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             window_menu: "窗口",
             minimize: "最小化",
             maximize: "缩放",
+            maximize_window: "最大化",
             close_window: "关闭窗口",
+            help_menu: "帮助",
         },
         UiLocale::EnUs => AppMenuLabels {
             about: "About SimMock",
@@ -197,18 +201,22 @@ pub const fn app_menu_labels(locale: UiLocale) -> AppMenuLabels {
             window_menu: "Window",
             minimize: "Minimize",
             maximize: "Zoom",
+            maximize_window: "Maximize",
             close_window: "Close Window",
+            help_menu: "Help",
         },
     }
 }
 
-/// Rebuilds and applies the native macOS application menu bar with default capture state.
-#[cfg(target_os = "macos")]
+/// Rebuilds and applies the native desktop application menu bar with default capture state.
 pub fn apply_app_menu(app: &AppHandle, locale: UiLocale) -> Result<(), String> {
     apply_app_menu_with_capture(app, locale, CaptureMenuState::default())
 }
 
-/// Rebuilds and applies the native macOS application menu bar reflecting live capture state.
+/// Rebuilds and applies the native desktop application menu bar reflecting live capture state.
+///
+/// Only macOS uses the native system menu bar; Windows and Linux render the integrated
+/// frameless custom menu bar directly in the frontend window chrome.
 #[cfg(target_os = "macos")]
 pub fn apply_app_menu_with_capture(
     app: &AppHandle,
@@ -216,35 +224,20 @@ pub fn apply_app_menu_with_capture(
     capture: CaptureMenuState,
 ) -> Result<(), String> {
     let labels = app_menu_labels(locale);
-    let about_item = PredefinedMenuItem::about(app, Some(labels.about), None)
+    let about_metadata = AboutMetadataBuilder::new()
+        .name(Some("SimMock"))
+        .version(Some(env!("CARGO_PKG_VERSION")))
+        .build();
+    let about_item = PredefinedMenuItem::about(app, Some(labels.about), Some(about_metadata))
         .map_err(|err| format!("menu about build failed: {err}"))?;
     let settings_item = MenuItemBuilder::with_id("menu:settings", labels.settings)
         .accelerator("CmdOrCtrl+,")
         .build(app)
         .map_err(|err| format!("menu settings build failed: {err}"))?;
-    let hide_item = PredefinedMenuItem::hide(app, Some(labels.hide))
-        .map_err(|err| format!("menu hide build failed: {err}"))?;
-    let hide_others_item = PredefinedMenuItem::hide_others(app, Some(labels.hide_others))
-        .map_err(|err| format!("menu hide_others build failed: {err}"))?;
-    let show_all_item = PredefinedMenuItem::show_all(app, Some(labels.show_all))
-        .map_err(|err| format!("menu show_all build failed: {err}"))?;
     let quit_item = MenuItemBuilder::with_id("menu:quit", labels.quit)
         .accelerator("CmdOrCtrl+Q")
         .build(app)
         .map_err(|err| format!("menu quit build failed: {err}"))?;
-
-    let app_submenu = SubmenuBuilder::new(app, "SimMock")
-        .item(&about_item)
-        .separator()
-        .item(&settings_item)
-        .separator()
-        .item(&hide_item)
-        .item(&hide_others_item)
-        .item(&show_all_item)
-        .separator()
-        .item(&quit_item)
-        .build()
-        .map_err(|err| format!("app submenu build failed: {err}"))?;
 
     let new_request_item = MenuItemBuilder::with_id("menu:new_request", labels.new_request)
         .accelerator("CmdOrCtrl+N")
@@ -258,18 +251,6 @@ pub fn apply_app_menu_with_capture(
         .build(app)
         .map_err(|err| format!("menu import_export build failed: {err}"))?;
 
-    let file_submenu = SubmenuBuilder::new(app, labels.file_menu)
-        .item(&new_request_item)
-        .item(&open_folder_item)
-        .separator()
-        .item(&import_export_item)
-        .build()
-        .map_err(|err| format!("file submenu build failed: {err}"))?;
-
-    let undo_item = PredefinedMenuItem::undo(app, Some(labels.undo))
-        .map_err(|err| format!("menu undo build failed: {err}"))?;
-    let redo_item = PredefinedMenuItem::redo(app, Some(labels.redo))
-        .map_err(|err| format!("menu redo build failed: {err}"))?;
     let cut_item = PredefinedMenuItem::cut(app, Some(labels.cut))
         .map_err(|err| format!("menu cut build failed: {err}"))?;
     let copy_item = PredefinedMenuItem::copy(app, Some(labels.copy))
@@ -278,18 +259,6 @@ pub fn apply_app_menu_with_capture(
         .map_err(|err| format!("menu paste build failed: {err}"))?;
     let select_all_item = PredefinedMenuItem::select_all(app, Some(labels.select_all))
         .map_err(|err| format!("menu select_all build failed: {err}"))?;
-
-    let edit_submenu = SubmenuBuilder::new(app, labels.edit_menu)
-        .item(&undo_item)
-        .item(&redo_item)
-        .separator()
-        .item(&cut_item)
-        .item(&copy_item)
-        .item(&paste_item)
-        .separator()
-        .item(&select_all_item)
-        .build()
-        .map_err(|err| format!("edit submenu build failed: {err}"))?;
 
     let command_palette_item =
         MenuItemBuilder::with_id("menu:command_palette", labels.command_palette)
@@ -389,33 +358,77 @@ pub fn apply_app_menu_with_capture(
         .build()
         .map_err(|err| format!("capture submenu build failed: {err}"))?;
 
-    let minimize_item = PredefinedMenuItem::minimize(app, Some(labels.minimize))
-        .map_err(|err| format!("menu minimize build failed: {err}"))?;
-    let maximize_item = PredefinedMenuItem::maximize(app, Some(labels.maximize))
-        .map_err(|err| format!("menu maximize build failed: {err}"))?;
-    let close_window_item = PredefinedMenuItem::close_window(app, Some(labels.close_window))
-        .map_err(|err| format!("menu close_window build failed: {err}"))?;
+    let menu = {
+        let hide_item = PredefinedMenuItem::hide(app, Some(labels.hide))
+            .map_err(|err| format!("menu hide build failed: {err}"))?;
+        let hide_others_item = PredefinedMenuItem::hide_others(app, Some(labels.hide_others))
+            .map_err(|err| format!("menu hide_others build failed: {err}"))?;
+        let show_all_item = PredefinedMenuItem::show_all(app, Some(labels.show_all))
+            .map_err(|err| format!("menu show_all build failed: {err}"))?;
+        let app_submenu = SubmenuBuilder::new(app, "SimMock")
+            .item(&about_item)
+            .separator()
+            .item(&settings_item)
+            .separator()
+            .item(&hide_item)
+            .item(&hide_others_item)
+            .item(&show_all_item)
+            .separator()
+            .item(&quit_item)
+            .build()
+            .map_err(|err| format!("app submenu build failed: {err}"))?;
 
-    let window_submenu = SubmenuBuilder::new(app, labels.window_menu)
-        .item(&minimize_item)
-        .item(&maximize_item)
-        .separator()
-        .item(&close_window_item)
-        .build()
-        .map_err(|err| format!("window submenu build failed: {err}"))?;
+        let file_submenu = SubmenuBuilder::new(app, labels.file_menu)
+            .item(&new_request_item)
+            .item(&open_folder_item)
+            .separator()
+            .item(&import_export_item)
+            .build()
+            .map_err(|err| format!("file submenu build failed: {err}"))?;
 
-    let menu = MenuBuilder::new(app)
-        .items(&[
-            &app_submenu,
-            &file_submenu,
-            &edit_submenu,
-            &view_submenu,
-            &mock_submenu,
-            &capture_submenu,
-            &window_submenu,
-        ])
-        .build()
-        .map_err(|err| format!("app menu build failed: {err}"))?;
+        let undo_item = PredefinedMenuItem::undo(app, Some(labels.undo))
+            .map_err(|err| format!("menu undo build failed: {err}"))?;
+        let redo_item = PredefinedMenuItem::redo(app, Some(labels.redo))
+            .map_err(|err| format!("menu redo build failed: {err}"))?;
+        let edit_submenu = SubmenuBuilder::new(app, labels.edit_menu)
+            .item(&undo_item)
+            .item(&redo_item)
+            .separator()
+            .item(&cut_item)
+            .item(&copy_item)
+            .item(&paste_item)
+            .separator()
+            .item(&select_all_item)
+            .build()
+            .map_err(|err| format!("edit submenu build failed: {err}"))?;
+
+        let minimize_item = PredefinedMenuItem::minimize(app, Some(labels.minimize))
+            .map_err(|err| format!("menu minimize build failed: {err}"))?;
+        let maximize_item = PredefinedMenuItem::maximize(app, Some(labels.maximize))
+            .map_err(|err| format!("menu maximize build failed: {err}"))?;
+        let close_window_item = PredefinedMenuItem::close_window(app, Some(labels.close_window))
+            .map_err(|err| format!("menu close_window build failed: {err}"))?;
+        let window_submenu = SubmenuBuilder::new(app, labels.window_menu)
+            .item(&minimize_item)
+            .item(&maximize_item)
+            .separator()
+            .item(&close_window_item)
+            .build()
+            .map_err(|err| format!("window submenu build failed: {err}"))?;
+
+        MenuBuilder::new(app)
+            .items(&[
+                &app_submenu,
+                &file_submenu,
+                &edit_submenu,
+                &view_submenu,
+                &mock_submenu,
+                &capture_submenu,
+                &window_submenu,
+            ])
+            .build()
+            .map_err(|err| format!("app menu build failed: {err}"))?
+    };
 
     app.set_menu(menu)
         .map_err(|err| format!("app set_menu failed: {err}"))?;
@@ -423,7 +436,17 @@ pub fn apply_app_menu_with_capture(
     Ok(())
 }
 
-/// Installs the native macOS application menu bar and wires `menu:*` events to the webview.
+/// No-op on Windows and Linux where the integrated custom window menu bar is used.
+#[cfg(not(target_os = "macos"))]
+pub fn apply_app_menu_with_capture(
+    _app: &AppHandle,
+    _locale: UiLocale,
+    _capture: CaptureMenuState,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Installs the native desktop application menu bar and wires `menu:*` events to the webview.
 #[cfg(target_os = "macos")]
 pub fn install_app_menu(app: &AppHandle) -> Result<(), String> {
     apply_app_menu(app, UiLocale::default())?;
@@ -447,22 +470,7 @@ pub fn install_app_menu(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// No-op on non-macOS platforms where the native window keeps system chrome.
-#[cfg(not(target_os = "macos"))]
-pub fn apply_app_menu(_app: &AppHandle, _locale: UiLocale) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn apply_app_menu_with_capture(
-    _app: &AppHandle,
-    _locale: UiLocale,
-    _capture: CaptureMenuState,
-) -> Result<(), String> {
-    Ok(())
-}
-
-/// No-op on non-macOS platforms where the native window keeps system chrome.
+/// No-op on Windows and Linux where the integrated custom window menu bar is used.
 #[cfg(not(target_os = "macos"))]
 pub fn install_app_menu(_app: &AppHandle) -> Result<(), String> {
     Ok(())
@@ -544,6 +552,8 @@ mod tests {
         assert_eq!(zh.edit_menu, "编辑");
         assert_eq!(zh.view_menu, "视图");
         assert_eq!(zh.window_menu, "窗口");
+        assert_eq!(zh.maximize_window, "最大化");
+        assert_eq!(zh.help_menu, "帮助");
         assert_eq!(zh.quit, "退出 SimMock");
 
         let en = app_menu_labels(UiLocale::EnUs);
@@ -552,6 +562,8 @@ mod tests {
         assert_eq!(en.edit_menu, "Edit");
         assert_eq!(en.view_menu, "View");
         assert_eq!(en.window_menu, "Window");
+        assert_eq!(en.maximize_window, "Maximize");
+        assert_eq!(en.help_menu, "Help");
         assert_eq!(en.quit, "Quit SimMock");
     }
 }

@@ -65,11 +65,13 @@
 | `--sm-success-soft` | `#e3efe5` | `rgba(121, 192, 138, 0.15)` | 运行中胶囊浅底 |
 | `--sm-success-border` | `#b7ebc6` | `rgba(121, 192, 138, 0.45)` | 运行中胶囊描边 |
 | `--sm-success-dot` | `#16a34a` | `#22c55e` | 端口运行状态小圆点（非文本 3:1+） |
-| `--sm-warning` | `#805500` | `#d9a441` | 透传提示、未保存草稿、3xx/4xx 提示 |
-| `--sm-warning-soft` | `#f6efdd` | `rgba(217, 164, 65, 0.15)` | 告警标签浅底 |
+| `--sm-warning` | `#8a5200` | `#d9a441` | 透传提示、未保存草稿、3xx/4xx 提示 |
+| `--sm-warning-soft` | `#fdf8ec` | `rgba(217, 164, 65, 0.11)` | 告警标签浅底 |
+| `--sm-warning-border` | `#ead8b1` | `rgba(217, 164, 65, 0.32)` | 告警标签与提示描边 |
 | `--sm-warning-dot` | `#d97706` | `#f59e0b` | 告警状态圆点 |
 | `--sm-danger` | `#b3352f` | `#ff8585` | 端口冲突、损坏 JSON、5xx、危险操作（实算 ≥ 4.5:1） |
 | `--sm-danger-soft` | `#f7e5e3` | `rgba(255, 133, 133, 0.14)` | 错误徽标与危险态浅底 |
+| `--sm-danger-border` | `#ebc2bd` | `rgba(255, 133, 133, 0.36)` | 错误徽标与危险按钮描边 |
 | `--sm-danger-dot` | `#dc2626` | `#ef4444` | 错误/故障状态圆点 |
 | `--sm-code-bg` | `#fafbfc` | `#16181d` | Monaco 编辑器与代码/JSON 预览底 |
 | `--sm-code-border` | `#e2e8f0` | `#2e3036` | 代码容器边框 |
@@ -107,11 +109,14 @@
 
 ```css
 :root {
-  /* 西文与数字统一自托管静态 Inter（400/500/600/700，latin 切片，100% 离线）；
-     中文走各 OS 原生带 ClearType / CoreText / FreeType hinting 的字体，
-     不在 Windows 强载无 hinting 的 CJK Webfont（防止 1x DPI 发虚），也不裸用 system-ui。 */
+  /* 三端统一离线自托管字体栈：
+     西文与数字走静态 Inter（400/500/600/700），
+     中文走可变字重 Noto Sans SC Variable（100–900，按 unicode-range 分片离线打包），
+     彻底消除 Windows 下微软雅黑仅有 400/700 两档导致的字重断层与跨端观感割裂。 */
   --sm-font-sans:
     'Inter',
+    'Noto Sans SC Variable',
+    'Noto Sans SC',
     -apple-system,
     BlinkMacSystemFont,
     'PingFang SC',
@@ -120,10 +125,10 @@
     'Microsoft YaHei UI',
     'Microsoft YaHei',
     'Noto Sans CJK SC',
-    'Noto Sans SC',
     sans-serif;
 
-  /* 自托管 JetBrains Mono（400/500），回落三端原生等宽 */
+  /* 自托管 JetBrains Mono（400/500/600/700），显式追加中文无衬线回退，
+     防止 Windows Chromium/WebView2 在中文字符处回退点阵宋体（NSimSun / SimSun）。 */
   --sm-font-mono:
     'JetBrains Mono',
     ui-monospace,
@@ -131,19 +136,23 @@
     Menlo,
     Consolas,
     'Liberation Mono',
+    'Noto Sans SC Variable',
+    'Noto Sans SC',
+    'PingFang SC',
+    'Microsoft YaHei UI',
     monospace;
 }
 ```
 
-- **禁止假粗体**：全局设置 `font-synthesis-weight: none;`，杜绝浏览器在微软雅黑 500/600 档位合成发糊粗体。
+- **禁止假粗体**：全局设置 `font-synthesis-weight: none;`，配合可变字重 `Noto Sans SC Variable` 与完整 `400/500/600/700` 档位的 `Inter` / `JetBrains Mono`，杜绝伪粗体发糊或字重塌陷。
 - **平滑渲染按 DPI 隔离**：仅在 `@media (min-resolution: 2dppx)`（macOS Retina / 4K 高分屏）启用 `-webkit-font-smoothing: antialiased;`，**严禁**在 Windows 100% 1x DPI 下全局开启（会破坏 ClearType 亚像素清晰度）。
-- **等宽对齐数字**：端口号（`:9001`）、HTTP 状态码（`200`）、耗时（`64ms`）、时间戳（`16:52:01`）与日志序号一律施加 `font-family: var(--sm-font-mono); font-variant-numeric: tabular-nums;`。
+- **等宽对齐数字与中文排版隔离**：端口号（`:9001`）、HTTP 状态码（`200`）、耗时（`64ms`）、时间戳（`16:52:01`）与日志序号使用 `.sm-mono-num` / `.sm-mono`；纯中文列头、筛选计数与耗时阶段标签使用 `--sm-font-sans`（必要时配 `.sm-tabular`）。
 
 ### 3.2 三端窗口标题栏、快捷键与滚动条差异
 
 | 维度 | macOS (WKWebView) | Windows (WebView2) | Linux (WebKitGTK) |
 | :--- | :--- | :--- | :--- |
-| **标题栏** | `titleBarStyle: "Overlay"`；40px 顶栏左侧预留 `--sm-macos-traffic-inset: 78px` 安全区 + `data-tauri-drag-region` 拖拽空白区 | 系统原生标题栏（避免自绘最小化/最大化/关闭按钮在 125%/150% DPI 错位），顶栏左内距 `12px` | 系统原生标题栏（兼容 GNOME/KDE/Wayland 窗口装饰），顶栏左内距 `12px` |
+| **标题栏** | `titleBarStyle: "Overlay"` + 原生系统顶部菜单栏；顶栏左侧预留 `--sm-topbar-left-inset: 78px` 安全区 + `data-tauri-drag-region` 拖拽空白区 | 无原生装饰边框（`set_decorations(false)`）；顶部 `34px` 一体式自定义标题菜单栏（品牌图标 + 文件/编辑/视图/Mock/抓包/窗口/帮助菜单 + 拖拽标题区 + 最小化/最大化还原/关闭按钮），主题与字体 100% 统一；非最大化保留 1px 外框 | 无原生装饰边框（`set_decorations(false)`）；顶部 `34px` 一体式自定义标题菜单栏（与 Windows 对齐），顶栏左内距 `12px`；非最大化保留 1px 外框 |
 | **快捷键显示** | `formatShortcut()` 输出 `⌘K` / `⌘S` / `⌘↵` / `⌘\` | 输出 `Ctrl+K` / `Ctrl+S` / `Ctrl+Enter` / `Ctrl+\` | 输出 `Ctrl+K` / `Ctrl+S` / `Ctrl+Enter` / `Ctrl+\` |
 | **滚动条** | 覆层滚动条，配合 `::-webkit-scrollbar` 6px 细轨 | 经典占位滚动条，**必须**在树面板/流量表/滚动容器加 `scrollbar-gutter: stable` 防止内容横跳 | `scrollbar-width: thin` + `scrollbar-color` + `::-webkit-scrollbar` 双写兼容 |
 

@@ -13,29 +13,92 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::capture::capture_store::CaptureStore;
-use crate::capture::proxy_server::CAPTURE_HOP_HEADER;
+use crate::capture::proxy_server::{
+    CAPTURE_HOP_HEADER, CAPTURE_REPLAY_NO_RECORD_HEADER, UPSTREAM_PROXY_SECRET_SCOPE,
+};
 use crate::capture::types::{
-    classify_resource_type, CaptureEntryDetail, CaptureEntryRecord, CaptureEntrySummary,
-    CaptureSettings, CaptureTiming, ReplayAdvancedReport, ReplayAdvancedRequest, TlsCaptureState,
+    classify_resource_type_with_context, CaptureEntryDetail, CaptureEntryRecord,
+    CaptureEntrySummary, CaptureSettings, CaptureTiming, ReplayAdvancedReport,
+    ReplayAdvancedRequest, TlsCaptureState,
 };
 use crate::error::DesktopHostError;
+use crate::keyring::KeyringVault;
 
-/// Replays a single captured entry and records the result as a new entry marked `is_replay = true`.
-pub async fn replay_single_entry(
-    store: &CaptureStore,
+fn build_replay_client(
     settings: &CaptureSettings,
     capture_proxy_url: Option<&str>,
     upstream_proxy_url: Option<&str>,
-    entry_id: &str,
+    root_ca_pem: Option<&str>,
+    vault: Option<&KeyringVault>,
     skip_breakpoints: bool,
-    next_seq: impl Fn() -> i64,
-) -> Result<(CaptureEntryDetail, CaptureEntryRecord), DesktopHostError> {
-    let source = store
-        .get_entry_record(entry_id)
-        .await?
-        .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
+) -> Result<(Client, bool), DesktopHostError> {
+    let via_capture_proxy = !skip_breakpoints && capture_proxy_url.is_some();
+    let timeout_secs = if via_capture_proxy {
+        settings.breakpoint_timeout_secs.saturating_add(30)
+    } else {
+        30
+    };
+    let mut client_builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .danger_accept_invalid_certs(settings.allow_insecure_upstream);
 
+    if via_capture_proxy {
+        if let Some(proxy_url) = capture_proxy_url {
+            if let Ok(proxy) = Proxy::all(proxy_url) {
+                client_builder = client_builder.proxy(proxy);
+            }
+        }
+        if let Some(pem) = root_ca_pem {
+            if let Ok(cert) = reqwest::Certificate::from_pem(pem.as_bytes()) {
+                client_builder = client_builder.add_root_certificate(cert);
+            }
+        }
+    } else if let Some(up) = upstream_proxy_url {
+        if let Ok(mut proxy) = Proxy::all(up) {
+            if let Some(v) = vault {
+                if let Ok(Some(cred)) =
+                    v.resolve_secret_ref(&format!("{UPSTREAM_PROXY_SECRET_SCOPE}/auth"))
+                {
+                    let trimmed = cred.trim();
+                    if !trimmed.is_empty() {
+                        let (user, pass) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+                        proxy = proxy.basic_auth(user, pass);
+                    }
+                }
+            }
+            client_builder = client_builder.proxy(proxy);
+        }
+    } else {
+        client_builder = client_builder.no_proxy();
+    }
+
+    let client = client_builder.build().map_err(|err| {
+        DesktopHostError::internal(
+            format!("创建重放 HTTP 客户端失败：{err}"),
+            format!("Failed to build replay HTTP client: {err}"),
+        )
+    })?;
+    Ok((client, via_capture_proxy))
+}
+
+fn validate_replay_source(source: &CaptureEntryRecord) -> Result<(Method, Url), DesktopHostError> {
     let src_sum = &source.detail.summary;
+    if src_sum.method.eq_ignore_ascii_case("CONNECT")
+        || !matches!(src_sum.scheme.as_str(), "http" | "https")
+    {
+        return Err(DesktopHostError::new(
+            "capture.replay_unsupported_protocol",
+            format!(
+                "暂不支持重放 {} {} 请求（仅支持 HTTP/HTTPS）",
+                src_sum.method, src_sum.scheme
+            ),
+            format!(
+                "Replaying {} {} requests is unsupported (HTTP/HTTPS only)",
+                src_sum.method, src_sum.scheme
+            ),
+        ));
+    }
     let url_str = build_entry_url(src_sum);
     let parsed_url = Url::parse(&url_str).map_err(|err| {
         DesktopHostError::new(
@@ -51,32 +114,21 @@ pub async fn replay_single_entry(
             format!("Invalid replay HTTP method: {err}"),
         )
     })?;
+    Ok((method, parsed_url))
+}
 
-    let mut client_builder = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .danger_accept_invalid_certs(settings.allow_insecure_upstream);
-
-    if !skip_breakpoints {
-        if let Some(proxy_url) = capture_proxy_url {
-            if let Ok(proxy) = Proxy::all(proxy_url) {
-                client_builder = client_builder.proxy(proxy);
-            }
-        }
-    } else if let Some(up) = upstream_proxy_url {
-        if let Ok(proxy) = Proxy::all(up) {
-            client_builder = client_builder.proxy(proxy);
-        }
-    } else {
-        client_builder = client_builder.no_proxy();
-    }
-
-    let client = client_builder.build().map_err(|err| {
-        DesktopHostError::internal(
-            format!("创建重放 HTTP 客户端失败：{err}"),
-            format!("Failed to build replay HTTP client: {err}"),
-        )
-    })?;
-
+#[allow(clippy::too_many_arguments)]
+async fn execute_replay_request(
+    client: &Client,
+    source: &CaptureEntryRecord,
+    method: Method,
+    parsed_url: Url,
+    settings: &CaptureSettings,
+    upstream_proxy_url: Option<&str>,
+    via_capture_proxy: bool,
+    next_seq: i64,
+) -> (CaptureEntryDetail, CaptureEntryRecord) {
+    let src_sum = &source.detail.summary;
     let mut req_builder = client.request(method, parsed_url);
     let mut forwarded_headers = BTreeMap::new();
     for (k, v) in &source.detail.request_headers {
@@ -86,14 +138,16 @@ pub async fn replay_single_entry(
             || lower == "transfer-encoding"
             || lower == "accept-encoding"
             || lower == CAPTURE_HOP_HEADER
+            || lower == CAPTURE_REPLAY_NO_RECORD_HEADER
+            || lower == "x-simmock-skip-breakpoints"
         {
             continue;
         }
         req_builder = req_builder.header(k.as_str(), v.as_str());
         forwarded_headers.insert(k.clone(), v.clone());
     }
-    if skip_breakpoints {
-        req_builder = req_builder.header("x-simmock-skip-breakpoints", "1");
+    if via_capture_proxy {
+        req_builder = req_builder.header(CAPTURE_REPLAY_NO_RECORD_HEADER, "1");
     }
     if !source.request_body_blob.is_empty() {
         req_builder = req_builder.body(source.request_body_blob.clone());
@@ -103,41 +157,102 @@ pub async fn replay_single_entry(
     let started = Instant::now();
     let resp_result = req_builder.send().await;
 
-    let (status_code, reason, resp_headers, resp_bytes, error_code, error_message) = match resp_result
-    {
-        Ok(resp) => {
+    let preview_limit = settings.body_preview_max_bytes;
+    let (
+        status_code,
+        reason,
+        resp_headers,
+        resp_preview_bytes,
+        total_resp_bytes,
+        resp_truncated,
+        error_code,
+        error_message,
+    ) = match resp_result {
+        Ok(mut resp) => {
             let status = resp.status();
             let reason_str = status.canonical_reason().unwrap_or("").to_string();
-            let mut hdrs = BTreeMap::new();
+            let mut hdrs: BTreeMap<String, String> = BTreeMap::new();
             for (k, v) in resp.headers() {
                 if let Ok(s) = v.to_str() {
-                    hdrs.insert(k.to_string(), s.to_string());
+                    let key = k.to_string();
+                    let sep = if key.eq_ignore_ascii_case("set-cookie") {
+                        "\n"
+                    } else {
+                        ", "
+                    };
+                    if let Some(existing) = hdrs.get_mut(&key) {
+                        existing.push_str(sep);
+                        existing.push_str(s);
+                    } else {
+                        hdrs.insert(key, s.to_string());
+                    }
                 }
             }
-            let bytes = resp.bytes().await.unwrap_or_default().to_vec();
-            (Some(status.as_u16()), reason_str, hdrs, bytes, None, None)
+            let mut preview_buf = Vec::new();
+            let mut total_bytes: u64 = 0;
+            let mut truncated = false;
+            let mut read_err: Option<String> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        total_bytes += chunk.len() as u64;
+                        if preview_buf.len() < preview_limit {
+                            let remain = preview_limit - preview_buf.len();
+                            if chunk.len() <= remain {
+                                preview_buf.extend_from_slice(&chunk);
+                            } else {
+                                preview_buf.extend_from_slice(&chunk[..remain]);
+                                truncated = true;
+                            }
+                        } else if !chunk.is_empty() {
+                            truncated = true;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        read_err = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+            let err_code = read_err
+                .as_ref()
+                .map(|_| "capture.replay_body_read_failed".to_string());
+            (
+                Some(status.as_u16()),
+                reason_str,
+                hdrs,
+                preview_buf,
+                total_bytes,
+                truncated,
+                err_code,
+                read_err,
+            )
         }
         Err(err) => (
             None,
             String::new(),
             BTreeMap::new(),
             Vec::new(),
+            0,
+            false,
             Some("capture.replay_failed".to_string()),
             Some(err.to_string()),
         ),
     };
 
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let preview_limit = settings.body_preview_max_bytes;
-    let resp_truncated = resp_bytes.len() > preview_limit;
-    let resp_slice = if resp_truncated {
-        &resp_bytes[..preview_limit]
-    } else {
-        &resp_bytes
-    };
+    let resp_slice = resp_preview_bytes.as_slice();
     let (resp_preview, resp_is_b64) = match std::str::from_utf8(resp_slice) {
         Ok(s) => (s.to_string(), false),
-        Err(_) => (BASE64_STD.encode(resp_slice), true),
+        Err(err) => {
+            if resp_truncated && err.error_len().is_none() && err.valid_up_to() > 0 {
+                let valid = &resp_slice[..err.valid_up_to()];
+                (String::from_utf8_lossy(valid).to_string(), false)
+            } else {
+                (BASE64_STD.encode(resp_slice), true)
+            }
+        }
     };
     let content_type = resp_headers
         .iter()
@@ -155,7 +270,7 @@ pub async fn replay_single_entry(
     let detail = CaptureEntryDetail {
         summary: CaptureEntrySummary {
             id: new_id,
-            seq_no: next_seq(),
+            seq_no: next_seq,
             scheme: src_sum.scheme.clone(),
             host: src_sum.host.clone(),
             port: src_sum.port,
@@ -164,13 +279,18 @@ pub async fn replay_single_entry(
             query_string: src_sum.query_string.clone(),
             status_code,
             content_type: content_type.clone(),
-            resource_type: classify_resource_type(&content_type, &src_sum.path),
+            resource_type: classify_resource_type_with_context(
+                &src_sum.method,
+                &src_sum.path,
+                &forwarded_headers,
+                &content_type,
+            ),
             tls_state,
             is_replay: true,
             intercepted_phase: None,
             error_code,
             request_size: source.request_body_blob.len() as u64,
-            response_size: resp_bytes.len() as u64,
+            response_size: total_resp_bytes,
             duration_ms: total_ms,
             started_at_ms,
             req_truncated: false,
@@ -178,6 +298,10 @@ pub async fn replay_single_entry(
             is_binary: resp_is_b64,
             matched_rule: None,
             ws_frame_count: 0,
+            client_app_id: Some(crate::capture::app_resolver::REPLAY_CLIENT_APP_ID.to_string()),
+            client_app_name: Some(crate::capture::app_resolver::REPLAY_CLIENT_APP_NAME.to_string()),
+            client_pid: Some(std::process::id()),
+            client_app_kind: crate::capture::types::ClientAppKind::Replay,
         },
         reason,
         protocol: "HTTP/1.1".to_string(),
@@ -201,18 +325,62 @@ pub async fn replay_single_entry(
 
     let record = CaptureEntryRecord {
         detail: detail.clone(),
-        request_body_blob: source.request_body_blob,
+        request_body_blob: source.request_body_blob.clone(),
         response_body_blob: resp_slice.to_vec(),
     };
-    Ok((detail, record))
+    (detail, record)
+}
+
+/// Replays a single captured entry and records the result as a new entry marked `is_replay = true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn replay_single_entry(
+    store: &CaptureStore,
+    settings: &CaptureSettings,
+    capture_proxy_url: Option<&str>,
+    upstream_proxy_url: Option<&str>,
+    root_ca_pem: Option<&str>,
+    vault: Option<&KeyringVault>,
+    entry_id: &str,
+    skip_breakpoints: bool,
+    next_seq: impl Fn() -> i64,
+) -> Result<(CaptureEntryDetail, CaptureEntryRecord), DesktopHostError> {
+    let source = store
+        .get_entry_record(entry_id)
+        .await?
+        .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
+
+    let (method, parsed_url) = validate_replay_source(&source)?;
+    let (client, via_capture_proxy) = build_replay_client(
+        settings,
+        capture_proxy_url,
+        upstream_proxy_url,
+        root_ca_pem,
+        vault,
+        skip_breakpoints,
+    )?;
+
+    Ok(execute_replay_request(
+        &client,
+        &source,
+        method,
+        parsed_url,
+        settings,
+        upstream_proxy_url,
+        via_capture_proxy,
+        next_seq(),
+    )
+    .await)
 }
 
 /// Runs concurrent batch replay respecting `count (1..=100)`, `concurrency (1..=10)`, and `interval_ms`.
+#[allow(clippy::too_many_arguments)]
 pub async fn replay_advanced(
     store: CaptureStore,
     settings: CaptureSettings,
     capture_proxy_url: Option<String>,
     upstream_proxy_url: Option<String>,
+    root_ca_pem: Option<String>,
+    vault: Option<KeyringVault>,
     req: ReplayAdvancedRequest,
     next_seq: Arc<dyn Fn() -> i64 + Send + Sync>,
     on_record: Arc<dyn Fn(CaptureEntryRecord) + Send + Sync>,
@@ -236,6 +404,24 @@ pub async fn replay_advanced(
         ));
     }
 
+    let source = store
+        .get_entry_record(&req.entry_id)
+        .await?
+        .ok_or_else(|| DesktopHostError::not_found("抓包记录", "Capture entry"))?;
+    let (method, parsed_url) = validate_replay_source(&source)?;
+    let (client, via_capture_proxy) = build_replay_client(
+        &settings,
+        capture_proxy_url.as_deref(),
+        upstream_proxy_url.as_deref(),
+        root_ca_pem.as_deref(),
+        vault.as_ref(),
+        req.skip_breakpoints,
+    )?;
+    let source = Arc::new(source);
+    let client = Arc::new(client);
+    let settings = Arc::new(settings);
+    let upstream_proxy = upstream_proxy_url.map(Arc::from);
+
     let sem = Arc::new(Semaphore::new(req.concurrency));
     let mut handles = Vec::with_capacity(req.count);
     for idx in 0..req.count {
@@ -245,32 +431,30 @@ pub async fn replay_advanced(
         let permit = sem.clone().acquire_owned().await.map_err(|_| {
             DesktopHostError::internal("重放信号量已关闭", "Replay semaphore closed")
         })?;
-        let store_c = store.clone();
-        let settings_c = settings.clone();
-        let cap_proxy_c = capture_proxy_url.clone();
-        let up_proxy_c = upstream_proxy_url.clone();
-        let entry_id_c = req.entry_id.clone();
-        let skip_bp = req.skip_breakpoints;
+        let client_c = Arc::clone(&client);
+        let source_c = Arc::clone(&source);
+        let settings_c = Arc::clone(&settings);
+        let method_c = method.clone();
+        let url_c = parsed_url.clone();
+        let up_proxy_c: Option<Arc<str>> = upstream_proxy.clone();
         let next_seq_c = Arc::clone(&next_seq);
         let on_record_c = Arc::clone(&on_record);
 
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            let res = replay_single_entry(
-                &store_c,
+            let (detail, rec) = execute_replay_request(
+                &client_c,
+                &source_c,
+                method_c,
+                url_c,
                 &settings_c,
-                cap_proxy_c.as_deref(),
                 up_proxy_c.as_deref(),
-                &entry_id_c,
-                skip_bp,
-                || next_seq_c(),
+                via_capture_proxy,
+                next_seq_c(),
             )
             .await;
-            if let Ok((ref detail, ref rec)) = res {
-                on_record_c(rec.clone());
-                return Ok(detail.clone());
-            }
-            Err(res.unwrap_err())
+            on_record_c(rec);
+            detail
         }));
     }
 
@@ -281,7 +465,7 @@ pub async fn replay_advanced(
 
     for handle in handles {
         match handle.await {
-            Ok(Ok(detail)) => {
+            Ok(detail) => {
                 latencies.push(detail.summary.duration_ms);
                 entry_ids.push(detail.summary.id);
                 if detail.summary.error_code.is_none()
@@ -292,7 +476,7 @@ pub async fn replay_advanced(
                     failed += 1;
                 }
             }
-            _ => {
+            Err(_) => {
                 failed += 1;
             }
         }

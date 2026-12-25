@@ -13,12 +13,14 @@ import {
 import { hostClient } from '../../services/hostClient.ts'
 import { useCaptureStore } from '../../stores/capture.ts'
 import { useWorkbenchStore } from '../../stores/workbench.ts'
+import { formatHostError } from '../../utils/hostError.ts'
+import { detectClientPlatform } from '../../utils/shortcut.ts'
 
 const { t } = useI18n()
 const capture = useCaptureStore()
 const workbench = useWorkbenchStore()
 
-const activeOsTab = ref<'macos' | 'windows' | 'linux'>('macos')
+const activeOsTab = ref<'macos' | 'windows' | 'linux'>(detectClientPlatform())
 const busy = ref(false)
 
 const trustLabel = computed(() => {
@@ -64,11 +66,15 @@ async function handleExport(): Promise<void> {
   busy.value = true
   try {
     const dest = await hostClient.saveFile('simmock-root-ca.crt')
-    const target = dest || 'simmock-root-ca.crt'
-    const res = await capture.exportCa(target)
+    if (!dest) return
+    const res = await capture.exportCa(dest)
     if (res) {
       capture.setNotice('success', t('capture.toast.caExported'))
+    } else if (capture.lastError) {
+      capture.setNotice('danger', formatHostError(capture.lastError, workbench.locale))
     }
+  } catch (err: unknown) {
+    capture.setNotice('danger', formatHostError(err, workbench.locale))
   } finally {
     busy.value = false
   }
@@ -104,14 +110,14 @@ async function handleRegenerate(): Promise<void> {
 async function handleCopyCmd(): Promise<void> {
   try {
     await navigator.clipboard.writeText(platformCmd.value)
-    capture.setNotice('success', t('capture.toast.urlCopied'))
+    capture.setNotice('success', t('capture.toast.envCmdCopied'))
   } catch {
     // Non-fatal in headless test environments.
   }
 }
 
 function handleKeyDown(event: KeyboardEvent): void {
-  if (capture.certGuideOpen && event.key === 'Escape') {
+  if (capture.certGuideOpen && !workbench.confirmDialog && event.key === 'Escape') {
     closeModal()
   }
 }

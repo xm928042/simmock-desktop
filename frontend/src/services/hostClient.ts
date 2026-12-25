@@ -18,6 +18,7 @@ import {
   normalizePathForCompare,
   resolveWorkspaceDataDirPreview,
 } from '../utils/workspacePath.ts'
+import { classifyCaptureResourceType } from '../utils/captureHelpers.ts'
 import {
   EVENT_CAPTURE_ENTRY_BATCH,
   EVENT_CAPTURE_INTERCEPT_PENDING,
@@ -36,6 +37,9 @@ import {
   type CaptureRewriteRule,
   type CaptureSettings,
   type CaptureStatus,
+  type CaptureUndoActionKind,
+  type CaptureUndoMeta,
+  type CaptureUndoResult,
   type InterceptPendingEvent,
   type InterceptResolution,
   type MenuActionEvent,
@@ -43,6 +47,7 @@ import {
   type ReplayAdvancedReport,
   type ReplayAdvancedRequest,
   type SysProxySnapshot,
+  type UpstreamProxyProbeResult,
   type ActiveLoadRunSummary,
   type BankOperationExecuteRequest,
   type BankOperationResult,
@@ -111,7 +116,7 @@ import {
 } from '../types/host.ts'
 
 // =============================================================================
-// Canonical IPC Command Registry (71 canonical commands in Rust)
+// Canonical IPC Command Registry (117 canonical commands in Rust)
 // =============================================================================
 
 export const HOST_IPC_COMMANDS = {
@@ -187,7 +192,7 @@ export const HOST_IPC_COMMANDS = {
   secretDelete: 'secret_delete',
   secretListKeys: 'secret_list_keys',
   secretHas: 'secret_has',
-  // Platform, Window, Dialog & Tray (9)
+  // Platform, Window, Dialog & Tray (10)
   getPlatformInfo: 'get_platform_info',
   setWindowThemeBg: 'set_window_theme_bg',
   openLogsDir: 'open_logs_dir',
@@ -197,6 +202,7 @@ export const HOST_IPC_COMMANDS = {
   updateTrayServices: 'update_tray_services',
   setCloseBehavior: 'set_close_behavior',
   setAppLocale: 'set_app_locale',
+  appQuit: 'app_quit',
   // HTTP/HTTPS Traffic Capture Proxy (29)
   captureGetStatus: 'capture_get_status',
   captureStart: 'capture_start',
@@ -206,6 +212,7 @@ export const HOST_IPC_COMMANDS = {
   captureUpdateSettings: 'capture_update_settings',
   captureSetSystemProxy: 'capture_set_system_proxy',
   captureDetectUpstreamProxy: 'capture_detect_upstream_proxy',
+  captureProbeUpstreamProxy: 'capture_probe_upstream_proxy',
   captureCheckStaleProxySnapshot: 'capture_check_stale_proxy_snapshot',
   captureRestoreStaleProxy: 'capture_restore_stale_proxy',
   captureDismissStaleProxy: 'capture_dismiss_stale_proxy',
@@ -227,7 +234,10 @@ export const HOST_IPC_COMMANDS = {
   captureGetEntryDetail: 'capture_get_entry_detail',
   captureDeleteEntries: 'capture_delete_entries',
   captureDeleteEntriesByHost: 'capture_delete_entries_by_host',
+  captureDeleteEntriesByApp: 'capture_delete_entries_by_app',
   captureClearEntries: 'capture_clear_entries',
+  captureUndoEntries: 'capture_undo_entries',
+  captureRedoEntries: 'capture_redo_entries',
   captureReplayEntry: 'capture_replay_entry',
   captureReplayAdvanced: 'capture_replay_advanced',
   captureExportHar: 'capture_export_har',
@@ -1303,6 +1313,9 @@ export function createBrowserDemoTransport(): HostTransport {
     throttle_download_kbps: 0,
     throttle_upload_kbps: 0,
     hidden_hosts: [],
+    identify_client_app: true,
+    hidden_apps: [],
+    pinned_bookmarks: [],
   }
   let demoCaptureStatus: CaptureStatus = {
     running: false,
@@ -1311,6 +1324,7 @@ export function createBrowserDemoTransport(): HostTransport {
     recording_paused: false,
     system_proxy_enabled: false,
     active_upstream_proxy: null,
+    upstream_proxy_error: null,
     breakpoints_enabled: false,
     intercept_request_enabled: false,
     intercept_response_enabled: false,
@@ -1322,6 +1336,10 @@ export function createBrowserDemoTransport(): HostTransport {
     ca_trust_state: 'untrusted',
     https_mitm_active: false,
     sys_proxy_override_interface: null,
+    can_undo: false,
+    can_redo: false,
+    next_undo: null,
+    next_redo: null,
   }
   const computeDemoMitmActive = (): boolean => {
     if (demoCaptureSettings.https_decrypt_mode === 'http_only') return false
@@ -1333,7 +1351,71 @@ export function createBrowserDemoTransport(): HostTransport {
   let demoCaptureBreakpoints: CaptureBreakpointRule[] = []
   let demoCaptureRewriteRules: CaptureRewriteRule[] = []
   const demoCaptureEntries: CaptureEntryDetail[] = []
+  interface DemoCaptureUndoStep {
+    step_id: number
+    action_kind: CaptureUndoActionKind
+    host: string | null
+    entries: CaptureEntryDetail[]
+    max_seq: number
+    reset_from_seq: number
+  }
+  let demoCaptureUndoStepSeq = 0
+  const demoCaptureUndoPast: DemoCaptureUndoStep[] = []
+  const demoCaptureUndoFuture: DemoCaptureUndoStep[] = []
+  const maxDemoPastSeq = (): number => {
+    let max = 0
+    for (const step of demoCaptureUndoPast) {
+      const candidate = Math.max(step.max_seq, step.reset_from_seq)
+      if (candidate > max) max = candidate
+    }
+    return max
+  }
+  const demoStepMeta = (step: DemoCaptureUndoStep): CaptureUndoMeta => ({
+    step_id: step.step_id,
+    action_kind: step.action_kind,
+    affected_count: step.entries.length,
+    host: step.host,
+  })
+  const syncDemoCaptureUndoStatus = (): void => {
+    demoCaptureStatus = {
+      ...demoCaptureStatus,
+      total_captured: demoCaptureEntries.length,
+      can_undo: demoCaptureUndoPast.length > 0,
+      can_redo: demoCaptureUndoFuture.length > 0,
+      next_undo:
+        demoCaptureUndoPast.length > 0
+          ? demoStepMeta(demoCaptureUndoPast[demoCaptureUndoPast.length - 1])
+          : null,
+      next_redo:
+        demoCaptureUndoFuture.length > 0
+          ? demoStepMeta(demoCaptureUndoFuture[demoCaptureUndoFuture.length - 1])
+          : null,
+    }
+  }
+  const pushDemoCaptureUndo = (
+    action_kind: CaptureUndoActionKind,
+    host: string | null,
+    removedEntries: CaptureEntryDetail[],
+    reset_from_seq = 0,
+  ): void => {
+    if (removedEntries.length === 0) return
+    const max_seq = removedEntries.reduce((m, item) => Math.max(m, item.summary.seq_no), 0)
+    demoCaptureUndoStepSeq += 1
+    demoCaptureUndoPast.push({
+      step_id: demoCaptureUndoStepSeq,
+      action_kind,
+      host,
+      entries: removedEntries.map((item) => ({ ...item, summary: { ...item.summary } })),
+      max_seq,
+      reset_from_seq,
+    })
+    if (demoCaptureUndoPast.length > 20) {
+      demoCaptureUndoPast.shift()
+    }
+    demoCaptureUndoFuture.length = 0
+  }
   let demoCaptureSeq = 1
+  let demoCaptureIdSeq = 1
   const demoCaInfo: CaInfo = {
     subject: 'SimMock Local Proxy CA (DEMO)',
     fingerprint_sha256: 'A4:12:8E:30:9C:55:B2:01:44:7F:D1:8A:90:CE:12:55:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:9F',
@@ -3187,6 +3269,7 @@ export function createBrowserDemoTransport(): HostTransport {
       case HOST_IPC_COMMANDS.updateTrayServices:
       case HOST_IPC_COMMANDS.setCloseBehavior:
       case HOST_IPC_COMMANDS.setAppLocale:
+      case HOST_IPC_COMMANDS.appQuit:
         return undefined
 
       case HOST_IPC_COMMANDS.pickFolder:
@@ -3222,11 +3305,12 @@ export function createBrowserDemoTransport(): HostTransport {
         return { ...demoCaptureSettings }
       case HOST_IPC_COMMANDS.captureUpdateSettings: {
         const next = (args.settings ?? demoCaptureSettings) as CaptureSettings
-        demoCaptureSettings = { ...next }
+        demoCaptureSettings = cloneDeep(next)
         demoCaptureStatus = {
           ...demoCaptureStatus,
           port: next.port,
           bind_host: next.bind_host,
+          breakpoint_scope: next.breakpoint_scope,
           https_mitm_active: computeDemoMitmActive(),
         }
         emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
@@ -3246,6 +3330,16 @@ export function createBrowserDemoTransport(): HostTransport {
       }
       case HOST_IPC_COMMANDS.captureDetectUpstreamProxy:
         return demoCaptureStatus.active_upstream_proxy
+      case HOST_IPC_COMMANDS.captureProbeUpstreamProxy: {
+        const proxyUrl = typeof args.proxyUrl === 'string' && args.proxyUrl.trim()
+          ? args.proxyUrl.trim()
+          : demoCaptureStatus.active_upstream_proxy
+        return {
+          proxy_url: proxyUrl,
+          reachable: true,
+          error: null,
+        } satisfies UpstreamProxyProbeResult
+      }
       case HOST_IPC_COMMANDS.captureCheckStaleProxySnapshot:
         return demoCaptureStatus.stale_proxy_snapshot
       case HOST_IPC_COMMANDS.captureRestoreStaleProxy:
@@ -3362,40 +3456,180 @@ export function createBrowserDemoTransport(): HostTransport {
         demoCaptureStatus = { ...demoCaptureStatus, pending_intercept_count: 0 }
         emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
         return 0
-      case HOST_IPC_COMMANDS.captureListEntries:
-        return demoCaptureEntries.map((d) => ({ ...d.summary }))
+      case HOST_IPC_COMMANDS.captureListEntries: {
+        const f = args.filter as { limit?: number } | undefined
+        const lim = typeof f?.limit === 'number' && Number.isInteger(f.limit) && f.limit > 0
+          ? f.limit
+          : demoCaptureEntries.length
+        return demoCaptureEntries.slice(0, lim).map((d) => ({ ...d.summary }))
+      }
       case HOST_IPC_COMMANDS.captureGetEntryDetail: {
         const id = String(args.id ?? '')
         return demoCaptureEntries.find((d) => d.summary.id === id) ?? null
       }
       case HOST_IPC_COMMANDS.captureDeleteEntries: {
         const ids = new Set((args.ids as string[] | undefined) ?? [])
-        let removed = 0
+        const removedItems: CaptureEntryDetail[] = []
         for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
           if (ids.has(demoCaptureEntries[i].summary.id)) {
+            removedItems.push(demoCaptureEntries[i])
             demoCaptureEntries.splice(i, 1)
-            removed += 1
           }
         }
-        return removed
+        removedItems.sort((a, b) => b.summary.seq_no - a.summary.seq_no)
+        pushDemoCaptureUndo('delete_entries', null, removedItems)
+        syncDemoCaptureUndoStatus()
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return removedItems.length
       }
       case HOST_IPC_COMMANDS.captureDeleteEntriesByHost: {
-        const host = String(args.host ?? '').toLowerCase()
-        let removed = 0
+        const host = String(args.host ?? '').trim()
+        const lowerHost = host.toLowerCase()
+        const removedItems: CaptureEntryDetail[] = []
         for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
-          if (demoCaptureEntries[i].summary.host.toLowerCase() === host) {
+          if (demoCaptureEntries[i].summary.host.toLowerCase() === lowerHost) {
+            removedItems.push(demoCaptureEntries[i])
             demoCaptureEntries.splice(i, 1)
-            removed += 1
           }
         }
-        return removed
+        removedItems.sort((a, b) => b.summary.seq_no - a.summary.seq_no)
+        pushDemoCaptureUndo('delete_by_host', host, removedItems)
+        syncDemoCaptureUndoStatus()
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return removedItems.length
+      }
+      case HOST_IPC_COMMANDS.captureDeleteEntriesByApp: {
+        const appId = String(args.appId ?? args.app_id ?? '').trim()
+        const lowerApp = appId.toLowerCase()
+        const isUnknown = !lowerApp || lowerApp === '__unknown__'
+        const removedItems: CaptureEntryDetail[] = []
+        for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
+          const entryApp = (demoCaptureEntries[i].summary.client_app_id ?? '').trim().toLowerCase()
+          const matched = isUnknown ? !entryApp : entryApp === lowerApp
+          if (matched) {
+            removedItems.push(demoCaptureEntries[i])
+            demoCaptureEntries.splice(i, 1)
+          }
+        }
+        removedItems.sort((a, b) => b.summary.seq_no - a.summary.seq_no)
+        pushDemoCaptureUndo('delete_by_app', appId || '__unknown__', removedItems)
+        syncDemoCaptureUndoStatus()
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return removedItems.length
       }
       case HOST_IPC_COMMANDS.captureClearEntries: {
-        const count = demoCaptureEntries.length
+        const removedItems = [...demoCaptureEntries].sort(
+          (a, b) => b.summary.seq_no - a.summary.seq_no,
+        )
+        const oldAllocatedSeq = Math.max(0, demoCaptureSeq - 1)
+        const maxRemovedSeq = removedItems.reduce((m, item) => Math.max(m, item.summary.seq_no), 0)
+        const resetFromSeq = Math.max(oldAllocatedSeq, maxRemovedSeq, maxDemoPastSeq())
         demoCaptureEntries.length = 0
-        demoCaptureStatus = { ...demoCaptureStatus, total_captured: 0 }
+        demoCaptureSeq = 1
+        if (removedItems.length > 0) {
+          pushDemoCaptureUndo('clear_all', null, removedItems, resetFromSeq)
+        } else if (oldAllocatedSeq > 0 && demoCaptureUndoPast.length > 0) {
+          const top = demoCaptureUndoPast[demoCaptureUndoPast.length - 1]
+          top.reset_from_seq = Math.max(top.reset_from_seq, resetFromSeq)
+        }
+        syncDemoCaptureUndoStatus()
         emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
-        return count
+        return removedItems.length
+      }
+      case HOST_IPC_COMMANDS.captureUndoEntries: {
+        const step = demoCaptureUndoPast.pop()
+        if (!step) {
+          return {
+            performed: false,
+            step_id: null,
+            action_kind: null,
+            affected_count: 0,
+            host: null,
+            entries: [],
+            total_captured: demoCaptureEntries.length,
+            can_undo: Boolean(demoCaptureStatus.can_undo),
+            can_redo: Boolean(demoCaptureStatus.can_redo),
+            next_undo: demoCaptureStatus.next_undo ?? null,
+            next_redo: demoCaptureStatus.next_redo ?? null,
+          } satisfies CaptureUndoResult
+        }
+        if (step.reset_from_seq > 0) {
+          for (const item of demoCaptureEntries) {
+            item.summary.seq_no += step.reset_from_seq
+          }
+          demoCaptureSeq = Math.max(demoCaptureSeq + step.reset_from_seq, step.reset_from_seq + 1)
+        } else {
+          demoCaptureSeq = Math.max(demoCaptureSeq, step.max_seq + 1)
+        }
+        const byId = new Map(demoCaptureEntries.map((d) => [d.summary.id, d]))
+        for (const item of step.entries) {
+          byId.set(item.summary.id, { ...item, summary: { ...item.summary } })
+        }
+        const merged = [...byId.values()].sort((a, b) => b.summary.seq_no - a.summary.seq_no)
+        demoCaptureEntries.splice(0, demoCaptureEntries.length, ...merged)
+        demoCaptureUndoFuture.push(step)
+        syncDemoCaptureUndoStatus()
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return {
+          performed: true,
+          step_id: step.step_id,
+          action_kind: step.action_kind,
+          affected_count: step.entries.length,
+          host: step.host,
+          entries: demoCaptureEntries.map((d) => ({ ...d.summary })),
+          total_captured: demoCaptureEntries.length,
+          can_undo: Boolean(demoCaptureStatus.can_undo),
+          can_redo: Boolean(demoCaptureStatus.can_redo),
+          next_undo: demoCaptureStatus.next_undo ?? null,
+          next_redo: demoCaptureStatus.next_redo ?? null,
+        } satisfies CaptureUndoResult
+      }
+      case HOST_IPC_COMMANDS.captureRedoEntries: {
+        const step = demoCaptureUndoFuture.pop()
+        if (!step) {
+          return {
+            performed: false,
+            step_id: null,
+            action_kind: null,
+            affected_count: 0,
+            host: null,
+            entries: [],
+            total_captured: demoCaptureEntries.length,
+            can_undo: Boolean(demoCaptureStatus.can_undo),
+            can_redo: Boolean(demoCaptureStatus.can_redo),
+            next_undo: demoCaptureStatus.next_undo ?? null,
+            next_redo: demoCaptureStatus.next_redo ?? null,
+          } satisfies CaptureUndoResult
+        }
+        const idSet = new Set(step.entries.map((d) => d.summary.id))
+        for (let i = demoCaptureEntries.length - 1; i >= 0; i -= 1) {
+          if (idSet.has(demoCaptureEntries[i].summary.id)) {
+            demoCaptureEntries.splice(i, 1)
+          }
+        }
+        if (demoCaptureEntries.length === 0 && step.action_kind === 'clear_all') {
+          const oldAllocatedSeq = Math.max(0, demoCaptureSeq - 1)
+          step.reset_from_seq = Math.max(oldAllocatedSeq, step.max_seq, maxDemoPastSeq())
+          demoCaptureSeq = 1
+        } else {
+          step.reset_from_seq = 0
+        }
+        demoCaptureUndoPast.push(step)
+        syncDemoCaptureUndoStatus()
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
+        return {
+          performed: true,
+          step_id: step.step_id,
+          action_kind: step.action_kind,
+          affected_count: step.entries.length,
+          host: step.host,
+          entries: demoCaptureEntries.map((d) => ({ ...d.summary })),
+          total_captured: demoCaptureEntries.length,
+          can_undo: Boolean(demoCaptureStatus.can_undo),
+          can_redo: Boolean(demoCaptureStatus.can_redo),
+          next_undo: demoCaptureStatus.next_undo ?? null,
+          next_redo: demoCaptureStatus.next_redo ?? null,
+        } satisfies CaptureUndoResult
       }
       case HOST_IPC_COMMANDS.captureReplayEntry: {
         const id = String(args.entryId ?? args.entry_id ?? '')
@@ -3407,14 +3641,19 @@ export function createBrowserDemoTransport(): HostTransport {
           ...src,
           summary: {
             ...src.summary,
-            id: `demo-rpl-${demoCaptureSeq}`,
+            id: `demo-rpl-${demoCaptureIdSeq++}`,
             seq_no: demoCaptureSeq++,
             is_replay: true,
             started_at_ms: Date.now(),
           },
         }
         demoCaptureEntries.unshift(clone)
+        demoCaptureStatus = {
+          ...demoCaptureStatus,
+          total_captured: demoCaptureEntries.length,
+        }
         emitDemo(EVENT_CAPTURE_ENTRY_BATCH, [clone.summary])
+        emitDemo(EVENT_CAPTURE_STATUS_CHANGED, { ...demoCaptureStatus })
         return clone
       }
       case HOST_IPC_COMMANDS.captureReplayAdvanced: {
@@ -3445,7 +3684,16 @@ export function createBrowserDemoTransport(): HostTransport {
         )
       case HOST_IPC_COMMANDS.captureImportHar: {
         const raw = String(args.harJson ?? args.har_json ?? '')
-        const parsed = JSON.parse(raw) as { log?: { entries?: unknown[] } }
+        let parsed: { log?: { entries?: unknown[] } }
+        try {
+          parsed = JSON.parse(raw) as { log?: { entries?: unknown[] } }
+        } catch (err) {
+          throw hostError(
+            'capture.har_invalid',
+            `HAR 文件不是有效的 JSON：${String(err)}`,
+            `HAR file is not valid JSON: ${String(err)}`,
+          )
+        }
         if (!parsed.log || !Array.isArray(parsed.log.entries)) {
           throw hostError('capture.har_invalid', 'HAR 文件缺少 log.entries 数组', 'HAR missing log.entries')
         }
@@ -3499,17 +3747,26 @@ export function createBrowserDemoTransport(): HostTransport {
           const startedMs = startedIso ? Date.parse(startedIso) || Date.now() : Date.now()
           const durationMs = typeof rec.time === 'number' && Number.isFinite(rec.time) ? rec.time : 0
           const seqNo = demoCaptureSeq++
+          const method = typeof reqObj.method === 'string' ? reqObj.method.toUpperCase() : 'GET'
+          const resourceTypeHint =
+            typeof rec._resourceType === 'string' ? rec._resourceType : undefined
           const summary: CaptureEntrySummary = {
-            id: `demo-har-${seqNo}`,
+            id: `demo-har-${demoCaptureIdSeq++}`,
             seq_no: seqNo,
             scheme,
             host,
             port,
-            method: typeof reqObj.method === 'string' ? reqObj.method.toUpperCase() : 'GET',
+            method,
             path: pathPart,
             query_string: queryString,
             status_code: status,
-            resource_type: mime.includes('json') ? 'json' : mime.includes('html') ? 'html' : mime.startsWith('image/') ? 'image' : 'other',
+            resource_type: classifyCaptureResourceType(
+              method,
+              pathPart,
+              reqHeaders,
+              mime,
+              resourceTypeHint,
+            ),
             content_type: mime,
             tls_state: scheme === 'https' ? 'mitm_decrypted' : 'plain_http',
             is_replay: false,
@@ -3552,6 +3809,8 @@ export function createBrowserDemoTransport(): HostTransport {
           demoCaptureEntries.push(detail)
           imported.push({ ...summary })
         }
+        demoCaptureEntries.sort((a, b) => b.summary.seq_no - a.summary.seq_no)
+        imported.sort((a, b) => b.seq_no - a.seq_no)
         demoCaptureStatus = {
           ...demoCaptureStatus,
           total_captured: demoCaptureEntries.length,
@@ -4196,7 +4455,7 @@ export class HostClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Platform, Window, Dialog & Tray (8 commands)
+  // Platform, Window, Dialog & Tray (10 commands)
   // ---------------------------------------------------------------------------
 
   getPlatformInfo(): Promise<PlatformInfo> {
@@ -4237,6 +4496,10 @@ export class HostClient {
 
   setAppLocale(locale: 'zh-CN' | 'en-US'): Promise<void> {
     return this.invoke<void>(HOST_IPC_COMMANDS.setAppLocale, { locale })
+  }
+
+  appQuit(): Promise<void> {
+    return this.invoke<void>(HOST_IPC_COMMANDS.appQuit)
   }
 
   // ---------------------------------------------------------------------------
@@ -4307,6 +4570,12 @@ export class HostClient {
 
   captureDetectUpstreamProxy(): Promise<string | null> {
     return this.invoke<string | null>(HOST_IPC_COMMANDS.captureDetectUpstreamProxy)
+  }
+
+  captureProbeUpstreamProxy(proxyUrl?: string | null): Promise<UpstreamProxyProbeResult> {
+    return this.invoke<UpstreamProxyProbeResult>(HOST_IPC_COMMANDS.captureProbeUpstreamProxy, {
+      proxyUrl: proxyUrl ?? null,
+    })
   }
 
   captureCheckStaleProxySnapshot(): Promise<SysProxySnapshot | null> {
@@ -4419,8 +4688,20 @@ export class HostClient {
     return this.invoke<number>(HOST_IPC_COMMANDS.captureDeleteEntriesByHost, { host })
   }
 
+  captureDeleteEntriesByApp(appId: string): Promise<number> {
+    return this.invoke<number>(HOST_IPC_COMMANDS.captureDeleteEntriesByApp, { appId })
+  }
+
   captureClearEntries(): Promise<number> {
     return this.invoke<number>(HOST_IPC_COMMANDS.captureClearEntries)
+  }
+
+  captureUndoEntries(): Promise<CaptureUndoResult> {
+    return this.invoke<CaptureUndoResult>(HOST_IPC_COMMANDS.captureUndoEntries)
+  }
+
+  captureRedoEntries(): Promise<CaptureUndoResult> {
+    return this.invoke<CaptureUndoResult>(HOST_IPC_COMMANDS.captureRedoEntries)
   }
 
   captureReplayEntry(entryId: string, skipBreakpoints: boolean): Promise<CaptureEntryDetail> {

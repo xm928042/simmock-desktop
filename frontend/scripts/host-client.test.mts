@@ -20,6 +20,7 @@ import {
   type WsFrameMessage,
 } from '../src/types/host.ts'
 import {
+  detectLocalMockNotRunningError,
   formatHostError,
   isHostErrorCode,
   isPortInUseError,
@@ -117,11 +118,11 @@ test('contracts.ts stays synchronized with simmock-core generated contracts and 
   }
 })
 
-test('all 114 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
+test('all 119 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs', () => {
   const libRsPath = resolve(DESKTOP_ROOT, 'src-tauri/src/lib.rs')
   const libRs = readFileSync(libRsPath, 'utf8')
   const commands = Object.values(HOST_IPC_COMMANDS)
-  assert.equal(commands.length, 114)
+  assert.equal(commands.length, 119)
   for (const cmd of commands) {
     assert.ok(
       libRs.includes(`commands::${cmd},`),
@@ -130,7 +131,7 @@ test('all 114 canonical HOST_IPC_COMMANDS are registered in src-tauri/src/lib.rs
   }
 })
 
-test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
+test('HostClient maps all 119 IPC commands, camelCase Tauri arguments, Channels, and event listeners', async () => {
   const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = []
   const subscribed = new Map<string, (payload: unknown) => void>()
   let unlistened = 0
@@ -287,7 +288,7 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
   await client.secretListKeys('ws-1')
   await client.secretHas('ws-1', 'API_KEY')
 
-  // Platform, Dialog & Tray (9)
+  // Platform, Dialog & Tray (10)
   await client.getPlatformInfo()
   await client.setWindowThemeBg('dark')
   await client.openLogsDir()
@@ -297,6 +298,7 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
   await client.updateTrayServices([{ id: 'ws-1', name: 'Demo', port: 9000, running: true, request_count: 3 }])
   await client.setCloseBehavior(true)
   await client.setAppLocale('zh-CN')
+  await client.appQuit()
 
   // HTTP/HTTPS Traffic Capture Proxy (33)
   await client.captureGetStatus()
@@ -327,6 +329,7 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
   })
   await client.captureSetSystemProxy(true)
   await client.captureDetectUpstreamProxy()
+  await client.captureProbeUpstreamProxy('http://127.0.0.1:7890')
   await client.captureCheckStaleProxySnapshot()
   await client.captureRestoreStaleProxy()
   await client.captureDismissStaleProxy()
@@ -359,7 +362,10 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
   await client.captureGetEntryDetail('e-1')
   await client.captureDeleteEntries(['e-1'])
   await client.captureDeleteEntriesByHost('example.com')
+  await client.captureDeleteEntriesByApp('com.google.chrome')
   await client.captureClearEntries()
+  await client.captureUndoEntries()
+  await client.captureRedoEntries()
   await client.captureReplayEntry('e-1', true)
   await client.captureReplayAdvanced({
     entry_id: 'e-1',
@@ -391,7 +397,7 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
   await client.captureDeleteRewriteRule('rw-1')
   await client.captureGetLanInfo()
 
-  assert.equal(recorded.length, 114)
+  assert.equal(recorded.length, 119)
   const calledCmds = new Set(recorded.map((r) => r.cmd))
   for (const expectedCmd of Object.values(HOST_IPC_COMMANDS)) {
     assert.ok(calledCmds.has(expectedCmd), `Expected command "${expectedCmd}" to be invoked`)
@@ -399,6 +405,7 @@ test('HostClient maps all 114 IPC commands, camelCase Tauri arguments, Channels,
 
   // Verify Tauri v2 camelCase parameter keys on critical commands
   const byCmd = (cmd: string) => recorded.find((r) => r.cmd === cmd)?.args ?? {}
+  assert.deepEqual(byCmd('capture_probe_upstream_proxy'), { proxyUrl: 'http://127.0.0.1:7890' })
   assert.deepEqual(byCmd('debug_history_clear_returning'), { workspaceId: 'ws-1' })
   assert.deepEqual(byCmd('debug_history_restore'), { records: [sampleHistoryRecord] })
   assert.deepEqual(byCmd('debug_history_delete_batch'), { ids: ['hist-1'] })
@@ -546,6 +553,88 @@ test('hostError parses DesktopHostError, BilingualError, Error/JSON strings, por
     { port: null },
   )
   assert.equal(isPortInUseError(new Error('some unrelated error')), null)
+
+  // Local Mock not running detection
+  const baseCtx = {
+    hasActiveWorkspace: true,
+    mockRunning: false,
+    expectedMockPort: 9000,
+    requestUrl: 'http://127.0.0.1:9000/api/orders',
+  }
+  assert.deepEqual(
+    detectLocalMockNotRunningError(
+      {
+        code: 'desktop.mock_not_running',
+        message_zh: '当前请求指向本地 Mock 服务（127.0.0.1:9123），但 Mock 服务尚未启动',
+        message_en: 'This request targets the local Mock server (127.0.0.1:9123), which is not running.',
+      },
+      baseCtx,
+    ),
+    { port: 9123 },
+  )
+  const rawRefused = (target: string) => ({
+    code: 'runner.connect_failed',
+    message_zh: `网络连接失败：TCP 连接 \`${target}\` 失败: Connection refused (os error 61)`,
+    message_en: `Network connection failed: TCP connect to \`${target}\` failed: Connection refused (os error 61)`,
+  })
+  assert.deepEqual(detectLocalMockNotRunningError(rawRefused('127.0.0.1:9000'), baseCtx), {
+    port: 9000,
+  })
+  assert.deepEqual(
+    detectLocalMockNotRunningError(rawRefused('localhost:9000'), {
+      ...baseCtx,
+      requestUrl: 'http://localhost:9000/api',
+    }),
+    { port: 9000 },
+  )
+  assert.deepEqual(
+    detectLocalMockNotRunningError(rawRefused('[::1]:9000'), {
+      ...baseCtx,
+      requestUrl: 'ws://[::1]:9000/ws',
+    }),
+    { port: 9000 },
+  )
+  // Variable URL falls back to port extracted from error text
+  assert.deepEqual(
+    detectLocalMockNotRunningError(rawRefused('127.0.0.1:9000'), {
+      ...baseCtx,
+      requestUrl: '${vars.BASE_URL}/api',
+    }),
+    { port: 9000 },
+  )
+  // Mismatched port, external host, running mock, and non-refused error do not match
+  assert.equal(
+    detectLocalMockNotRunningError(rawRefused('127.0.0.1:8080'), {
+      ...baseCtx,
+      requestUrl: 'http://127.0.0.1:8080/api',
+    }),
+    null,
+  )
+  assert.equal(
+    detectLocalMockNotRunningError(rawRefused('example.com:9000'), {
+      ...baseCtx,
+      requestUrl: 'http://example.com:9000/api',
+    }),
+    null,
+  )
+  assert.equal(
+    detectLocalMockNotRunningError(rawRefused('127.0.0.1:9000'), {
+      ...baseCtx,
+      mockRunning: true,
+    }),
+    null,
+  )
+  assert.equal(
+    detectLocalMockNotRunningError(
+      {
+        code: 'runner.connect_failed',
+        message_zh: '网络连接失败：TLS 握手失败',
+        message_en: 'Network connection failed: TLS handshake failed',
+      },
+      baseCtx,
+    ),
+    null,
+  )
 
   // BilingualError conversion
   const bilingual = {

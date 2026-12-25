@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { protocolDisplayBadge } from '../../utils/apiDraft.ts'
 import {
@@ -16,7 +16,28 @@ const props = defineProps<{
 
 const { t } = useI18n()
 const cardRef = ref<HTMLElement | null>(null)
+const cardContentRef = ref<HTMLElement | null>(null)
+const hasPositioned = ref(false)
 const pos = ref<{ left: number; top: number }>({ left: 0, top: 0 })
+let posRafId: number | null = null
+let contentAnim: Animation | null = null
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function cancelHoverAnimations(): void {
+  if (posRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(posRafId)
+  }
+  posRafId = null
+  contentAnim?.cancel()
+  contentAnim = null
+}
 
 function updatePosition(estimatedHeight = 168): void {
   if (!props.payload || !props.anchorRect) return
@@ -47,18 +68,60 @@ watch(
   },
   { immediate: true },
 )
+watch(
+  () => Boolean(props.payload && props.anchorRect),
+  async (visible) => {
+    cancelHoverAnimations()
+    hasPositioned.value = false
+    if (!visible) return
+    await nextTick()
+    if (typeof requestAnimationFrame === 'function') {
+      posRafId = requestAnimationFrame(() => {
+        posRafId = null
+        if (props.payload && props.anchorRect) {
+          hasPositioned.value = true
+        }
+      })
+    } else {
+      hasPositioned.value = true
+    }
+  },
+)
+
+watch(
+  () => props.payload,
+  async (nextPayload, prevPayload) => {
+    if (!nextPayload || !prevPayload || !hasPositioned.value) return
+    await nextTick()
+    const el = cardContentRef.value
+    if (!el || typeof el.animate !== 'function') return
+    contentAnim?.cancel()
+    contentAnim = el.animate(
+      [{ opacity: 0.55 }, { opacity: 1 }],
+      { duration: prefersReducedMotion() ? 80 : 120, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' },
+    )
+  },
+)
+
+onBeforeUnmount(() => {
+  cancelHoverAnimations()
+})
 </script>
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="payload && anchorRect"
-      ref="cardRef"
-      class="sm-sidebar-hover-card"
-      role="tooltip"
-      :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
-    >
-      <template v-if="payload.kind === 'history'">
+    <Transition name="sm-hover-card">
+      <div
+        v-if="payload && anchorRect"
+        ref="cardRef"
+        class="sm-sidebar-hover-card"
+        :class="{ 'is-repositioning': hasPositioned }"
+        role="tooltip"
+        data-sm-motion-preserve
+        :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
+      >
+        <div ref="cardContentRef" class="hover-card-inner">
+          <template v-if="payload.kind === 'history'">
         <div class="hover-head">
           <span
             class="sm-proto-badge sm-proto-badge--sm"
@@ -139,8 +202,10 @@ watch(
             </div>
           </template>
         </div>
-      </template>
-    </div>
+          </template>
+        </div>
+      </div>
+    </Transition>
   </Teleport>
 </template>
 
@@ -157,9 +222,52 @@ watch(
   box-shadow: var(--sm-wb-shadow-popover);
   color: var(--sm-wb-text);
   pointer-events: none;
+}
+
+.sm-sidebar-hover-card.is-repositioning {
+  transition:
+    top 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    left 140ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.hover-card-inner {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.sm-hover-card-enter-active {
+  transition:
+    opacity 160ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 160ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-hover-card-leave-active {
+  transition:
+    opacity 110ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 110ms var(--sm-ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sm-hover-card-enter-from {
+  opacity: 0;
+  transform: translateX(-6px) scale(0.98);
+}
+
+.sm-hover-card-leave-to {
+  opacity: 0;
+  transform: translateX(-4px) scale(0.985);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sm-sidebar-hover-card.is-repositioning {
+    transition: none !important;
+  }
+
+  .sm-hover-card-enter-active,
+  .sm-hover-card-leave-active {
+    transform: none !important;
+    transition: opacity 100ms ease !important;
+  }
 }
 
 .hover-head {

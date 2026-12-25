@@ -25,6 +25,14 @@ pub struct SystemProxyState {
     pub services: Vec<NetworkServiceProxyState>,
     #[serde(default)]
     pub auto_config_url: Option<String>,
+    #[serde(default)]
+    pub raw_proxy_server: Option<String>,
+    #[serde(default)]
+    pub raw_proxy_override: Option<String>,
+    #[serde(default)]
+    pub linux_mode: Option<String>,
+    #[serde(default)]
+    pub linux_ignore_hosts: Option<String>,
 }
 
 /// Abstract OS proxy adapter (mocked in unit tests to never touch developer networking).
@@ -68,7 +76,13 @@ pub fn extract_detected_upstream_proxy(
         if let Some((host, port)) = candidate {
             let is_own = is_loopback_host(host) && port == own_port;
             if !is_own {
-                return Some(format!("http://{host}:{port}"));
+                let unbracketed = host.trim_matches(|c| c == '[' || c == ']');
+                let host_fmt = if unbracketed.contains(':') {
+                    format!("[{unbracketed}]")
+                } else {
+                    unbracketed.to_string()
+                };
+                return Some(format!("http://{host_fmt}:{port}"));
             }
         }
     }
@@ -76,8 +90,14 @@ pub fn extract_detected_upstream_proxy(
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]"
+    let lower = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback() || ip.is_unspecified())
+        .unwrap_or(false)
 }
 
 /// Production safe-Rust OS proxy backend covering macOS, Windows, and Linux.
@@ -237,16 +257,18 @@ pub(crate) fn parse_networksetup_proxy_info(stdout: &str) -> (bool, String, u16)
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::process::Command;
-
     use super::{
         parse_networksetup_proxy_info, parse_networksetup_services, NetworkServiceProxyState,
         SystemProxyState,
     };
     use crate::error::DesktopHostError;
+    use crate::process_util::background_std_command;
 
     fn run_networksetup(args: &[&str]) -> Result<String, DesktopHostError> {
-        let out = Command::new("networksetup").args(args).output().map_err(|err| {
+        let out = background_std_command("networksetup")
+            .args(args)
+            .output()
+            .map_err(|err| {
             DesktopHostError::new(
                 "capture.sys_proxy_failed",
                 format!("调用 macOS networksetup 失败：{err}"),
@@ -298,6 +320,10 @@ mod macos {
             platform: "macos".to_string(),
             services,
             auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         })
     }
 
@@ -315,11 +341,8 @@ mod macos {
             ));
         }
         let port_str = port.to_string();
+        let mut applied: Vec<&NetworkServiceProxyState> = Vec::with_capacity(snapshot.services.len());
         for svc in &snapshot.services {
-            run_networksetup(&["-setwebproxy", &svc.name, bind_host, &port_str])?;
-            run_networksetup(&["-setsecurewebproxy", &svc.name, bind_host, &port_str])?;
-            run_networksetup(&["-setwebproxystate", &svc.name, "on"])?;
-            run_networksetup(&["-setsecurewebproxystate", &svc.name, "on"])?;
             let mut args: Vec<&str> = vec!["-setproxybypassdomains", &svc.name];
             if bypass_domains.is_empty() {
                 args.push("Empty");
@@ -328,7 +351,25 @@ mod macos {
                     args.push(d.as_str());
                 }
             }
-            let _ = run_networksetup(&args);
+            let res = run_networksetup(&["-setwebproxy", &svc.name, bind_host, &port_str])
+                .and_then(|_| run_networksetup(&["-setsecurewebproxy", &svc.name, bind_host, &port_str]))
+                .and_then(|_| run_networksetup(&["-setwebproxystate", &svc.name, "on"]))
+                .and_then(|_| run_networksetup(&["-setsecurewebproxystate", &svc.name, "on"]))
+                .and_then(|_| run_networksetup(&args));
+            applied.push(svc);
+            if let Err(err) = res {
+                let partial = SystemProxyState {
+                    platform: snapshot.platform.clone(),
+                    services: applied.into_iter().cloned().collect(),
+                    auto_config_url: snapshot.auto_config_url.clone(),
+                    raw_proxy_server: None,
+                    raw_proxy_override: None,
+                    linux_mode: None,
+                    linux_ignore_hosts: None,
+                };
+                let _ = restore_snapshot(&partial);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -376,7 +417,7 @@ mod macos {
     pub fn detect_proxy_override_interface(expected_port: u16) -> Option<String> {
         use std::io::Write;
         use std::process::Stdio;
-        let mut child = Command::new("scutil")
+        let mut child = background_std_command("scutil")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -412,15 +453,14 @@ pub fn build_windows_proxy_override(bypass_domains: &[String]) -> String {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::process::Command;
-
     use super::{NetworkServiceProxyState, SystemProxyState};
     use crate::error::DesktopHostError;
+    use crate::process_util::background_std_command;
 
     const REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
     fn reg_query_value(name: &str) -> Option<String> {
-        let out = Command::new("reg")
+        let out = background_std_command("reg")
             .args(["query", REG_KEY, "/v", name])
             .output()
             .ok()?;
@@ -464,8 +504,15 @@ $t = Add-Type -MemberDefinition $sig -Name 'WinInetRefresher' -Namespace 'SimMoc
 $null = $t::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0)
 $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
 "#;
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        let _ = background_std_command("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps,
+            ])
             .output();
     }
 
@@ -473,9 +520,14 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
         let enabled = reg_query_value("ProxyEnable")
             .map(|v| v.ends_with("1"))
             .unwrap_or(false);
-        let server_raw = reg_query_value("ProxyServer").unwrap_or_default();
-        let (host, port) = parse_proxy_server(&server_raw);
-        let bypass_domains = reg_query_value("ProxyOverride")
+        let raw_proxy_server = reg_query_value("ProxyServer");
+        let (host, port) = raw_proxy_server
+            .as_deref()
+            .map(parse_proxy_server)
+            .unwrap_or_default();
+        let raw_proxy_override = reg_query_value("ProxyOverride");
+        let bypass_domains = raw_proxy_override
+            .as_deref()
             .map(|raw| {
                 raw.split(';')
                     .map(str::trim)
@@ -499,6 +551,10 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
                 bypass_domains,
             }],
             auto_config_url,
+            raw_proxy_server,
+            raw_proxy_override,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         })
     }
 
@@ -516,7 +572,7 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
             vec!["add", REG_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"],
             vec!["add", REG_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &override_str, "/f"],
         ] {
-            let out = Command::new("reg").args(args).output().map_err(|err| {
+            let out = background_std_command("reg").args(args).output().map_err(|err| {
                 DesktopHostError::new(
                     "capture.sys_proxy_failed",
                     format!("修改 Windows 注册表代理设置失败：{err}"),
@@ -532,7 +588,7 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
                 ));
             }
         }
-        let _ = Command::new("reg")
+        let _ = background_std_command("reg")
             .args(["delete", REG_KEY, "/v", "AutoConfigURL", "/f"])
             .output();
         notify_wininet_refresh();
@@ -540,43 +596,84 @@ $null = $t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
     }
 
     pub fn restore_snapshot(snapshot: &SystemProxyState) -> Result<(), DesktopHostError> {
+        let mut first_err: Option<DesktopHostError> = None;
         if let Some(svc) = snapshot.services.first() {
             let enable_val = if svc.http_enabled || svc.https_enabled { "1" } else { "0" };
-            let _ = Command::new("reg")
+            match background_std_command("reg")
                 .args(["add", REG_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", enable_val, "/f"])
-                .output();
-            if !svc.http_host.is_empty() && svc.http_port > 0 {
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    first_err.get_or_insert_with(|| DesktopHostError::new(
+                        "capture.sys_proxy_failed",
+                        format!("还原 Windows ProxyEnable 失败：{stderr}"),
+                        format!("Failed to restore Windows ProxyEnable: {stderr}"),
+                    ));
+                }
+                Err(err) => {
+                    first_err.get_or_insert_with(|| DesktopHostError::new(
+                        "capture.sys_proxy_failed",
+                        format!("还原 Windows ProxyEnable 失败：{err}"),
+                        format!("Failed to restore Windows ProxyEnable: {err}"),
+                    ));
+                }
+            }
+            if let Some(raw_srv) = snapshot.raw_proxy_server.as_deref() {
+                let _ = background_std_command("reg")
+                    .args(["add", REG_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", raw_srv, "/f"])
+                    .output();
+            } else if !svc.http_host.is_empty() && svc.http_port > 0 {
                 let addr = format!("{}:{}", svc.http_host, svc.http_port);
-                let _ = Command::new("reg")
+                let _ = background_std_command("reg")
                     .args(["add", REG_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"])
                     .output();
+            } else {
+                let _ = background_std_command("reg")
+                    .args(["delete", REG_KEY, "/v", "ProxyServer", "/f"])
+                    .output();
             }
-            if !svc.bypass_domains.is_empty() {
+            if let Some(raw_ovr) = snapshot.raw_proxy_override.as_deref() {
+                let _ = background_std_command("reg")
+                    .args(["add", REG_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", raw_ovr, "/f"])
+                    .output();
+            } else if !svc.bypass_domains.is_empty() {
                 let joined = svc.bypass_domains.join(";");
-                let _ = Command::new("reg")
+                let _ = background_std_command("reg")
                     .args(["add", REG_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &joined, "/f"])
+                    .output();
+            } else {
+                let _ = background_std_command("reg")
+                    .args(["delete", REG_KEY, "/v", "ProxyOverride", "/f"])
                     .output();
             }
         }
         if let Some(pac) = &snapshot.auto_config_url {
-            let _ = Command::new("reg")
+            let _ = background_std_command("reg")
                 .args(["add", REG_KEY, "/v", "AutoConfigURL", "/t", "REG_SZ", "/d", pac, "/f"])
+                .output();
+        } else {
+            let _ = background_std_command("reg")
+                .args(["delete", REG_KEY, "/v", "AutoConfigURL", "/f"])
                 .output();
         }
         notify_wininet_refresh();
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 mod linux {
-    use std::process::Command;
-
     use super::{NetworkServiceProxyState, SystemProxyState};
     use crate::error::DesktopHostError;
+    use crate::process_util::background_std_command;
 
     fn gsettings_get(schema: &str, key: &str) -> Option<String> {
-        let out = Command::new("gsettings")
+        let out = background_std_command("gsettings")
             .args(["get", schema, key])
             .output()
             .ok()?;
@@ -587,7 +684,7 @@ mod linux {
     }
 
     fn gsettings_set(schema: &str, key: &str, value: &str) -> Result<(), DesktopHostError> {
-        let out = Command::new("gsettings")
+        let out = background_std_command("gsettings")
             .args(["set", schema, key, value])
             .output()
             .map_err(|err| {
@@ -626,6 +723,9 @@ mod linux {
         let https_port = gsettings_get("org.gnome.system.proxy.https", "port")
             .and_then(|v| v.parse::<u16>().ok())
             .unwrap_or(0);
+        let auto_config_url = gsettings_get("org.gnome.system.proxy", "autoconfig-url")
+            .filter(|s| !s.is_empty());
+        let linux_ignore_hosts = gsettings_get("org.gnome.system.proxy", "ignore-hosts");
 
         Ok(SystemProxyState {
             platform: "linux".to_string(),
@@ -639,7 +739,11 @@ mod linux {
                 https_port,
                 bypass_domains: Vec::new(),
             }],
-            auto_config_url: None,
+            auto_config_url,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: Some(mode),
+            linux_ignore_hosts,
         })
     }
 
@@ -654,12 +758,20 @@ mod linux {
         gsettings_set("org.gnome.system.proxy.http", "port", &port_str)?;
         gsettings_set("org.gnome.system.proxy.https", "host", bind_host)?;
         gsettings_set("org.gnome.system.proxy.https", "port", &port_str)?;
-        let formatted = bypass_domains
-            .iter()
-            .map(|d| format!("'{}'", d.replace('\'', "")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let _ = gsettings_set("org.gnome.system.proxy", "ignore-hosts", &format!("[{formatted}]"));
+        let ignore_val = if bypass_domains.is_empty() {
+            "@as []".to_string()
+        } else {
+            let formatted = bypass_domains
+                .iter()
+                .map(|d| {
+                    let escaped = d.replace('\\', "\\\\").replace('\'', "\\'");
+                    format!("'{escaped}'")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{formatted}]")
+        };
+        gsettings_set("org.gnome.system.proxy", "ignore-hosts", &ignore_val)?;
         gsettings_set("org.gnome.system.proxy", "mode", "manual")?;
         Ok(())
     }
@@ -668,27 +780,40 @@ mod linux {
         let Some(svc) = snapshot.services.first() else {
             return Ok(());
         };
-        if svc.http_enabled || svc.https_enabled {
-            if !svc.http_host.is_empty() && svc.http_port > 0 {
-                let _ = gsettings_set("org.gnome.system.proxy.http", "host", &svc.http_host);
-                let _ = gsettings_set(
-                    "org.gnome.system.proxy.http",
-                    "port",
-                    &svc.http_port.to_string(),
-                );
-            }
-            if !svc.https_host.is_empty() && svc.https_port > 0 {
-                let _ = gsettings_set("org.gnome.system.proxy.https", "host", &svc.https_host);
-                let _ = gsettings_set(
-                    "org.gnome.system.proxy.https",
-                    "port",
-                    &svc.https_port.to_string(),
-                );
-            }
-            gsettings_set("org.gnome.system.proxy", "mode", "manual")?;
-        } else {
-            gsettings_set("org.gnome.system.proxy", "mode", "none")?;
+        if !svc.http_host.is_empty() && svc.http_port > 0 {
+            let _ = gsettings_set("org.gnome.system.proxy.http", "host", &svc.http_host);
+            let _ = gsettings_set(
+                "org.gnome.system.proxy.http",
+                "port",
+                &svc.http_port.to_string(),
+            );
         }
+        if !svc.https_host.is_empty() && svc.https_port > 0 {
+            let _ = gsettings_set("org.gnome.system.proxy.https", "host", &svc.https_host);
+            let _ = gsettings_set(
+                "org.gnome.system.proxy.https",
+                "port",
+                &svc.https_port.to_string(),
+            );
+        }
+        if let Some(ignore_raw) = snapshot.linux_ignore_hosts.as_deref() {
+            let _ = gsettings_set("org.gnome.system.proxy", "ignore-hosts", ignore_raw);
+        }
+        if let Some(pac) = snapshot.auto_config_url.as_deref() {
+            let _ = gsettings_set("org.gnome.system.proxy", "autoconfig-url", pac);
+        } else {
+            let _ = gsettings_set("org.gnome.system.proxy", "autoconfig-url", "");
+        }
+        let restore_mode = snapshot
+            .linux_mode
+            .as_deref()
+            .filter(|m| matches!(*m, "none" | "manual" | "auto"))
+            .unwrap_or(if svc.http_enabled || svc.https_enabled {
+                "manual"
+            } else {
+                "none"
+            });
+        gsettings_set("org.gnome.system.proxy", "mode", restore_mode)?;
         Ok(())
     }
 }
@@ -724,12 +849,39 @@ mod tests {
                 },
             ],
             auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         };
         assert_eq!(
             extract_detected_upstream_proxy(&snapshot, 8888),
             Some("http://127.0.0.1:7890".to_string())
         );
         assert_eq!(extract_detected_upstream_proxy(&snapshot, 7890), Some("http://127.0.0.1:8888".to_string()));
+        let ipv6_snap = SystemProxyState {
+            platform: "linux".to_string(),
+            services: vec![NetworkServiceProxyState {
+                name: "gnome".to_string(),
+                http_enabled: true,
+                http_host: "::1".to_string(),
+                http_port: 7890,
+                https_enabled: true,
+                https_host: "::1".to_string(),
+                https_port: 7890,
+                bypass_domains: vec![],
+            }],
+            auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: Some("manual".to_string()),
+            linux_ignore_hosts: None,
+        };
+        assert_eq!(
+            extract_detected_upstream_proxy(&ipv6_snap, 8888),
+            Some("http://[::1]:7890".to_string())
+        );
+        assert_eq!(extract_detected_upstream_proxy(&ipv6_snap, 7890), None);
     }
 
     #[test]
@@ -795,6 +947,10 @@ mod tests {
                 bypass_domains: vec!["*.local".to_string()],
             }],
             auto_config_url: None,
+            raw_proxy_server: None,
+            raw_proxy_override: None,
+            linux_mode: None,
+            linux_ignore_hosts: None,
         };
         let backend = FakeBackend {
             current: Arc::new(Mutex::new(initial.clone())),

@@ -20,6 +20,7 @@ const draftMethods = ref('')
 const draftBreakReq = ref(true)
 const draftBreakResp = ref(false)
 const draftStatusFilter = ref('')
+const draftSortOrder = ref(1)
 const formError = ref('')
 
 function closeModal(): void {
@@ -37,6 +38,7 @@ function loadRule(rule: CaptureBreakpointRule): void {
   draftBreakReq.value = rule.break_request
   draftBreakResp.value = rule.break_response
   draftStatusFilter.value = rule.status_filter ?? ''
+  draftSortOrder.value = rule.sort_order || 1
 }
 
 function startNewRule(): void {
@@ -50,6 +52,7 @@ function startNewRule(): void {
   draftBreakReq.value = true
   draftBreakResp.value = false
   draftStatusFilter.value = ''
+  draftSortOrder.value = capture.breakpoints.length + 1
 }
 
 watch(
@@ -57,9 +60,14 @@ watch(
   (open) => {
     if (open) {
       formError.value = ''
-      if (capture.breakpoints.length > 0 && !draftId.value) {
+      const existing = draftId.value
+        ? capture.breakpoints.find((r) => r.id === draftId.value)
+        : undefined
+      if (existing) {
+        loadRule(existing)
+      } else if (capture.breakpoints.length > 0) {
         loadRule(capture.breakpoints[0])
-      } else if (!draftId.value) {
+      } else {
         startNewRule()
       }
     }
@@ -68,6 +76,11 @@ watch(
 
 async function handleSave(): Promise<void> {
   formError.value = ''
+  if (!draftBreakReq.value && !draftBreakResp.value) {
+    formError.value = `${t('capture.breakpoint.ruleBreakReq')} / ${t('capture.breakpoint.ruleBreakResp')}`
+    return
+  }
+  const sortOrder = Math.max(1, Math.round(Number(draftSortOrder.value) || 1))
   const rule: CaptureBreakpointRule = {
     id: draftId.value || `bp-${Date.now()}`,
     name: draftName.value.trim() || draftPattern.value.trim(),
@@ -81,18 +94,27 @@ async function handleSave(): Promise<void> {
     break_request: draftBreakReq.value,
     break_response: draftBreakResp.value,
     status_filter: draftStatusFilter.value.trim() || null,
-    sort_order: 1,
+    sort_order: sortOrder,
   }
   const ok = await capture.saveBreakpoint(rule)
   if (!ok && capture.lastError) {
     formError.value = formatHostError(capture.lastError, workbench.locale)
     return
   }
+  draftId.value = rule.id
+  draftSortOrder.value = sortOrder
   capture.setNotice('success', t('capture.toast.breakpointSaved'))
 }
 
 async function handleDelete(id: string): Promise<void> {
-  await capture.deleteBreakpoint(id)
+  formError.value = ''
+  const ok = await capture.deleteBreakpoint(id)
+  if (!ok) {
+    if (capture.lastError) {
+      formError.value = formatHostError(capture.lastError, workbench.locale)
+    }
+    return
+  }
   if (draftId.value === id) {
     if (capture.breakpoints.length > 0) {
       loadRule(capture.breakpoints[0])
